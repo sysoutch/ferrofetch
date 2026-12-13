@@ -110,17 +110,24 @@ pub async fn run_download(
                     "connection ended after {written} of {total} bytes"
                 )));
             }
-            if total.is_none() {
-                // Unknown length: size the file to what actually arrived.
-                part.finish_with_len(written)?;
-            } else {
-                part.finish()?;
-            }
+            // fsync and rename can take seconds on a large file; keep them off the runtime workers.
+            let unknown_length = total.is_none();
+            tokio::task::spawn_blocking(move || {
+                if unknown_length {
+                    // Unknown length: size the file to what actually arrived.
+                    part.finish_with_len(written)
+                } else {
+                    part.finish()
+                }
+            })
+            .await
+            .map_err(|e| TransferError::Disk(e.to_string()))??;
             Ok(req.target)
         }
         Err(e) => {
             if written == 0 && e != TransferError::Cancelled {
-                part.discard();
+                // Removal is a blocking call too; its result is irrelevant to the error we return.
+                let _ = tokio::task::spawn_blocking(move || part.discard()).await;
             }
             Err(e)
         }
