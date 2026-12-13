@@ -1,0 +1,101 @@
+//! The `<name>.part` file a transfer writes into before the final rename.
+
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::constants::PART_SUFFIX;
+
+pub struct PartFile {
+    file: File,
+    part_path: PathBuf,
+    target: PathBuf,
+}
+
+/// `dir/name.zip` -> `dir/name.zip.part` (suffix is appended, never replaces the extension).
+pub fn part_path_for(target: &Path) -> PathBuf {
+    let mut name = target.as_os_str().to_owned();
+    name.push(PART_SUFFIX);
+    PathBuf::from(name)
+}
+
+impl PartFile {
+    /// Creates (or truncates) the part file, making missing parent folders first.
+    /// With a known length the space is reserved up front so a full disk fails early.
+    pub fn create(target: &Path, len: Option<u64>) -> io::Result<PartFile> {
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        let part_path = part_path_for(target);
+        let file = File::options().write(true).create(true).truncate(true).open(&part_path)?;
+        if let Some(len) = len {
+            file.set_len(len)?;
+        }
+        Ok(PartFile { file, part_path, target: target.to_path_buf() })
+    }
+
+    /// Positional write: does not move a shared cursor, so chunks may write concurrently later.
+    pub fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        write_all_at(&self.file, buf, offset)
+    }
+
+    /// Flushes and renames the part file onto the target, replacing an older file there.
+    pub fn finish(self) -> io::Result<()> {
+        self.file.sync_data()?;
+        let PartFile { file, part_path, target } = self;
+        drop(file); // Windows cannot rename an open file.
+        std::fs::rename(&part_path, &target)
+    }
+
+    /// Like `finish`, after cutting the file to `len` (for downloads whose size was unknown).
+    pub fn finish_with_len(self, len: u64) -> io::Result<()> {
+        self.file.set_len(len)?;
+        self.finish()
+    }
+
+    /// Deletes the part file (used when nothing worth resuming was written).
+    pub fn discard(self) {
+        let PartFile { file, part_path, .. } = self;
+        drop(file);
+        let _ = std::fs::remove_file(part_path);
+    }
+}
+
+#[cfg(windows)]
+fn write_all_at(file: &File, mut buf: &[u8], mut offset: u64) -> io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    while !buf.is_empty() {
+        let n = file.seek_write(buf, offset)?;
+        if n == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        buf = &buf[n..];
+        offset += n as u64;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn write_all_at(file: &File, buf: &[u8], offset: u64) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.write_all_at(buf, offset)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn writes_at_offsets_and_renames() {
+        let dir = std::env::temp_dir().join(format!("ff-part-{}", std::process::id()));
+        let target = dir.join("sub").join("f.bin");
+        let part = PartFile::create(&target, Some(6)).unwrap();
+        part.write_at(3, b"def").unwrap();
+        part.write_at(0, b"abc").unwrap();
+        assert!(part_path_for(&target).exists());
+        part.finish().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"abcdef");
+        assert!(!part_path_for(&target).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

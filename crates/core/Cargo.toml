@@ -5,3 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+ferrofetch-shared = { version = "0.1.0", path = "../shared" }
+futures = "0.3.34"
+percent-encoding = "2.3.2"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "socks"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["full"] }
+tokio-util = "0.7.20"
+url = "2.5.9"
+
+[dev-dependencies]
+ferrofetch-testserver = { path = "../testserver" }
