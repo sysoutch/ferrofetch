@@ -8,7 +8,7 @@ use rusqlite::{params, Connection, Row, Transaction};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 
-use super::db::ChangeSet;
+use super::db::{ChangeSet, Loaded, RowKind, SkippedRow};
 
 /// Why a list operation failed; `Store` adds the database path.
 pub enum ListError {
@@ -51,10 +51,6 @@ fn list_from_code(code: i64) -> ListKind {
 
 fn to_json<T: Serialize>(v: &T) -> Res<String> {
     Ok(serde_json::to_string(v)?)
-}
-
-fn from_json<T: DeserializeOwned>(s: &str) -> Res<T> {
-    Ok(serde_json::from_str(s)?)
 }
 
 // u64 columns are stored as the same 64 bits in an i64; the cast is lossless
@@ -117,15 +113,20 @@ fn upsert_package(tx: &Transaction<'_>, p: &PackageInfo, position: i64) -> Res<(
     Ok(())
 }
 
-/// The link's position is left alone on update: only the owning package's
-/// upsert decides order.
+/// A new link, or one moved to another package, goes after the links its
+/// package already has; an update in place keeps its position. A package
+/// upsert in the same batch then sets the exact order.
 fn upsert_link(tx: &Transaction<'_>, l: &LinkInfo) -> Res<()> {
     tx.execute(
-        "INSERT INTO links (id, package_id, url, name, host, size, state, availability,
+        "INSERT INTO links (id, package_id, position, url, name, host, size, state, availability,
                             enabled, priority, resumable, checksum, bytes_loaded,
                             added_at, finished_at, comment)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+         VALUES (?1, ?2,
+                 (SELECT COALESCE(MAX(position) + 1, 0) FROM links WHERE package_id = ?2),
+                 ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(id) DO UPDATE SET
+            position = CASE WHEN links.package_id = excluded.package_id
+                            THEN links.position ELSE excluded.position END,
             package_id = excluded.package_id, url = excluded.url, name = excluded.name,
             host = excluded.host, size = excluded.size, state = excluded.state,
             availability = excluded.availability, enabled = excluded.enabled,
@@ -155,14 +156,32 @@ fn upsert_link(tx: &Transaction<'_>, l: &LinkInfo) -> Res<()> {
     Ok(())
 }
 
-/// Rewrites the order of the package's links. A listed link that is not
-/// stored is skipped (nothing to order); the commit-time foreign key still
-/// catches a link row that points at a missing package.
+/// Writes the package's link order: listed links first, in list order (a
+/// listed id that is not stored is ignored), then any other link already
+/// stored under the package in its previous relative order. Nothing is
+/// deleted here; deletion is always an explicit `remove_links`.
 fn store_link_order(tx: &Transaction<'_>, p: &PackageInfo) -> Res<()> {
+    let listed: std::collections::HashSet<i64> = p.links.iter().map(|l| to_db(l.0)).collect();
+    let stale: Vec<i64> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT id FROM links WHERE package_id = ?1 ORDER BY position, id",
+        )?;
+        let ids = stmt
+            .query_map([to_db(p.id.0)], |r| r.get::<_, i64>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        ids.into_iter().filter(|id| !listed.contains(id)).collect()
+    };
     let mut stmt =
         tx.prepare_cached("UPDATE links SET package_id = ?1, position = ?2 WHERE id = ?3")?;
-    for (index, link) in p.links.iter().enumerate() {
-        stmt.execute(params![to_db(p.id.0), index as i64, to_db(link.0)])?;
+    let mut position = 0i64;
+    for link in &p.links {
+        if stmt.execute(params![to_db(p.id.0), position, to_db(link.0)])? > 0 {
+            position += 1;
+        }
+    }
+    for id in stale {
+        stmt.execute(params![to_db(p.id.0), position, id])?;
+        position += 1;
     }
     Ok(())
 }
@@ -176,8 +195,9 @@ pub fn next_ids(conn: &Connection) -> Res<(u64, u64)> {
     Ok((max("packages")?, max("links")?))
 }
 
-pub fn load(conn: &Connection) -> Res<(Vec<PackageInfo>, Vec<LinkInfo>)> {
-    let mut packages = Vec::new();
+pub fn load(conn: &Connection) -> Res<Loaded> {
+    let mut out = Loaded::default();
+    let mut bad_packages = std::collections::HashSet::new();
     {
         let mut stmt = conn.prepare(
             "SELECT id, list, name, save_to, comment, priority, archive_password,
@@ -186,7 +206,14 @@ pub fn load(conn: &Connection) -> Res<(Vec<PackageInfo>, Vec<LinkInfo>)> {
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            packages.push(package_from_row(row)?);
+            let id: i64 = row.get(0)?;
+            match package_from_row(row) {
+                Ok(p) => out.packages.push(p),
+                Err(reason) => {
+                    bad_packages.insert(id);
+                    out.skipped.push(SkippedRow { kind: RowKind::Package, id: from_db(id), reason });
+                }
+            }
         }
     }
 
@@ -202,61 +229,89 @@ pub fn load(conn: &Connection) -> Res<(Vec<PackageInfo>, Vec<LinkInfo>)> {
         )?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
-            let link = link_from_row(row)?;
-            by_package.entry(link.package_id).or_default().push(link);
+            let id: i64 = row.get(0)?;
+            let package_id: i64 = row.get(1)?;
+            if bad_packages.contains(&package_id) {
+                out.skipped.push(SkippedRow {
+                    kind: RowKind::Link,
+                    id: from_db(id),
+                    reason: format!("its package {} could not be read", from_db(package_id)),
+                });
+                continue;
+            }
+            match link_from_row(row) {
+                Ok(link) => by_package.entry(link.package_id).or_default().push(link),
+                Err(reason) => {
+                    out.skipped.push(SkippedRow { kind: RowKind::Link, id: from_db(id), reason })
+                }
+            }
         }
     }
 
-    let mut links = Vec::new();
-    for package in &mut packages {
+    for package in &mut out.packages {
         let own = by_package.remove(&package.id).unwrap_or_default();
         package.links = own.iter().map(|l| l.id).collect();
-        links.extend(own);
+        out.links.extend(own);
     }
-    Ok((packages, links))
+    Ok(out)
 }
 
-fn package_from_row(row: &Row<'_>) -> Res<PackageInfo> {
-    let extract_state: ExtractState = from_json(&row.get::<_, String>(8)?)?;
+/// Row decoding reports the column that failed, as text for `SkippedRow`.
+type RowRes<T> = std::result::Result<T, String>;
+
+fn col<T: rusqlite::types::FromSql>(row: &Row<'_>, index: usize, name: &str) -> RowRes<T> {
+    row.get(index).map_err(|e| format!("column {name}: {e}"))
+}
+
+fn json_col<T: DeserializeOwned>(row: &Row<'_>, index: usize, name: &str) -> RowRes<T> {
+    let text: String = col(row, index, name)?;
+    serde_json::from_str(&text).map_err(|e| format!("column {name}: {e}"))
+}
+
+fn package_from_row(row: &Row<'_>) -> RowRes<PackageInfo> {
+    let extract_state: ExtractState = json_col(row, 8, "extract_state")?;
     Ok(PackageInfo {
-        id: PackageId(from_db(row.get(0)?)),
-        list: list_from_code(row.get(1)?),
-        name: row.get(2)?,
-        save_to: row.get(3)?,
-        comment: row.get(4)?,
-        priority: from_json::<Priority>(&row.get::<_, String>(5)?)?,
-        archive_password: row.get(6)?,
-        auto_extract: row.get(7)?,
+        id: PackageId(from_db(col(row, 0, "id")?)),
+        list: list_from_code(col(row, 1, "list")?),
+        name: col(row, 2, "name")?,
+        save_to: col(row, 3, "save_to")?,
+        comment: col(row, 4, "comment")?,
+        priority: json_col::<Priority>(row, 5, "priority")?,
+        archive_password: col(row, 6, "archive_password")?,
+        auto_extract: col(row, 7, "auto_extract")?,
         extract_state: settle_extract_state(extract_state),
         links: Vec::new(),
-        added_at: row.get(9)?,
+        added_at: col(row, 9, "added_at")?,
     })
 }
 
-fn link_from_row(row: &Row<'_>) -> Res<LinkInfo> {
-    let state: LinkState = from_json(&row.get::<_, String>(6)?)?;
-    let checksum: Option<String> = row.get(11)?;
+fn link_from_row(row: &Row<'_>) -> RowRes<LinkInfo> {
+    let state: LinkState = json_col(row, 6, "state")?;
+    let checksum: Option<String> = col(row, 11, "checksum")?;
+    let checksum = checksum
+        .map(|c| serde_json::from_str::<Checksum>(&c).map_err(|e| format!("column checksum: {e}")))
+        .transpose()?;
     Ok(LinkInfo {
-        id: LinkId(from_db(row.get(0)?)),
-        package_id: PackageId(from_db(row.get(1)?)),
-        url: row.get(2)?,
-        name: row.get(3)?,
-        host: row.get(4)?,
-        size: row.get::<_, Option<i64>>(5)?.map(from_db),
+        id: LinkId(from_db(col(row, 0, "id")?)),
+        package_id: PackageId(from_db(col(row, 1, "package_id")?)),
+        url: col(row, 2, "url")?,
+        name: col(row, 3, "name")?,
+        host: col(row, 4, "host")?,
+        size: col::<Option<i64>>(row, 5, "size")?.map(from_db),
         state: settle_link_state(state),
-        availability: from_json::<Availability>(&row.get::<_, String>(7)?)?,
-        enabled: row.get(8)?,
-        priority: from_json::<Priority>(&row.get::<_, String>(9)?)?,
-        resumable: row.get(10)?,
-        checksum: checksum.map(|c| from_json::<Checksum>(&c)).transpose()?,
-        bytes_loaded: from_db(row.get(12)?),
+        availability: json_col::<Availability>(row, 7, "availability")?,
+        enabled: col(row, 8, "enabled")?,
+        priority: json_col::<Priority>(row, 9, "priority")?,
+        resumable: col(row, 10, "resumable")?,
+        checksum,
+        bytes_loaded: from_db(col(row, 12, "bytes_loaded")?),
         // Live figures describe a transfer that no longer exists after a restart.
         speed_bps: 0,
         eta_secs: None,
         connections: 0,
-        added_at: row.get(13)?,
-        finished_at: row.get(14)?,
-        comment: row.get(15)?,
+        added_at: col(row, 13, "added_at")?,
+        finished_at: col(row, 14, "finished_at")?,
+        comment: col(row, 15, "comment")?,
     })
 }
 

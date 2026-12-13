@@ -37,6 +37,29 @@ impl ChangeSet {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowKind {
+    Package,
+    Link,
+}
+
+/// A stored row `load` could not decode. It stays in the database untouched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedRow {
+    pub kind: RowKind,
+    pub id: u64,
+    /// Names the column (or the package) that could not be read.
+    pub reason: String,
+}
+
+/// Everything readable, plus a list of what was not.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Loaded {
+    pub packages: Vec<PackageInfo>,
+    pub links: Vec<LinkInfo>,
+    pub skipped: Vec<SkippedRow>,
+}
+
 pub struct Store {
     path: PathBuf,
     conn: Mutex<Connection>,
@@ -64,7 +87,9 @@ impl Store {
 
     /// Packages ordered by list (Grabber first), then position; links grouped
     /// by package in that order, each group in `PackageInfo.links` order.
-    pub fn load(&self) -> Result<(Vec<PackageInfo>, Vec<LinkInfo>)> {
+    /// A row that cannot be decoded (damaged, or written by a newer build) is
+    /// reported in `skipped` and left in place; only an unreadable database fails.
+    pub fn load(&self) -> Result<Loaded> {
         let conn = self.conn();
         lists::load(&conn).map_err(|e| self.wrap(e))
     }

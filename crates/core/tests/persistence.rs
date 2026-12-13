@@ -4,8 +4,8 @@ use std::fs;
 use std::path::Path;
 
 use ferrofetch_core::storage::{
-    load_settings, lookup_login, proxy_key, remove_login, save_settings, set_login, ChangeSet,
-    MemorySecrets, SecretStore, Store, StorageError, SCHEMA_VERSION,
+    load_settings, lookup_login, Loaded, RowKind, proxy_key, remove_login, save_settings, set_login, ChangeSet,
+    LoadedSettings, MemorySecrets, SecretStore, Store, StorageError, SCHEMA_VERSION,
 };
 use ferrofetch_shared::{
     Availability, Checksum, ChecksumKind, ExtractState, LinkId, LinkInfo, LinkState, ListKind,
@@ -84,7 +84,7 @@ fn round_trips_lists_in_order() {
         store.save_batch(&changes).unwrap();
     }
     let store = Store::open(dir.path()).unwrap();
-    let (packages, links) = store.load().unwrap();
+    let Loaded { packages, links, .. } = store.load().unwrap();
 
     // Ordered by list (Grabber first, then Downloads), then position.
     let ids: Vec<u64> = packages.iter().map(|p| p.id.0).collect();
@@ -112,7 +112,7 @@ fn reordering_replaces_stored_link_order() {
         ..ChangeSet::default()
     };
     store.save_batch(&reordered).unwrap();
-    let (packages, links) = store.load().unwrap();
+    let Loaded { packages, links, .. } = store.load().unwrap();
     let p2 = packages.iter().find(|p| p.id == PackageId(2)).unwrap();
     assert_eq!(p2.links, vec![LinkId(4), LinkId(5), LinkId(3)]);
     let ids: Vec<u64> = links.iter().map(|l| l.id.0).collect();
@@ -168,7 +168,7 @@ fn transient_states_reset_on_load() {
         ..ChangeSet::default()
     };
     store.save_batch(&changes).unwrap();
-    let (packages, links) = store.load().unwrap();
+    let Loaded { packages, links, .. } = store.load().unwrap();
 
     let state = |id: u64| links.iter().find(|l| l.id == LinkId(id)).unwrap().clone();
     assert_eq!(state(1).state, LinkState::Queued);
@@ -201,7 +201,7 @@ fn remove_package_removes_its_links() {
     store
         .save_batch(&ChangeSet { remove_packages: vec![PackageId(2)], ..ChangeSet::default() })
         .unwrap();
-    let (packages, links) = store.load().unwrap();
+    let Loaded { packages, links, .. } = store.load().unwrap();
     assert_eq!(packages.len(), 2);
     let ids: Vec<u64> = links.iter().map(|l| l.id.0).collect();
     assert_eq!(ids, vec![7, 6, 2, 1]);
@@ -221,7 +221,7 @@ fn remove_links_and_removals_apply_before_upserts() {
         remove_packages: vec![],
     };
     store.save_batch(&changes).unwrap();
-    let (_, links) = store.load().unwrap();
+    let Loaded { links, .. } = store.load().unwrap();
     assert!(links.iter().any(|l| l.id == LinkId(1) && l.state == LinkState::Stopped));
     assert!(!links.iter().any(|l| l.id == LinkId(2)));
     assert_eq!(links.len(), 6);
@@ -233,7 +233,7 @@ fn empty_change_set_is_a_no_op_and_ids_start_at_one() {
     let store = Store::open(dir.path()).unwrap();
     assert_eq!(store.next_ids().unwrap(), (1, 1));
     store.save_batch(&ChangeSet::default()).unwrap();
-    assert_eq!(store.load().unwrap(), (vec![], vec![]));
+    assert_eq!(store.load().unwrap(), Loaded::default());
     store.save_batch(&sample()).unwrap();
     assert_eq!(store.next_ids().unwrap(), (4, 8));
 }
@@ -258,7 +258,7 @@ fn failed_batch_leaves_nothing_behind() {
         ..ChangeSet::default()
     };
     assert!(store.save_batch(&bad).is_err());
-    let (packages, links) = store.load().unwrap();
+    let Loaded { packages, links, .. } = store.load().unwrap();
     assert_eq!(packages.len(), 3);
     assert_eq!(links.len(), 7);
     assert_eq!(store.next_ids().unwrap(), (4, 8));
@@ -305,7 +305,7 @@ fn store_is_send_and_sync() {
 #[test]
 fn missing_settings_give_defaults_and_create_nothing() {
     let dir = TempDir::new().unwrap();
-    assert_eq!(load_settings(dir.path()), Settings::default());
+    assert_eq!(load_settings(dir.path()).unwrap(), LoadedSettings { settings: Settings::default(), warning: None });
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 
@@ -317,24 +317,57 @@ fn settings_round_trip() {
     s.general.speed_limit_bps = Some(123_456);
     s.connection.user_agent = "Custom/1".into();
     save_settings(dir.path(), &s).unwrap();
-    assert_eq!(load_settings(dir.path()), s);
+    assert_eq!(load_settings(dir.path()).unwrap().settings, s);
     let text = fs::read_to_string(dir.path().join("settings.json")).unwrap();
     assert!(text.contains('\n'), "pretty-printed");
 }
 
 #[test]
-fn broken_settings_fall_back_to_defaults() {
+fn broken_settings_fall_back_to_defaults_with_a_warning() {
     let dir = TempDir::new().unwrap();
     let file = dir.path().join("settings.json");
     fs::write(&file, "{ this is not json").unwrap();
-    assert_eq!(load_settings(dir.path()), Settings::default());
+    let loaded = load_settings(dir.path()).unwrap();
+    assert_eq!(loaded.settings, Settings::default());
+    let warning = loaded.warning.expect("a warning is given");
+    assert!(warning.contains("settings.json.bad") && warning.contains("default"), "{warning}");
     assert!(!file.exists());
     assert_eq!(fs::read_to_string(dir.path().join("settings.json.bad")).unwrap(), "{ this is not json");
 
     // A second broken file replaces the older .bad.
     fs::write(&file, "second").unwrap();
-    assert_eq!(load_settings(dir.path()), Settings::default());
+    assert!(load_settings(dir.path()).unwrap().warning.is_some());
     assert_eq!(fs::read_to_string(dir.path().join("settings.json.bad")).unwrap(), "second");
+}
+
+#[test]
+fn unreadable_settings_file_is_an_error_and_left_alone() {
+    let dir = TempDir::new().unwrap();
+    // A directory named settings.json cannot be read as a file.
+    let file = dir.path().join("settings.json");
+    fs::create_dir(&file).unwrap();
+    fs::write(file.join("inside"), "x").unwrap();
+    let err = load_settings(dir.path()).unwrap_err();
+    assert!(matches!(err, StorageError::Io(_)));
+    assert!(err.to_string().contains("settings.json"), "{err}");
+    assert!(file.join("inside").exists(), "original untouched");
+    assert!(!dir.path().join("settings.json.bad").exists());
+}
+
+#[test]
+fn failed_rename_of_broken_settings_is_an_error_and_original_stays() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("settings.json");
+    fs::write(&file, "not json").unwrap();
+    // A non-empty directory squatting on the .bad name makes the rename fail.
+    let bad = dir.path().join("settings.json.bad");
+    fs::create_dir(&bad).unwrap();
+    fs::write(bad.join("keep"), "x").unwrap();
+    let err = load_settings(dir.path()).unwrap_err();
+    assert!(matches!(err, StorageError::Io(_)));
+    assert!(err.to_string().contains("settings.json.bad"), "{err}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "not json", "original untouched");
+    assert!(bad.join("keep").exists());
 }
 
 fn names(dir: &Path) -> Vec<String> {
@@ -354,7 +387,7 @@ fn settings_write_is_atomic() {
     s.general.max_chunks = 8;
     save_settings(dir.path(), &s).unwrap();
     assert_eq!(names(dir.path()), vec!["settings.json".to_string()], "no temp file left");
-    assert_eq!(load_settings(dir.path()).general.max_chunks, 8);
+    assert_eq!(load_settings(dir.path()).unwrap().settings.general.max_chunks, 8);
 }
 
 #[test]
@@ -375,7 +408,7 @@ fn leftover_temp_file_from_a_crash_does_not_block_saving() {
     s.general.max_chunks = 7;
     save_settings(dir.path(), &s).unwrap();
     assert_eq!(names(dir.path()), vec!["settings.json".to_string()]);
-    assert_eq!(load_settings(dir.path()).general.max_chunks, 7);
+    assert_eq!(load_settings(dir.path()).unwrap().settings.general.max_chunks, 7);
 }
 
 #[test]
@@ -392,7 +425,7 @@ fn passwords_never_in_settings_json() {
     assert!(!text.contains("hunter2-secret"));
     assert_eq!(secrets.get("login:files.example.com").as_deref(), Some("hunter2-secret"));
 
-    let reloaded = load_settings(dir.path());
+    let reloaded = load_settings(dir.path()).unwrap().settings;
     assert_eq!(
         lookup_login(&reloaded, &secrets, "FILES.example.com"),
         Some(("alice".to_string(), "hunter2-secret".to_string()))
@@ -433,4 +466,159 @@ fn proxy_key_format_and_memory_store() {
     m.delete("k").unwrap();
     assert_eq!(m.get("k"), None);
     m.delete("k").unwrap();
+}
+
+// ---- undecodable rows are skipped, reported and kept ----
+
+fn raw(dir: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(dir.join("lists.sqlite")).unwrap()
+}
+
+#[test]
+fn undecodable_link_is_skipped_reported_and_kept() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.save_batch(&sample()).unwrap();
+    raw(dir.path())
+        .execute("UPDATE links SET state = '{\"type\":\"from_the_future\"}' WHERE id = 3", [])
+        .unwrap();
+
+    let loaded = store.load().unwrap();
+    let ids: Vec<u64> = loaded.links.iter().map(|l| l.id.0).collect();
+    assert_eq!(ids, vec![7, 6, 5, 4, 2, 1], "the rest load, in order");
+    let p2 = loaded.packages.iter().find(|p| p.id == PackageId(2)).unwrap();
+    assert_eq!(p2.links, vec![LinkId(5), LinkId(4)]);
+    assert_eq!(loaded.skipped.len(), 1);
+    assert_eq!(loaded.skipped[0].kind, RowKind::Link);
+    assert_eq!(loaded.skipped[0].id, 3);
+    assert!(loaded.skipped[0].reason.contains("state"), "{}", loaded.skipped[0].reason);
+    // The id is still counted so a new link cannot collide with it.
+    assert_eq!(store.next_ids().unwrap(), (4, 8));
+}
+
+#[test]
+fn undecodable_package_skips_its_links_too_and_rows_survive_later_saves() {
+    let dir = TempDir::new().unwrap();
+    {
+        let store = Store::open(dir.path()).unwrap();
+        store.save_batch(&sample()).unwrap();
+        raw(dir.path())
+            .execute("UPDATE packages SET extract_state = 'garbage' WHERE id = 2", [])
+            .unwrap();
+        let loaded = store.load().unwrap();
+        let pkg: Vec<u64> = loaded.packages.iter().map(|p| p.id.0).collect();
+        assert_eq!(pkg, vec![3, 1]);
+        let link_ids: Vec<u64> = loaded.links.iter().map(|l| l.id.0).collect();
+        assert_eq!(link_ids, vec![7, 6, 2, 1]);
+        let mut skipped: Vec<(RowKind, u64)> =
+            loaded.skipped.iter().map(|s| (s.kind, s.id)).collect();
+        skipped.sort_by_key(|(k, id)| (*k == RowKind::Link, *id));
+        assert_eq!(
+            skipped,
+            vec![(RowKind::Package, 2), (RowKind::Link, 3), (RowKind::Link, 4), (RowKind::Link, 5)]
+        );
+        assert!(loaded.skipped[0].reason.contains("extract_state"));
+        assert_eq!(store.next_ids().unwrap(), (4, 8));
+        // A later save of something else must not touch the bad rows.
+        store
+            .save_batch(&ChangeSet {
+                upsert_packages: vec![(package(10, ListKind::Downloads, &[]), 9)],
+                ..ChangeSet::default()
+            })
+            .unwrap();
+    }
+    let conn = raw(dir.path());
+    let n: i64 = conn.query_row("SELECT COUNT(*) FROM packages WHERE id = 2", [], |r| r.get(0)).unwrap();
+    let m: i64 = conn.query_row("SELECT COUNT(*) FROM links WHERE package_id = 2", [], |r| r.get(0)).unwrap();
+    assert_eq!((n, m), (1, 3));
+    let state: String = conn.query_row("SELECT extract_state FROM packages WHERE id = 2", [], |r| r.get(0)).unwrap();
+    assert_eq!(state, "garbage");
+}
+
+// ---- deterministic link order ----
+
+fn order_after_reopen(dir: &Path) -> Vec<u64> {
+    let loaded = Store::open(dir).unwrap().load().unwrap();
+    let p = loaded.packages.iter().find(|p| p.id == PackageId(1)).unwrap();
+    let from_package: Vec<u64> = p.links.iter().map(|l| l.0).collect();
+    let from_flat: Vec<u64> =
+        loaded.links.iter().filter(|l| l.package_id == PackageId(1)).map(|l| l.id.0).collect();
+    assert_eq!(from_package, from_flat);
+    from_package
+}
+
+#[test]
+fn new_link_without_package_upsert_is_appended() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.save_batch(&sample()).unwrap(); // package 1 = [2, 1]
+    store
+        .save_batch(&ChangeSet {
+            upsert_links: vec![link(20, 1, LinkState::Queued), link(21, 1, LinkState::Queued)],
+            ..ChangeSet::default()
+        })
+        .unwrap();
+    // Updating an existing link in place keeps its place.
+    store
+        .save_batch(&ChangeSet {
+            upsert_links: vec![link(2, 1, LinkState::Stopped)],
+            ..ChangeSet::default()
+        })
+        .unwrap();
+    drop(store);
+    assert_eq!(order_after_reopen(dir.path()), vec![2, 1, 20, 21]);
+}
+
+#[test]
+fn link_moved_to_another_package_is_appended_there() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.save_batch(&sample()).unwrap(); // package 1 = [2, 1]; package 2 = [5, 3, 4]
+    store
+        .save_batch(&ChangeSet {
+            upsert_links: vec![link(5, 1, LinkState::Queued)],
+            ..ChangeSet::default()
+        })
+        .unwrap();
+    drop(store);
+    assert_eq!(order_after_reopen(dir.path()), vec![2, 1, 5]);
+}
+
+#[test]
+fn dropped_links_are_kept_after_the_listed_ones_in_previous_order() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .save_batch(&ChangeSet {
+            upsert_packages: vec![(package(1, ListKind::Downloads, &[1, 2, 3, 4]), 0)],
+            upsert_links: (1..=4).map(|i| link(i, 1, LinkState::Queued)).collect(),
+            ..ChangeSet::default()
+        })
+        .unwrap();
+    // The new list leaves out 2 and 3 and puts 4 first; nothing is deleted.
+    store
+        .save_batch(&ChangeSet {
+            upsert_packages: vec![(package(1, ListKind::Downloads, &[4, 1]), 0)],
+            ..ChangeSet::default()
+        })
+        .unwrap();
+    drop(store);
+    assert_eq!(order_after_reopen(dir.path()), vec![4, 1, 2, 3]);
+}
+
+#[test]
+fn listed_but_unstored_link_is_ignored() {
+    let dir = TempDir::new().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store
+        .save_batch(&ChangeSet {
+            upsert_packages: vec![(package(1, ListKind::Downloads, &[1, 99, 2]), 0)],
+            upsert_links: vec![link(1, 1, LinkState::Queued), link(2, 1, LinkState::Queued)],
+            ..ChangeSet::default()
+        })
+        .unwrap();
+    drop(store);
+    assert_eq!(order_after_reopen(dir.path()), vec![1, 2]);
+    let loaded = Store::open(dir.path()).unwrap().load().unwrap();
+    assert!(loaded.skipped.is_empty());
 }

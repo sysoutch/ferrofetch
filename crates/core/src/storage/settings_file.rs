@@ -1,7 +1,7 @@
 //! `settings.json`: loaded forgivingly, saved atomically.
 
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 use ferrofetch_shared::Settings;
@@ -12,25 +12,50 @@ const SETTINGS_FILE: &str = "settings.json";
 const BROKEN_SUFFIX: &str = ".bad";
 const TEMP_SUFFIX: &str = ".tmp";
 
+/// What `load_settings` found. `warning` is for the user (show it once).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoadedSettings {
+    pub settings: Settings,
+    pub warning: Option<String>,
+}
+
 /// A missing file gives defaults and writes nothing. A file that does not
-/// parse gives defaults and is set aside as `settings.json.bad` so the user's
-/// data is not lost to the next save.
-pub fn load_settings(data_dir: &Path) -> Settings {
+/// parse is set aside as `settings.json.bad` and defaults are used, with a
+/// warning. Any other failure (file locked, not a file, rename refused) is an
+/// error and leaves the file as it was, so the caller cannot go on to
+/// overwrite settings that might still be recoverable.
+pub fn load_settings(data_dir: &Path) -> Result<LoadedSettings> {
     let path = data_dir.join(SETTINGS_FILE);
-    let Ok(text) = fs::read(&path) else {
-        // Missing, or unreadable right now: either way nothing to set aside.
-        return Settings::default();
-    };
-    match serde_json::from_slice(&text) {
-        Ok(settings) => settings,
-        Err(_) => {
-            let bad = data_dir.join(format!("{SETTINGS_FILE}{BROKEN_SUFFIX}"));
-            // Failing to keep the broken copy must not stop the app from starting.
-            let _ = fs::remove_file(&bad);
-            let _ = fs::rename(&path, &bad);
-            Settings::default()
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return Ok(LoadedSettings { settings: Settings::default(), warning: None });
         }
+        Err(e) => {
+            return Err(StorageError::Io(format!("cannot read {}: {e}", path.display())));
+        }
+    };
+    if let Ok(settings) = serde_json::from_slice(&bytes) {
+        return Ok(LoadedSettings { settings, warning: None });
     }
+    // Plain rename: on Windows it replaces an older `.bad` atomically, so
+    // there is no moment where neither copy exists.
+    let bad = data_dir.join(format!("{SETTINGS_FILE}{BROKEN_SUFFIX}"));
+    fs::rename(&path, &bad).map_err(|e| {
+        StorageError::Io(format!(
+            "{} could not be read and could not be set aside as {}: {e}",
+            path.display(),
+            bad.display()
+        ))
+    })?;
+    Ok(LoadedSettings {
+        settings: Settings::default(),
+        warning: Some(format!(
+            "The settings file {} could not be read. It was kept as {} and default settings are in use.",
+            path.display(),
+            bad.display()
+        )),
+    })
 }
 
 /// Temp file in the same folder (a rename across drives is not atomic),
