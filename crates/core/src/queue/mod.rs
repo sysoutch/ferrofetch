@@ -77,7 +77,7 @@ pub(crate) enum Internal {
     /// The transfers of a location change have ended; its files can move.
     ReadyToMove { job: u64 },
     /// The files of a location change were moved (or could not be).
-    Relocated { job: u64, result: Result<(), String> },
+    Relocated { job: u64, result: relocate::MoveResult },
 }
 
 pub(crate) enum Msg {

@@ -1,7 +1,7 @@
 //! The engine task: owns the model, runs the message loop, starts transfers and settles
 //! how they end. Other files of this folder add the actions as further `impl Actor` blocks.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -97,6 +97,9 @@ pub(crate) struct Actor {
     /// Set on shutdown: copies across volumes stop between blocks.
     pub(super) file_cancel: Arc<AtomicBool>,
     shutting_down: bool,
+    /// The finished links each package was last announced finished with, so the same
+    /// completion is announced once (a link skipped afterwards changes nothing).
+    announced: HashMap<PackageId, BTreeSet<LinkId>>,
     pub(super) waiting: HashMap<LinkId, Waiting>,
     /// Attempt number the next run of a link continues with, after a retry wait.
     pub(super) retry_attempt: HashMap<LinkId, u32>,
@@ -145,6 +148,7 @@ impl Actor {
             file_jobs: Vec::new(),
             file_cancel: Arc::new(AtomicBool::new(false)),
             shutting_down: false,
+            announced: HashMap::new(),
             waiting: HashMap::new(),
             retry_attempt: HashMap::new(),
             exists_answer: HashMap::new(),
@@ -245,10 +249,6 @@ impl Actor {
         }
         let parked = std::mem::take(&mut self.parked);
         for (touch, cmd) in parked {
-            if self.shutting_down {
-                // Their callers see the engine closed; nothing new starts now.
-                continue;
-            }
             let behind = self.parked.iter().any(|(p, _)| p.overlaps(&touch));
             if self.holds.blocks(&touch) || behind {
                 self.parked.push((touch, cmd));
@@ -530,6 +530,11 @@ impl Actor {
 
     /// Starts one run of `id` now. `forced` runs ignore the limits (the caller decides).
     pub(super) fn start_transfer(&mut self, id: LinkId, forced: bool) {
+        // Commands run during the shutdown drain finish their file work; none starts a
+        // download.
+        if self.shutting_down {
+            return;
+        }
         let Some(target) = self.model.target_of(id) else { return };
         let Some(link) = self.model.link(id) else { return };
         let (url, host) = (link.url.clone(), link.host.clone());
@@ -666,11 +671,12 @@ impl Actor {
     /// every enabled link is finished or skipped and at least one finished. A stopped
     /// link only has a `.part`, so it keeps the package from counting as finished.
     pub(super) fn settle(&mut self, id: LinkId, state: LinkState) {
-        let finished = state == LinkState::Finished;
+        let done = matches!(state, LinkState::Finished | LinkState::Skipped { .. });
         self.set_state(id, state);
         let Some(package) = self.model.link(id).map(|l| l.package_id) else { return };
         let mut failed = None;
         let mut complete = true;
+        let mut finished = BTreeSet::new();
         for l in self.model.links_of(package).filter(|l| l.enabled) {
             match &l.state {
                 LinkState::Queued
@@ -679,14 +685,22 @@ impl Actor {
                 | LinkState::Waiting { .. }
                 | LinkState::NeedsInput { .. } => return,
                 LinkState::Failed { reason } if failed.is_none() => failed = Some(reason.clone()),
-                LinkState::Finished | LinkState::Skipped { .. } => {}
+                LinkState::Finished => {
+                    finished.insert(l.id);
+                }
+                LinkState::Skipped { .. } => {}
                 _ => complete = false,
             }
         }
         let Some(name) = self.model.package(package).map(|p| p.name.clone()) else { return };
         if let Some(reason) = failed {
             self.emit(EngineEvent::Notice(Notice::PackageFailed { name, reason }));
-        } else if finished && complete {
+        } else if done
+            && complete
+            && !finished.is_empty()
+            && self.announced.get(&package) != Some(&finished)
+        {
+            self.announced.insert(package, finished);
             self.package_finished(package, name);
         }
     }
@@ -816,8 +830,6 @@ impl Actor {
     async fn shutdown(&mut self, rx: &mut UnboundedReceiver<Msg>) {
         self.shutting_down = true;
         self.file_cancel.store(true, Ordering::SeqCst);
-        // Commands still waiting are dropped: their callers see the engine closed.
-        self.parked.clear();
         let ids: Vec<LinkId> = self.running.keys().copied().collect();
         self.stop_runs(&ids, Intent::Requeue, LinkState::Queued);
         self.set_run_state(RunState::Stopped);
@@ -825,8 +837,10 @@ impl Actor {
         for mut end in ends {
             while end.changed().await.is_ok() {}
         }
-        // A report can start another job (a move after its transfers ended), so repeat
-        // until no job runs and nothing is left to read.
+        // A report can start another job (a move after its transfers ended), and a
+        // released hold lets a waiting command run, which may start file work of its
+        // own (a reset or removal asked for before the shutdown). Repeat until nothing
+        // runs, nothing is left to read and nothing waits.
         loop {
             for mut job in std::mem::take(&mut self.file_jobs) {
                 while job.changed().await.is_ok() {}
@@ -836,14 +850,20 @@ impl Actor {
                 read_any = true;
                 match msg {
                     Msg::Internal(internal) => self.internal(internal),
-                    // Arrived after the shutdown: the caller sees the engine closed.
+                    // Arrived after the shutdown: not run, the caller sees the engine closed.
                     Msg::Command(_) => {}
                 }
             }
-            if !read_any && self.file_jobs.is_empty() {
+            let waiting = self.parked.len();
+            self.unpark().await;
+            let ran_any = self.parked.len() < waiting;
+            if !read_any && !ran_any && self.file_jobs.is_empty() {
                 break;
             }
         }
+        // Every hold is released by its job's report, so nothing can still be waiting;
+        // should anything be, its caller sees the engine closed.
+        self.parked.clear();
         // Normally empty by now: every end report was read above.
         for (id, r) in std::mem::take(&mut self.running) {
             if r.intent == Some(Intent::Discard) {

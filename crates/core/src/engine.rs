@@ -230,7 +230,13 @@ impl Engine {
     }
 
     /// Stops transfers, waits for them, writes everything and closes the database; the
-    /// data folder can be opened again afterwards. Later calls do nothing.
+    /// data folder can be opened again afterwards.
+    ///
+    /// File work already asked for is completed first: deletions of `reset` and
+    /// `remove`, and commands issued before this call that were waiting for a file move
+    /// run once it ends (a copy across volumes is stopped early and undone, so the move
+    /// itself is not made). Commands issued after this call are not run; they return
+    /// without effect, as do all later calls.
     pub async fn shutdown(&self) {
         self.call(Command::Shutdown).await;
         let handle = lock(&self.shared.actor).take();

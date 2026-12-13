@@ -1659,3 +1659,211 @@ async fn failed_folder_move_applies_no_part_of_the_patch() {
     let after = h.engine.snapshot().await.packages[0].clone();
     assert_eq!(after, p, "nothing of the patch applied");
 }
+
+// ---------------------------------------------------------------- review round 2
+
+/// The notices seen until the run stops.
+async fn notices_until_stopped(rx: &mut Receiver<EngineEvent>) -> Vec<Notice> {
+    let mut notices = Vec::new();
+    wait_for(rx, |e| {
+        if let EngineEvent::Notice(n) = e {
+            notices.push(n.clone());
+        }
+        *e == EngineEvent::RunStateChanged(RunState::Stopped)
+    })
+    .await;
+    notices
+}
+
+fn finished_count(notices: &[Notice], name: &str) -> usize {
+    notices.iter().filter(|n| **n == Notice::PackageFinished { name: name.into() }).count()
+}
+
+/// A: a package whose last link is skipped by the exists policy is finished; a link
+/// skipped later does not announce the same package again.
+#[tokio::test]
+async fn package_finished_when_the_last_link_is_skipped() {
+    let h = harness().await;
+    h.settings(|s| {
+        s.general.max_downloads = 1;
+        s.general.file_exists = FileExistsPolicy::Skip;
+    })
+    .await;
+    std::fs::create_dir_all(&h.downloads).unwrap();
+    for n in ["b.bin", "c.bin"] {
+        std::fs::write(h.target(n), b"there").unwrap();
+    }
+    let list = urls(&h, &["a.bin", "b.bin", "c.bin"], 3_000, None);
+    let (_, l) = h.add("pk", &list).await;
+    h.engine.set_enabled(links(&[&l[2]]), false).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let notices = notices_until_stopped(&mut rx).await;
+    let snap = h.engine.snapshot().await;
+    assert_eq!(state_of(&snap, l[0].id), LinkState::Finished);
+    assert!(matches!(state_of(&snap, l[1].id), LinkState::Skipped { .. }));
+    assert_eq!(finished_count(&notices, "pk"), 1, "{notices:?}");
+
+    // c is skipped later: the finished links are the same, so no second notice.
+    h.engine.set_enabled(links(&[&l[2]]), true).await;
+    h.engine.start().await;
+    let notices = notices_until_stopped(&mut rx).await;
+    assert!(matches!(state_of(&h.engine.snapshot().await, l[2].id), LinkState::Skipped { .. }));
+    assert_eq!(finished_count(&notices, "pk"), 0, "{notices:?}");
+}
+
+/// A: answering a file-exists prompt with Skip for the last link finishes the package.
+#[tokio::test]
+async fn package_finished_when_the_last_link_is_skipped_by_answer() {
+    let h = harness().await;
+    h.settings(|s| s.general.max_downloads = 1).await;
+    std::fs::create_dir_all(&h.downloads).unwrap();
+    std::fs::write(h.target("b.bin"), b"there").unwrap();
+    let list = urls(&h, &["a.bin", "b.bin"], 3_000, None);
+    h.add("pk", &list).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let mut notices = Vec::new();
+    let prompt = wait_for(&mut rx, |e| {
+        if let EngineEvent::Notice(n) = e {
+            notices.push(n.clone());
+        }
+        matches!(e, EngineEvent::Prompt(_))
+    })
+    .await;
+    let EngineEvent::Prompt(UserPrompt { id, .. }) = prompt else { unreachable!() };
+    h.engine.answer_prompt(id, PromptAnswer::Skip).await;
+    notices.extend(notices_until_stopped(&mut rx).await);
+    assert_eq!(finished_count(&notices, "pk"), 1, "{notices:?}");
+}
+
+/// A: nothing finished, nothing to announce.
+#[tokio::test]
+async fn package_of_only_skipped_links_is_not_finished() {
+    let h = harness().await;
+    h.settings(|s| s.general.file_exists = FileExistsPolicy::Skip).await;
+    std::fs::create_dir_all(&h.downloads).unwrap();
+    for n in ["a.bin", "b.bin"] {
+        std::fs::write(h.target(n), b"there").unwrap();
+    }
+    let list = urls(&h, &["a.bin", "b.bin"], 3_000, None);
+    h.add("pk", &list).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let notices = notices_until_stopped(&mut rx).await;
+    assert_eq!(finished_count(&notices, "pk"), 0, "{notices:?}");
+}
+
+/// Makes copying `path` slow in both directions of a move between `from` and `to`, as
+/// if the two folders were on different volumes.
+fn slow_both_ways(from: &Path, to: &Path, pause: Duration) -> Vec<fault::SlowCopyGuard> {
+    vec![fault::slow_copy(from, pause), fault::slow_copy(to, pause)]
+}
+
+/// B: two files cross volumes; the cancel lands on the second. Nothing is copied back:
+/// the first source was never deleted, so shutdown returns promptly.
+#[tokio::test]
+async fn cancelled_copy_of_two_files_copies_nothing_back() {
+    let mut h = harness().await;
+    const LEN: usize = 3 * 1024 * 1024;
+    let list = urls(&h, &["one.bin", "two.bin"], LEN, None);
+    let (p, _) = h.add("pk", &list).await;
+    h.engine.start().await;
+    h.until("finished", all_finished).await;
+    let dest = h.downloads.join("dest");
+    let pause = Duration::from_millis(400);
+    let mut guards = slow_both_ways(&h.target("one.bin"), &dest.join("one.bin"), pause);
+    guards.extend(slow_both_ways(&h.target("two.bin"), &dest.join("two.bin"), pause));
+    let engine = h.engine.clone();
+    let patch = folder_patch(p.id, &dest);
+    let moving = tokio::spawn(async move { engine.update_package(patch).await });
+    until_exists(&dest.join("two.bin")).await;
+    assert!(h.target("one.bin").exists(), "a source was deleted before every copy was done");
+    let closing = Instant::now();
+    h.engine.shutdown().await;
+    let took = closing.elapsed();
+    let _ = moving.await;
+    assert!(took < Duration::from_secs(2), "shutdown took {took:?}: a file was copied back");
+    for (i, n) in ["one.bin", "two.bin"].iter().enumerate() {
+        assert_eq!(std::fs::read(h.target(n)).unwrap(), pattern_bytes(LEN, i as u8 + 1));
+        assert!(!dest.join(n).exists(), "{n}: destination copy left behind");
+    }
+    let dir = h.data.path().join("engine");
+    let engine = Engine::open(config(&dir, &h.downloads, h.secrets.clone())).await.unwrap();
+    assert_eq!(engine.snapshot().await.packages[0].save_to, h.downloads.display().to_string());
+    engine.shutdown().await;
+}
+
+/// B: one link; its `.part` has crossed when the cancel lands on its `.part.state`.
+#[tokio::test]
+async fn cancelled_copy_of_part_and_state_keeps_both_in_place() {
+    let mut h = harness().await;
+    const LEN: usize = 4 * 1024 * 1024;
+    let url = h.file("/p.bin", LEN, 3, Some(1024 * 1024));
+    let (p, l) = h.add("pk", &[url]).await;
+    h.engine.start().await;
+    h.until("over a block", |s| link_in(s, l[0].id).bytes_loaded > 1024 * 1024).await;
+    h.engine.stop().await;
+    let (src, dst) = (h.target("p.bin"), h.downloads.join("dest").join("p.bin"));
+    let (part_bytes, state_bytes) = (std::fs::read(part(&src)).unwrap(), std::fs::read(part_state(&src)).unwrap());
+    let pause = Duration::from_millis(600);
+    let mut guards = slow_both_ways(&part(&src), &part(&dst), pause);
+    guards.extend(slow_both_ways(&part_state(&src), &part_state(&dst), pause));
+    let engine = h.engine.clone();
+    let patch = folder_patch(p.id, &h.downloads.join("dest"));
+    let moving = tokio::spawn(async move { engine.update_package(patch).await });
+    until_exists(&part_state(&dst)).await;
+    assert!(part(&src).exists(), "the .part was deleted before its state was copied");
+    let closing = Instant::now();
+    h.engine.shutdown().await;
+    let took = closing.elapsed();
+    let _ = moving.await;
+    assert!(took < Duration::from_secs(2), "shutdown took {took:?}: the .part was copied back");
+    assert_eq!(std::fs::read(part(&src)).unwrap(), part_bytes);
+    assert_eq!(std::fs::read(part_state(&src)).unwrap(), state_bytes);
+    assert!(!part(&dst).exists() && !part_state(&dst).exists());
+}
+
+/// C: a reset and a removal issued while a move holds their links still happen when
+/// the app closes right after.
+#[tokio::test]
+async fn shutdown_runs_commands_waiting_for_a_move() {
+    let mut h = harness().await;
+    const BIG: usize = 3 * 1024 * 1024;
+    let big = h.file("/big.bin", BIG, 1, None);
+    let x = h.file("/x.bin", 3_000, 2, None);
+    let r = h.file("/r.bin", 400_000, 3, Some(100_000));
+    let (p, l) = h.add("pk", &[big, x, r]).await;
+    h.engine.start().await;
+    h.until("big and x done, r under way", |s| {
+        state_of(s, l[0].id) == LinkState::Finished
+            && state_of(s, l[1].id) == LinkState::Finished
+            && link_in(s, l[2].id).bytes_loaded > 0
+    })
+    .await;
+    h.engine.stop().await;
+    assert!(part(&h.target("r.bin")).exists());
+    let dest = h.downloads.join("dest");
+    let _slow = slow_both_ways(&h.target("big.bin"), &dest.join("big.bin"), Duration::from_millis(800));
+    let engine = h.engine.clone();
+    let patch = folder_patch(p.id, &dest);
+    let moving = tokio::spawn(async move { engine.update_package(patch).await });
+    until_exists(&dest.join("big.bin")).await;
+    tokio::join!(
+        h.engine.reset(links(&[&l[2]])),
+        h.engine.remove(links(&[&l[1]]), RemoveMode::WithFiles),
+        h.engine.shutdown()
+    );
+    let _ = moving.await;
+
+    let dir = h.data.path().join("engine");
+    let engine = Engine::open(config(&dir, &h.downloads, h.secrets.clone())).await.unwrap();
+    let snap = engine.snapshot().await;
+    let folder = PathBuf::from(&snap.packages[0].save_to);
+    assert!(snap.links.iter().all(|x| x.id != l[1].id), "the removal happened");
+    assert!(!folder.join("x.bin").exists() && !dest.join("x.bin").exists(), "x.bin deleted");
+    assert_eq!(state_of(&snap, l[2].id), LinkState::Queued);
+    assert_eq!(link_in(&snap, l[2].id).bytes_loaded, 0);
+    assert!(!part(&folder.join("r.bin")).exists() && !part(&dest.join("r.bin")).exists());
+    engine.shutdown().await;
+}

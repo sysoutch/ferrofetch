@@ -114,10 +114,15 @@ impl Actor {
     }
 
     /// The files have moved (or not): apply the edit or warn, then release the holds.
-    pub(super) fn on_relocated(&mut self, job: u64, result: Result<(), String>) {
+    pub(super) fn on_relocated(&mut self, job: u64, result: MoveResult) {
         let Some(pending) = self.moves.remove(&job) else { return };
         match result {
-            Ok(()) => (pending.edit)(self),
+            Ok(leftover) => {
+                (pending.edit)(self);
+                if let Some(text) = leftover {
+                    self.emit(EngineEvent::Notice(Notice::Warning { text }));
+                }
+            }
             Err(text) => self.emit(EngineEvent::Notice(Notice::Warning { text })),
         }
         for id in pending.links {
@@ -131,6 +136,10 @@ impl Actor {
     }
 }
 
+/// `Ok` when every file is in its new place (with a note if an old copy could not be
+/// deleted); `Err` with what went wrong when the change must not be applied.
+pub(crate) type MoveResult = Result<Option<String>, String>;
+
 /// One link's files to move.
 struct FileMove {
     from: PathBuf,
@@ -139,17 +148,30 @@ struct FileMove {
     finished: bool,
 }
 
-/// How one file is moved; a parameter so tests can make a move or a move back fail.
-type Mover<'a> = &'a dyn Fn(&Path, &Path, &AtomicBool) -> io::Result<()>;
+/// How a file reached its new place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Moved {
+    /// Same volume: the file is gone from the old place.
+    Renamed,
+    /// Across volumes: a full copy is at the new place; the original is still there.
+    Copied,
+}
 
-fn move_all(moves: &[FileMove], cancel: &AtomicBool) -> Result<(), String> {
+/// How one file is moved; a parameter so tests can make a move or a move back fail.
+type Mover<'a> = &'a dyn Fn(&Path, &Path, &AtomicBool) -> io::Result<Moved>;
+
+fn move_all(moves: &[FileMove], cancel: &AtomicBool) -> MoveResult {
     move_all_with(moves, cancel, &move_file)
 }
 
 /// Moves the files that exist: the finished file of a finished link, and any `.part`
-/// with its `.part.state`. Nothing is overwritten. On a failure the files already moved
-/// go back; any that cannot is named with where it is now.
-fn move_all_with(moves: &[FileMove], cancel: &AtomicBool, mover: Mover<'_>) -> Result<(), String> {
+/// with its `.part.state`. Nothing is overwritten.
+///
+/// Copies across volumes keep their originals until every file of the change is in
+/// place, so undoing a cancelled or failed move only deletes copies (fast) and never
+/// copies anything back. Renamed files are renamed back. Whatever cannot be undone is
+/// named in the error with where it is now.
+fn move_all_with(moves: &[FileMove], cancel: &AtomicBool, mover: Mover<'_>) -> MoveResult {
     let mut files: Vec<(PathBuf, PathBuf)> = Vec::new();
     for m in moves {
         if m.finished && m.from.exists() {
@@ -170,24 +192,50 @@ fn move_all_with(moves: &[FileMove], cancel: &AtomicBool, mover: Mover<'_>) -> R
             return Err(cannot(from, to, "a file with that name is already there"));
         }
     }
-    // Putting files back must not be cut short by a shutdown.
+    // Undoing must not be cut short by a shutdown.
     let never = AtomicBool::new(false);
-    for (i, (from, to)) in files.iter().enumerate() {
-        if let Err(e) = mover(from, to, cancel) {
-            let mut text = cannot(from, to, &e.to_string());
-            for (back_to, now_at) in files[..i].iter().rev() {
-                if let Err(e) = mover(now_at, back_to, &never) {
-                    text.push_str(&format!(
-                        " {} could not be put back ({e}); it is now at {}.",
-                        back_to.display(),
-                        now_at.display()
-                    ));
+    let mut done: Vec<(&PathBuf, &PathBuf, Moved)> = Vec::new();
+    for (from, to) in &files {
+        match mover(from, to, cancel) {
+            Ok(how) => done.push((from, to, how)),
+            Err(e) => {
+                let mut text = cannot(from, to, &e.to_string());
+                for (original, now_at, how) in done.into_iter().rev() {
+                    let undone = match how {
+                        Moved::Renamed => mover(now_at, original, &never).map(|_| ()),
+                        Moved::Copied => fs::remove_file(now_at),
+                    };
+                    match (how, undone) {
+                        (_, Ok(())) => {}
+                        (Moved::Renamed, Err(e)) => text.push_str(&format!(
+                            " {} could not be put back ({e}); it is now at {}.",
+                            original.display(),
+                            now_at.display()
+                        )),
+                        (Moved::Copied, Err(e)) => text.push_str(&format!(
+                            " The copy at {} could not be deleted ({e}); the original is still at {}.",
+                            now_at.display(),
+                            original.display()
+                        )),
+                    }
                 }
+                return Err(text);
             }
-            return Err(text);
         }
     }
-    Ok(())
+    // Every file is in its new place: only now do the originals of copies go.
+    let mut leftover = String::new();
+    for (original, _, how) in &done {
+        if *how == Moved::Copied {
+            if let Err(e) = fs::remove_file(original) {
+                leftover.push_str(&format!(
+                    "The old copy at {} could not be deleted ({e}). ",
+                    original.display()
+                ));
+            }
+        }
+    }
+    Ok((!leftover.is_empty()).then(|| leftover.trim_end().to_string()))
 }
 
 fn cannot(from: &Path, to: &Path, why: &str) -> String {
@@ -199,26 +247,29 @@ fn same_file(a: &Path, b: &Path) -> bool {
     matches!((fs::canonicalize(a), fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Rename, or copy and delete when the folders are on different volumes. A rename is
-/// instant and always completes; a copy stops between blocks once `cancel` is set.
-fn move_file(from: &Path, to: &Path, cancel: &AtomicBool) -> io::Result<()> {
+/// Rename, or copy when the folders are on different volumes. A rename is instant and
+/// always completes; a copy stops between blocks once `cancel` is set.
+fn move_file(from: &Path, to: &Path, cancel: &AtomicBool) -> io::Result<Moved> {
     if let Some(parent) = to.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     #[cfg(feature = "test-util")]
     if let Some(pause) = crate::transfer::fault::copy_pause(from) {
-        return copy_then_delete(from, to, cancel, Some(pause));
+        return copy_file(from, to, cancel, Some(pause)).map(|()| Moved::Copied);
     }
     match fs::rename(from, to) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => copy_then_delete(from, to, cancel, None),
+        Ok(()) => Ok(Moved::Renamed),
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
+            copy_file(from, to, cancel, None).map(|()| Moved::Copied)
+        }
         Err(e) => Err(e),
     }
 }
 
-/// Copies in blocks, then deletes the source. Never replaces an existing file; when it
-/// fails or is cancelled, the partial copy is removed and the source is left untouched.
-fn copy_then_delete(
+/// Copies in blocks. Never replaces an existing file; leaves the source alone. When it
+/// fails or is cancelled the partial copy is deleted, and if even that fails the error
+/// says where it is.
+fn copy_file(
     from: &Path,
     to: &Path,
     cancel: &AtomicBool,
@@ -229,8 +280,13 @@ fn copy_then_delete(
     let mut target = File::options().write(true).create_new(true).open(to)?;
     let copied = copy_blocks(&mut source, &mut target, cancel, pause);
     drop((source, target));
-    if let Err(e) = copied.and_then(|()| fs::remove_file(from)) {
-        let _ = fs::remove_file(to);
+    if let Err(e) = copied {
+        if let Err(cleanup) = fs::remove_file(to) {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("{e}; the partial copy at {} could not be deleted ({cleanup})", to.display()),
+            ));
+        }
         return Err(e);
     }
     Ok(())
@@ -304,9 +360,9 @@ mod tests {
         fs::write(&a, "done").unwrap();
         fs::write(part_path_for(&a), "part").unwrap();
         // The finished file moves; the `.part` fails; moving the file back fails too.
-        let mover = |from: &Path, to: &Path, _: &AtomicBool| -> io::Result<()> {
+        let mover = |from: &Path, to: &Path, _: &AtomicBool| -> io::Result<Moved> {
             if from == a.as_path() {
-                fs::rename(from, to)
+                fs::rename(from, to).map(|()| Moved::Renamed)
             } else {
                 Err(io::Error::other("refused"))
             }
@@ -323,19 +379,51 @@ mod tests {
         let go = AtomicBool::new(false);
         fs::write(&a, "a").unwrap();
         fs::write(&b, "b").unwrap();
-        assert!(copy_then_delete(&a, &b, &go, None).is_err());
+        assert!(copy_file(&a, &b, &go, None).is_err());
         assert_eq!(fs::read_to_string(&b).unwrap(), "b");
         assert_eq!(fs::read_to_string(&a).unwrap(), "a");
         fs::remove_file(&b).unwrap();
 
         let stop = AtomicBool::new(true);
-        let err = copy_then_delete(&a, &b, &stop, None).unwrap_err();
+        let err = copy_file(&a, &b, &stop, None).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert!(!b.exists(), "the partial copy is removed");
         assert_eq!(fs::read_to_string(&a).unwrap(), "a");
 
-        copy_then_delete(&a, &b, &go, None).unwrap();
-        assert!(!a.exists());
+        copy_file(&a, &b, &go, None).unwrap();
         assert_eq!(fs::read_to_string(&b).unwrap(), "a");
+        assert!(a.exists(), "a copy leaves the original for the caller to remove");
+    }
+
+    #[test]
+    fn copies_keep_originals_until_all_are_in_place() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (a, b) = (dir.path().join("a.bin"), dir.path().join("far").join("a.bin"));
+        fs::write(&a, "done").unwrap();
+        fs::write(part_path_for(&a), "part").unwrap();
+        let copier = |from: &Path, to: &Path, c: &AtomicBool| -> io::Result<Moved> {
+            fs::create_dir_all(to.parent().unwrap())?;
+            copy_file(from, to, c, None).map(|()| Moved::Copied)
+        };
+        // All copies succeed: then, and only then, the originals go.
+        move_all_with(&plan(&a, &b, true), &AtomicBool::new(false), &copier).unwrap();
+        assert!(!a.exists() && !part_path_for(&a).exists());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "done");
+
+        // The second copy fails: the first copy is deleted, the original never moved.
+        fs::write(&a, "again").unwrap();
+        fs::write(part_path_for(&a), "part").unwrap();
+        fs::remove_file(&b).unwrap();
+        fs::remove_file(part_path_for(&b)).unwrap();
+        let failing = |from: &Path, to: &Path, c: &AtomicBool| -> io::Result<Moved> {
+            if from == part_path_for(&a) {
+                return Err(io::Error::other("cancelled"));
+            }
+            copier(from, to, c)
+        };
+        assert!(move_all_with(&plan(&a, &b, true), &AtomicBool::new(false), &failing).is_err());
+        assert_eq!(fs::read_to_string(&a).unwrap(), "again");
+        assert!(part_path_for(&a).exists());
+        assert!(!b.exists(), "the first copy was deleted");
     }
 }
