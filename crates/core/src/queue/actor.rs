@@ -1,8 +1,9 @@
 //! The engine task: owns the model, runs the message loop, starts transfers and settles
 //! how they end. Other files of this folder add the actions as further `impl Actor` blocks.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -16,6 +17,8 @@ use tokio::time::{interval, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 use super::dirty::Dirty;
+use super::holds::{self, Holds, Touch};
+use super::relocate::PendingMove;
 use super::progress::{self, LinkProgress, SpeedMeter};
 use super::scheduler::{self, Busy, Limits};
 use super::transfer::{self, ExistsChoice, Job};
@@ -82,8 +85,18 @@ pub(crate) struct Actor {
     /// announced as "all finished".
     pub(super) started_any: bool,
     pub(super) running: HashMap<LinkId, Running>,
-    /// Links whose files are being deleted; nothing may start them until that is done.
-    pub(super) held: HashSet<LinkId>,
+    /// Links and packages whose files are being moved or deleted: nothing starts them,
+    /// and commands touching them wait in `parked`.
+    pub(super) holds: Holds,
+    parked: Vec<(Touch, Command)>,
+    /// Location changes in progress, by job number.
+    pub(super) moves: HashMap<u64, PendingMove>,
+    pub(super) next_move: u64,
+    /// One receiver per file job still running; closes when the job is done.
+    file_jobs: Vec<watch::Receiver<()>>,
+    /// Set on shutdown: copies across volumes stop between blocks.
+    pub(super) file_cancel: Arc<AtomicBool>,
+    shutting_down: bool,
     pub(super) waiting: HashMap<LinkId, Waiting>,
     /// Attempt number the next run of a link continues with, after a retry wait.
     pub(super) retry_attempt: HashMap<LinkId, u32>,
@@ -102,10 +115,13 @@ pub(crate) struct Actor {
     tasks: Arc<Mutex<JoinSet<()>>>,
     pub(super) me: WeakUnboundedSender<Msg>,
     pub(super) warnings: Vec<String>,
-    /// Files are being moved for a location change; commands wait in `backlog` until
-    /// the change is applied, so none acts on the list halfway through.
-    pub(super) relocating: bool,
-    pub(super) backlog: VecDeque<Command>,
+}
+
+/// What the loop does after a message.
+enum Flow {
+    Continue,
+    /// Shut down, then answer this caller (none when every handle is gone).
+    Exit(Option<Reply>),
 }
 
 /// Prompt ids start here and count up.
@@ -122,7 +138,13 @@ impl Actor {
             run_state: RunState::Stopped,
             started_any: false,
             running: HashMap::new(),
-            held: HashSet::new(),
+            holds: Holds::default(),
+            parked: Vec::new(),
+            moves: HashMap::new(),
+            next_move: 0,
+            file_jobs: Vec::new(),
+            file_cancel: Arc::new(AtomicBool::new(false)),
+            shutting_down: false,
             waiting: HashMap::new(),
             retry_attempt: HashMap::new(),
             exists_answer: HashMap::new(),
@@ -138,8 +160,6 @@ impl Actor {
             tasks: parts.tasks,
             me: parts.me,
             warnings: parts.warnings,
-            relocating: false,
-            backlog: VecDeque::new(),
         };
         actor.apply_speed_limit();
         actor
@@ -152,56 +172,93 @@ impl Actor {
         let mut flush = ticker(STORE_FLUSH_MS);
         let mut countdown = ticker(COUNTDOWN_INTERVAL_MS);
         loop {
-            let keep_going = tokio::select! {
+            let flow = tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(msg) => self.handle(msg).await,
                     // Every `Engine` handle is gone: wind down as a shutdown would.
-                    None => {
-                        self.shutdown().await;
-                        false
-                    }
+                    None => Flow::Exit(None),
                 },
                 _ = progress.tick() => {
                     self.progress_tick();
-                    true
+                    Flow::Continue
                 }
                 _ = flush.tick() => {
                     self.save_now();
-                    true
+                    Flow::Continue
                 }
                 _ = countdown.tick() => {
                     self.countdown();
-                    true
+                    Flow::Continue
                 }
             };
             self.publish();
-            if !keep_going {
+            if let Flow::Exit(reply) = flow {
+                self.shutdown(&mut rx).await;
+                if let Some(reply) = reply {
+                    let _ = reply.send(());
+                }
                 break;
             }
         }
     }
 
-    async fn handle(&mut self, msg: Msg) -> bool {
+    async fn handle(&mut self, msg: Msg) -> Flow {
         match msg {
-            // A snapshot only reads, so it need not wait for a move to finish.
-            Msg::Command(cmd) if self.relocating && !matches!(cmd, Command::Snapshot(_)) => {
-                self.backlog.push_back(cmd)
+            Msg::Command(Command::Shutdown(reply)) => return Flow::Exit(Some(reply)),
+            Msg::Command(cmd) => {
+                let prompt_link = match &cmd {
+                    Command::AnswerPrompt(id, ..) => self.prompts.get(id).copied(),
+                    _ => None,
+                };
+                match holds::touches(&cmd, &self.model, prompt_link) {
+                    // Waits for the file work on what it touches, and behind any earlier
+                    // waiting command about the same items, so their order holds.
+                    Some(t) if self.holds.blocks(&t) || self.parked.iter().any(|(p, _)| p.overlaps(&t)) => {
+                        self.parked.push((t, cmd))
+                    }
+                    _ => self.command(cmd).await,
+                }
             }
-            Msg::Command(cmd) => return self.command(cmd).await,
-            Msg::Internal(Internal::Relocated { links, result, edit, reply }) => {
-                return self.on_relocated(links, result, edit, reply).await
-            }
-            Msg::Internal(Internal::Renamed { link, run, name }) => self.on_renamed(link, run, name),
-            Msg::Internal(Internal::Ended { link, run, outcome }) => self.on_ended(link, run, outcome),
-            Msg::Internal(Internal::WaitOver { link, run }) => self.on_wait_over(link, run),
-            Msg::Internal(Internal::Cleaned { release, failed, reply }) => {
-                self.on_cleaned(release, failed, reply)
+            Msg::Internal(internal) => {
+                self.internal(internal);
+                self.unpark().await;
             }
         }
-        true
+        Flow::Continue
     }
 
-    pub(super) async fn command(&mut self, cmd: Command) -> bool {
+    fn internal(&mut self, msg: Internal) {
+        match msg {
+            Internal::Renamed { link, run, name } => self.on_renamed(link, run, name),
+            Internal::Ended { link, run, outcome } => self.on_ended(link, run, outcome),
+            Internal::WaitOver { link, run } => self.on_wait_over(link, run),
+            Internal::Cleaned { release, failed, reply } => self.on_cleaned(release, failed, reply),
+            Internal::ReadyToMove { job } => self.on_ready_to_move(job),
+            Internal::Relocated { job, result } => self.on_relocated(job, result),
+        }
+    }
+
+    /// Runs the waiting commands that are free now, in the order they came.
+    async fn unpark(&mut self) {
+        if self.parked.is_empty() {
+            return;
+        }
+        let parked = std::mem::take(&mut self.parked);
+        for (touch, cmd) in parked {
+            if self.shutting_down {
+                // Their callers see the engine closed; nothing new starts now.
+                continue;
+            }
+            let behind = self.parked.iter().any(|(p, _)| p.overlaps(&touch));
+            if self.holds.blocks(&touch) || behind {
+                self.parked.push((touch, cmd));
+            } else {
+                self.command(cmd).await;
+            }
+        }
+    }
+
+    async fn command(&mut self, cmd: Command) {
         match cmd {
             Command::Snapshot(reply) => {
                 let _ = reply.send(self.snapshot());
@@ -252,10 +309,7 @@ impl Actor {
             Command::UpdatePackage(patch, reply) => self.update_package(patch, reply),
             Command::UpdateLink(patch, reply) => self.update_link(patch, reply),
             Command::Merge(sel, name, reply) => self.merge_packages(sel, name, reply),
-            Command::Split(links, name, reply) => {
-                self.split_to_new_package(links, name);
-                self.reply(reply);
-            }
+            Command::Split(links, name, reply) => self.split_to_new_package(links, name, reply),
             Command::UpdateSettings(s, reply) => {
                 self.update_settings(s).await;
                 self.reply(reply);
@@ -272,13 +326,9 @@ impl Actor {
                 self.answer_prompt(id, answer);
                 self.reply(reply);
             }
-            Command::Shutdown(reply) => {
-                self.shutdown().await;
-                let _ = reply.send(());
-                return false;
-            }
+            // Handled by the loop before any command is run.
+            Command::Shutdown(reply) => drop(reply),
         }
-        true
     }
 
     /// Answers a caller after the events of what it asked for are out, so a call that
@@ -344,6 +394,27 @@ impl Actor {
         }
     }
 
+    /// Runs file work (deleting, moving) whose report the engine must see even while it
+    /// shuts down: the job keeps the channel open until it has reported, and shutdown
+    /// waits for every job still running.
+    pub(super) fn spawn_file_job(
+        &mut self,
+        work: impl std::future::Future<Output = Internal> + Send + 'static,
+    ) {
+        let (done, running) = watch::channel(());
+        // Receivers of finished jobs report their sender gone.
+        self.file_jobs.retain(|r| r.has_changed().is_ok());
+        self.file_jobs.push(running);
+        let tx = self.me.upgrade();
+        self.spawn(async move {
+            let report = work.await;
+            if let Some(tx) = tx {
+                let _ = tx.send(Msg::Internal(report));
+            }
+            drop(done);
+        });
+    }
+
     pub(super) fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
         let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
         // Finished tasks stay in the set until reaped.
@@ -405,8 +476,8 @@ impl Actor {
                 *per_host.entry(r.host.clone()).or_default() += 1;
             }
             let targets: HashSet<PathBuf> = self.running.values().map(|r| r.target.clone()).collect();
-            let (running, held) = (&self.running, &self.held);
-            let blocked = |id: LinkId| running.contains_key(&id) || held.contains(&id);
+            let (running, holds) = (&self.running, &self.holds);
+            let blocked = |id: LinkId| running.contains_key(&id) || holds.link_held(id);
             let busy = Busy {
                 total: running.len(),
                 per_host: &per_host,
@@ -549,7 +620,8 @@ impl Actor {
         }
         let Some(r) = self.running.remove(&id) else { return };
         if let Some(link) = self.model.link_mut(id) {
-            if let Some(bytes) = r.progress.bytes() {
+            // A reset already set the count to zero; its old transfer must not undo that.
+            if let (Some(bytes), false) = (r.progress.bytes(), r.intent == Some(Intent::Discard)) {
                 link.bytes_loaded = bytes;
             }
             link.speed_bps = 0;
@@ -655,7 +727,7 @@ impl Actor {
     }
 
     /// Once the runs of `links` have ended, deletes `delete` (off the runtime), releases
-    /// `release` for scheduling and answers `reply`.
+    /// the holds on `release` (taken by the caller) and answers `reply`.
     pub(super) fn after_ended(
         &mut self,
         links: &[LinkId],
@@ -665,8 +737,7 @@ impl Actor {
     ) {
         let mut ends: Vec<watch::Receiver<()>> =
             links.iter().filter_map(|l| self.running.get(l)).map(|r| r.ended.clone()).collect();
-        let me = self.me.clone();
-        self.spawn(async move {
+        self.spawn_file_job(async move {
             for end in &mut ends {
                 // Only ever errors, when the transfer task drops its sender.
                 while end.changed().await.is_ok() {}
@@ -676,15 +747,13 @@ impl Actor {
             } else {
                 tokio::task::spawn_blocking(move || delete_files(delete)).await.unwrap_or_default()
             };
-            if let Some(tx) = me.upgrade() {
-                let _ = tx.send(Msg::Internal(Internal::Cleaned { release, failed, reply }));
-            }
+            Internal::Cleaned { release, failed, reply }
         });
     }
 
     fn on_cleaned(&mut self, release: Vec<LinkId>, failed: Vec<(LinkId, String)>, reply: Option<Reply>) {
         for id in release {
-            self.held.remove(&id);
+            self.holds.release_link(id);
         }
         for (id, reason) in failed {
             // A removed link is gone from the list, so the warning is the only trace.
@@ -741,9 +810,14 @@ impl Actor {
         }
     }
 
-    /// Stops every transfer (their links go back to `Queued`), waits for them to end,
-    /// writes everything and closes the database.
-    pub(super) async fn shutdown(&mut self) {
+    /// Stops every transfer (their links go back to `Queued`), lets every file job
+    /// finish and settles what it reports (deletions, moves; a copy across volumes stops
+    /// early and is undone), writes everything and closes the database.
+    async fn shutdown(&mut self, rx: &mut UnboundedReceiver<Msg>) {
+        self.shutting_down = true;
+        self.file_cancel.store(true, Ordering::SeqCst);
+        // Commands still waiting are dropped: their callers see the engine closed.
+        self.parked.clear();
         let ids: Vec<LinkId> = self.running.keys().copied().collect();
         self.stop_runs(&ids, Intent::Requeue, LinkState::Queued);
         self.set_run_state(RunState::Stopped);
@@ -751,7 +825,30 @@ impl Actor {
         for mut end in ends {
             while end.changed().await.is_ok() {}
         }
+        // A report can start another job (a move after its transfers ended), so repeat
+        // until no job runs and nothing is left to read.
+        loop {
+            for mut job in std::mem::take(&mut self.file_jobs) {
+                while job.changed().await.is_ok() {}
+            }
+            let mut read_any = false;
+            while let Ok(msg) = rx.try_recv() {
+                read_any = true;
+                match msg {
+                    Msg::Internal(internal) => self.internal(internal),
+                    // Arrived after the shutdown: the caller sees the engine closed.
+                    Msg::Command(_) => {}
+                }
+            }
+            if !read_any && self.file_jobs.is_empty() {
+                break;
+            }
+        }
+        // Normally empty by now: every end report was read above.
         for (id, r) in std::mem::take(&mut self.running) {
+            if r.intent == Some(Intent::Discard) {
+                continue;
+            }
             if let (Some(link), Some(bytes)) = (self.model.link_mut(id), r.progress.bytes()) {
                 link.bytes_loaded = bytes;
                 link.speed_bps = 0;

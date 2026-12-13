@@ -8,6 +8,7 @@ mod client;
 mod config;
 mod control;
 mod dirty;
+mod holds;
 mod model;
 mod persist;
 mod progress;
@@ -73,8 +74,10 @@ pub(crate) enum Internal {
     WaitOver { link: LinkId, run: u64 },
     /// Transfers that had to end first have ended and their files are deleted.
     Cleaned { release: Vec<LinkId>, failed: Vec<(LinkId, String)>, reply: Option<Reply> },
-    /// Files of `links` were moved for a location change (or could not be).
-    Relocated { links: Vec<LinkId>, result: Result<(), String>, edit: relocate::Edit, reply: Reply },
+    /// The transfers of a location change have ended; its files can move.
+    ReadyToMove { job: u64 },
+    /// The files of a location change were moved (or could not be).
+    Relocated { job: u64, result: Result<(), String> },
 }
 
 pub(crate) enum Msg {

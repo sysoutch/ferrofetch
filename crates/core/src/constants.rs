@@ -100,6 +100,10 @@ pub const EVENT_BUFFER: usize = 4096;
 /// value. Smooths the jumps a 250 ms window shows without hiding real changes for long.
 pub const SPEED_SMOOTHING_PERCENT: u64 = 30;
 
+/// Bytes copied at a time when a move crosses volumes; between blocks the copy checks
+/// whether the engine is closing, so a multi-GB copy never holds up a shutdown.
+pub const COPY_BLOCK: usize = 1024 * 1024;
+
 /// Package name used when links are added without one.
 pub const DEFAULT_PACKAGE_NAME: &str = "Downloads";
 

@@ -82,7 +82,7 @@ impl Actor {
             if !in_downloads
                 || link.state == LinkState::Finished
                 || self.running.contains_key(&id)
-                || self.held.contains(&id)
+                || self.holds.link_held(id)
                 || self.target_in_use(id)
             {
                 continue;
@@ -136,7 +136,7 @@ impl Actor {
             if finished {
                 delete.push((id, target));
             }
-            self.held.insert(id);
+            self.holds.hold_link(id);
             if let Some(link) = self.model.link_mut(id) {
                 link.state = LinkState::Queued;
                 link.bytes_loaded = 0;
