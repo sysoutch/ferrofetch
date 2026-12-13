@@ -48,3 +48,12 @@ pub const RESERVED_DEVICE_NAMES: &[&str] = &[
     "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
     "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 ];
+
+/// Largest piece read from the network and charged to the speed limiter at once. Small
+/// enough that pause mode reacts within a fraction of a second, large enough that the
+/// per-piece bookkeeping stays negligible.
+pub const READ_BLOCK: usize = 16 * 1024;
+
+/// What a paused transfer may still move per second, whatever the configured limit.
+/// Keeps connections alive (servers do not time them out) while freeing the link.
+pub const PAUSE_TRICKLE_BPS: u64 = 10 * 1024;

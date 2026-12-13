@@ -57,7 +57,7 @@ async fn download(req: DownloadRequest, sink: Arc<CountingSink>) -> Result<PathB
         &reqwest::Client::new(),
         req,
         sink,
-        Arc::new(Limiter::unlimited()),
+        Limiter::unlimited(),
         CancellationToken::new(),
     )
     .await
@@ -173,7 +173,7 @@ async fn cancel_keeps_part_file() {
                 &reqwest::Client::new(),
                 req,
                 sink,
-                Arc::new(Limiter::unlimited()),
+                Limiter::unlimited(),
                 cancel,
             )
             .await

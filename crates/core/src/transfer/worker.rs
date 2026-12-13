@@ -14,7 +14,7 @@ use url::Url;
 
 use super::plan::ChunkRange;
 use super::writer::Piece;
-use crate::constants::{CHUNK_RETRIES, CHUNK_RETRY_PAUSE_MS};
+use crate::constants::{CHUNK_RETRIES, CHUNK_RETRY_PAUSE_MS, READ_BLOCK};
 use crate::error::TransferError;
 use crate::throttle::Limiter;
 
@@ -140,20 +140,25 @@ pub(crate) async fn pump(
         if data.is_empty() {
             continue;
         }
-        let n = data.len() as u64;
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(PumpError::Cancelled),
-            _ = limiter.take(data.len()) => {}
-        }
-        tokio::select! {
-            biased;
-            _ = cancel.cancelled() => return Err(PumpError::Cancelled),
-            sent = tx.send(Piece { chunk, data }) => sent.map_err(|_| PumpError::WriterGone)?,
-        }
-        *pos += n;
-        if let Some(left) = limit.as_mut() {
-            *left -= n;
+        // Split into blocks so the limiter is charged per block: one big network chunk
+        // must not slip past a pause or a low limit in a single gulp.
+        while !data.is_empty() {
+            let piece = data.split_to(data.len().min(READ_BLOCK));
+            let n = piece.len() as u64;
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(PumpError::Cancelled),
+                _ = limiter.take(piece.len()) => {}
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(PumpError::Cancelled),
+                sent = tx.send(Piece { chunk, data: piece }) => sent.map_err(|_| PumpError::WriterGone)?,
+            }
+            *pos += n;
+            if let Some(left) = limit.as_mut() {
+                *left -= n;
+            }
         }
     }
 }

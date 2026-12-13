@@ -87,7 +87,7 @@ fn spawn_download(
     cancel: CancellationToken,
 ) -> JoinHandle<Result<PathBuf, TransferError>> {
     tokio::spawn(async move {
-        run_download(&reqwest::Client::new(), req, sink, Arc::new(Limiter::unlimited()), cancel)
+        run_download(&reqwest::Client::new(), req, sink, Limiter::unlimited(), cancel)
             .await
     })
 }
