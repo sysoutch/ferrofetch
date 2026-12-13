@@ -9,9 +9,10 @@ use std::time::{Duration, Instant};
 use ferrofetch_core::engine::{Engine, EngineConfig};
 use ferrofetch_core::storage::{ChangeSet, MemorySecrets, Store};
 use ferrofetch_shared::{
-    AddLinksRequest, Availability, EngineEvent, ExtractState, LinkId, LinkInfo, LinkPatch,
-    LinkState, ListKind, MoveTarget, Notice, PackageId, PackageInfo, PackagePatch, Priority,
-    RemoveMode, RunState, Selection, Settings, Snapshot,
+    AddLinksRequest, Availability, EngineEvent, ExtractState, FileExistsPolicy, LinkId, LinkInfo,
+    LinkPatch, LinkState, ListKind, MoveTarget, Notice, PackageId, PackageInfo, PackagePatch,
+    Priority, PromptAnswer, PromptKind, ProxyEntry, ProxyKind, RemoveMode, RunState, Selection,
+    Settings, Snapshot, UserPrompt,
 };
 use ferrofetch_testserver::{pattern_bytes, Behaviour, TestServer};
 use tempfile::TempDir;
@@ -108,22 +109,31 @@ impl Harness {
 
     /// Returns the first snapshot for which `f` holds, re-checking after every event.
     async fn until(&mut self, what: &str, f: impl Fn(&Snapshot) -> bool) -> Snapshot {
-        let deadline = tokio::time::Instant::now() + WAIT;
-        loop {
-            let snap = self.engine.snapshot().await;
-            if f(&snap) {
-                return snap;
-            }
-            match tokio::time::timeout_at(deadline, self.rx.recv()).await {
-                Ok(Ok(_)) | Ok(Err(RecvError::Lagged(_))) => {}
-                Ok(Err(RecvError::Closed)) => panic!("event stream closed waiting for {what}"),
-                Err(_) => panic!("timed out waiting for {what}; states: {:?}", states(&snap)),
-            }
-        }
+        until_on(&self.engine, &mut self.rx, what, f).await
     }
 
     fn target(&self, name: &str) -> PathBuf {
         self.downloads.join(name)
+    }
+}
+
+async fn until_on(
+    engine: &Engine,
+    rx: &mut Receiver<EngineEvent>,
+    what: &str,
+    f: impl Fn(&Snapshot) -> bool,
+) -> Snapshot {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let snap = engine.snapshot().await;
+        if f(&snap) {
+            return snap;
+        }
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(_)) | Ok(Err(RecvError::Lagged(_))) => {}
+            Ok(Err(RecvError::Closed)) => panic!("event stream closed waiting for {what}"),
+            Err(_) => panic!("timed out waiting for {what}; states: {:?}", states(&snap)),
+        }
     }
 }
 
@@ -822,4 +832,332 @@ async fn remove_with_files_deletes_part_and_finished_file() {
     h.engine.remove(pkgs(&[&p3]), RemoveMode::ListOnly).await;
     assert!(h.target("keep.bin").exists());
     assert!(h.engine.snapshot().await.packages.is_empty());
+}
+
+// ---------------------------------------------------------------- prompts, settings, network
+
+#[tokio::test]
+async fn file_exists_ask_prompts_and_honours_answer() {
+    let mut h = harness().await;
+    const LEN: usize = 8_000;
+    let old = b"already here".to_vec();
+    std::fs::create_dir_all(&h.downloads).unwrap();
+    for n in ["a.bin", "b.bin", "c.bin", "d.bin"] {
+        std::fs::write(h.target(n), &old).unwrap();
+    }
+    let list = urls(&h, &["a.bin", "b.bin", "c.bin", "d.bin"], LEN, None);
+    let (_, l) = h.add("p", &list).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let mut prompts: HashMap<String, u64> = HashMap::new();
+    wait_for(&mut rx, |e| {
+        if let EngineEvent::Prompt(UserPrompt { id, kind: PromptKind::FileExists { path } }) = e {
+            let name = Path::new(path).file_name().unwrap().to_string_lossy().into_owned();
+            prompts.insert(name, *id);
+        }
+        prompts.len() == 4
+    })
+    .await;
+    let mut ids: Vec<u64> = prompts.values().copied().collect();
+    ids.sort();
+    assert_eq!(ids, [1, 2, 3, 4], "prompt ids count up from 1");
+    let snap = h.engine.snapshot().await;
+    assert_eq!(snap.run_state, RunState::Running, "an open question keeps the run going");
+    for (i, n) in ["a.bin", "b.bin", "c.bin", "d.bin"].iter().enumerate() {
+        assert_eq!(state_of(&snap, l[i].id), LinkState::NeedsInput { prompt_id: prompts[*n] });
+    }
+    assert_eq!(h.server.hits("/a.bin"), 0, "nothing is fetched before the answer");
+
+    h.engine.answer_prompt(prompts["a.bin"], PromptAnswer::Rename).await;
+    h.engine.answer_prompt(prompts["b.bin"], PromptAnswer::Skip).await;
+    h.engine.answer_prompt(prompts["c.bin"], PromptAnswer::Overwrite).await;
+    // Stopping a link withdraws its question.
+    h.engine.stop_items(links(&[&l[3]])).await;
+    let mut closed = Vec::new();
+    wait_for(&mut rx, |e| {
+        if let EngineEvent::PromptClosed(id) = e {
+            closed.push(*id);
+        }
+        closed.len() == 4
+    })
+    .await;
+    closed.sort();
+    assert_eq!(closed, [1, 2, 3, 4]);
+
+    let snap = h.until("answers applied", |s| s.run_state == RunState::Stopped).await;
+    let a = link_in(&snap, l[0].id);
+    assert_eq!((a.name.as_str(), &a.state), ("a (2).bin", &LinkState::Finished));
+    assert!(matches!(state_of(&snap, l[1].id), LinkState::Skipped { .. }));
+    assert_eq!(state_of(&snap, l[2].id), LinkState::Finished);
+    assert_eq!(state_of(&snap, l[3].id), LinkState::Stopped);
+    assert_eq!(std::fs::read(h.target("a.bin")).unwrap(), old);
+    assert_eq!(std::fs::read(h.target("a (2).bin")).unwrap(), pattern_bytes(LEN, 1));
+    assert_eq!(std::fs::read(h.target("b.bin")).unwrap(), old);
+    assert_eq!(std::fs::read(h.target("c.bin")).unwrap(), pattern_bytes(LEN, 3));
+    assert_eq!(std::fs::read(h.target("d.bin")).unwrap(), old);
+    // Answering a closed prompt again does nothing.
+    h.engine.answer_prompt(prompts["a.bin"], PromptAnswer::Overwrite).await;
+    assert_eq!(std::fs::read(h.target("a.bin")).unwrap(), old);
+}
+
+#[tokio::test]
+async fn file_exists_policies_apply_without_asking() {
+    let mut h = harness().await;
+    let old = b"old".to_vec();
+    std::fs::create_dir_all(&h.downloads).unwrap();
+    for (policy, name, seed) in [
+        (FileExistsPolicy::Skip, "s.bin", 1u8),
+        (FileExistsPolicy::Rename, "r.bin", 2),
+        (FileExistsPolicy::Overwrite, "o.bin", 3),
+    ] {
+        std::fs::write(h.target(name), &old).unwrap();
+        h.settings(|s| s.general.file_exists = policy).await;
+        let url = h.file(&format!("/{name}"), 3_000, seed, None);
+        let (_, l) = h.add(name, &[url]).await;
+        h.engine.start().await;
+        let snap = h.until("settled", |s| s.run_state == RunState::Stopped).await;
+        let link = link_in(&snap, l[0].id);
+        match policy {
+            FileExistsPolicy::Skip => {
+                assert!(matches!(link.state, LinkState::Skipped { .. }), "{:?}", link.state);
+                assert_eq!(std::fs::read(h.target(name)).unwrap(), old);
+            }
+            FileExistsPolicy::Rename => {
+                assert_eq!(link.name, "r (2).bin");
+                assert_eq!(std::fs::read(h.target("r (2).bin")).unwrap(), pattern_bytes(3_000, seed));
+                assert_eq!(std::fs::read(h.target(name)).unwrap(), old);
+            }
+            _ => assert_eq!(std::fs::read(h.target(name)).unwrap(), pattern_bytes(3_000, seed)),
+        }
+    }
+}
+
+#[tokio::test]
+async fn settings_change_applies_live() {
+    let mut h = harness().await;
+    h.settings(|s| {
+        s.general.max_downloads = 1;
+        s.general.max_per_host = 5;
+    })
+    .await;
+    let list = urls(&h, &["a.bin", "b.bin", "c.bin"], 60_000, Some(30_000));
+    let (p, _) = h.add("p", &list).await;
+    h.engine.start().await;
+    h.until("one downloading", |s| count_in(s, &LinkState::Downloading) == 1).await;
+    let mut rx = h.engine.subscribe();
+    h.settings(|s| s.general.max_downloads = 3).await;
+    let changed = wait_for(&mut rx, |e| matches!(e, EngineEvent::SettingsChanged(_))).await;
+    assert!(matches!(changed, EngineEvent::SettingsChanged(s) if s.general.max_downloads == 3));
+    h.until("three downloading", |s| count_in(s, &LinkState::Downloading) == 3).await;
+    h.engine.remove(pkgs(&[&p]), RemoveMode::WithFiles).await;
+
+    // The speed limit reaches transfers: held down while on, gone once switched off.
+    const LEN: usize = 400_000;
+    const LIMIT: u64 = 20_000;
+    const PROBE: u64 = 40_000;
+    h.settings(|s| {
+        s.general.speed_limit_bps = Some(LIMIT);
+        s.general.speed_limit_enabled = true;
+    })
+    .await;
+    let url = h.file("/limited.bin", LEN, 9, None);
+    let (_, l) = h.add("limited", &[url]).await;
+    let started = Instant::now();
+    h.engine.start().await;
+    h.until("probe bytes", |s| link_in(s, l[0].id).bytes_loaded >= PROBE).await;
+    let elapsed = started.elapsed();
+    // The bucket starts empty, so PROBE bytes need PROBE / LIMIT seconds at least.
+    assert!(elapsed >= Duration::from_millis(1_500), "limit not applied: {elapsed:?}");
+    // At the limit the rest would take 18 s, far past the wait below.
+    h.settings(|s| s.general.speed_limit_enabled = false).await;
+    h.until("finished unlimited", all_finished).await;
+    assert_eq!(std::fs::read(h.target("limited.bin")).unwrap(), pattern_bytes(LEN, 9));
+}
+
+#[tokio::test]
+async fn stored_login_is_used() {
+    let mut h = harness().await;
+    let creds = ("user".to_string(), "s3cret-pw".to_string());
+    let b = Behaviour { basic_auth: Some(creds.clone()), ..Behaviour::default() };
+    let url = h.server.add_file("/private.bin", pattern_bytes(9_000, 6), b);
+    let (_, l) = h.add("p", &[url]).await;
+    h.engine.start().await;
+    let snap = h.until("refused", |s| s.run_state == RunState::Stopped).await;
+    assert!(matches!(state_of(&snap, l[0].id), LinkState::Failed { reason } if reason.contains("401")));
+
+    h.engine.set_login("127.0.0.1".into(), creds.0.clone(), creds.1.clone()).await;
+    let snap = h.engine.snapshot().await;
+    assert!(snap.settings.login_hosts.iter().any(|x| x.host == "127.0.0.1" && x.username == "user"));
+    let file = std::fs::read_to_string(h.data.path().join("engine").join("settings.json")).unwrap();
+    assert!(!file.contains(&creds.1), "the password must not reach the settings file");
+    assert!(file.contains("127.0.0.1"));
+
+    h.engine.retry(links(&[&l[0]])).await;
+    h.engine.start().await;
+    h.until("finished", all_finished).await;
+    assert_eq!(std::fs::read(h.target("private.bin")).unwrap(), pattern_bytes(9_000, 6));
+
+    h.engine.remove_login("127.0.0.1".into()).await;
+    assert!(h.engine.snapshot().await.settings.login_hosts.is_empty());
+    let _ = &h.secrets;
+}
+
+#[tokio::test]
+async fn proxy_fallback_order() {
+    let mut h = harness().await;
+    let proxy = TestServer::start_proxy().await;
+    // Bound but not listening: connecting is refused, and the port stays taken, so no
+    // other server of this test run can end up on it.
+    let refusing = tokio::net::TcpSocket::new_v4().unwrap();
+    refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = refusing.local_addr().unwrap().port();
+    let entry = |port: u16, enabled: bool| ProxyEntry {
+        enabled,
+        kind: ProxyKind::Http,
+        host: "127.0.0.1".into(),
+        port,
+        username: None,
+    };
+    let unused = TestServer::start_proxy().await;
+    h.settings(|s| {
+        s.connection.proxies = vec![
+            entry(unused.port(), false),
+            entry(closed, true),
+            entry(proxy.port(), true),
+            entry(unused.port(), true),
+        ]
+    })
+    .await;
+    let list = urls(&h, &["a.bin", "b.bin"], 20_000, None);
+    h.add("p", &list).await;
+    h.engine.start().await;
+    h.until("finished", all_finished).await;
+    assert_eq!(std::fs::read(h.target("a.bin")).unwrap(), pattern_bytes(20_000, 1));
+    let hits = h.server.hits("/a.bin") + h.server.hits("/b.bin");
+    assert_eq!(proxy.requests(), hits, "every request went through the reachable proxy");
+    assert!(hits >= 2);
+    assert_eq!(unused.requests(), 0, "a disabled or later proxy is not used");
+}
+
+// ---------------------------------------------------------------- persistence
+
+/// What must survive a restart of a link: everything but live transfer figures and state.
+fn lasting(l: &LinkInfo) -> (LinkId, PackageId, String, String, bool, Priority, String) {
+    (l.id, l.package_id, l.url.clone(), l.name.clone(), l.enabled, l.priority, l.comment.clone())
+}
+
+#[tokio::test]
+async fn survives_kill() {
+    let mut h = harness().await;
+    const LEN: usize = 800_000;
+    let url = h.file("/k.bin", LEN, 8, Some(200_000));
+    let (_, l) = h.add("kill", &[url, h.file("/second.bin", 1_000, 2, None)]).await;
+    h.engine.set_priority(links(&[&l[1]]), Priority::Lowest).await;
+    h.settings(|s| s.general.max_downloads = 1).await;
+    h.engine.start().await;
+    // Past the first state-file flush (once a second), so there is progress to resume.
+    h.until("well under way", |s| link_in(s, l[0].id).bytes_loaded >= LEN as u64 * 3 / 8).await;
+    let before = h.engine.snapshot().await;
+    h.engine.abort_for_tests().await;
+    let target = h.target("k.bin");
+    assert!(part(&target).exists());
+
+    let dir = h.data.path().join("engine");
+    let engine = Engine::open(config(&dir, &h.downloads, h.secrets.clone())).await.unwrap();
+    let mut rx = engine.subscribe();
+    let after = engine.snapshot().await;
+    assert_eq!(after.packages, before.packages);
+    let lasting_before: Vec<_> = before.links.iter().map(lasting).collect();
+    let lasting_after: Vec<_> = after.links.iter().map(lasting).collect();
+    assert_eq!(lasting_after, lasting_before);
+    assert_eq!(state_of(&after, l[0].id), LinkState::Queued);
+    assert_eq!(after.run_state, RunState::Stopped);
+    assert_eq!(after.settings.general.max_downloads, 1);
+
+    let served = h.server.bytes_served("/k.bin");
+    engine.start().await;
+    until_on(&engine, &mut rx, "finished after restart", all_finished).await;
+    assert_eq!(std::fs::read(&target).unwrap(), pattern_bytes(LEN, 8));
+    let second_run = h.server.bytes_served("/k.bin") - served;
+    assert!(second_run < LEN as u64, "resumed: fetched {second_run} of {LEN}");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn shutdown_saves_everything_and_releases_the_folder() {
+    let mut h = harness().await;
+    let list = urls(&h, &["a.bin", "b.bin"], 4_000, None);
+    let (p, l) = h.add("kept", &list).await;
+    h.engine.start().await;
+    h.until("finished", all_finished).await;
+    let slow = h.file("/slow.bin", 400_000, 3, Some(100_000));
+    let (_, s) = h.add("running", &[slow]).await;
+    h.engine.update_link(LinkPatch { id: l[1].id, name: None, comment: Some("remember".into()) }).await;
+    h.engine.move_items(pkgs(&[&p]), MoveTarget::Bottom).await;
+    h.engine.start().await;
+    h.until("downloading", |snap| link_in(snap, s[0].id).bytes_loaded > 0).await;
+    let before = h.engine.snapshot().await;
+    h.engine.shutdown().await;
+    // After shutdown, calls do nothing and do not hang.
+    h.engine.start().await;
+
+    let dir = h.data.path().join("engine");
+    let engine = Engine::open(config(&dir, &h.downloads, h.secrets.clone())).await.unwrap();
+    let after = engine.snapshot().await;
+    assert_eq!(after.packages, before.packages);
+    assert_eq!(
+        after.links.iter().map(lasting).collect::<Vec<_>>(),
+        before.links.iter().map(lasting).collect::<Vec<_>>()
+    );
+    assert_eq!(state_of(&after, l[0].id), LinkState::Finished);
+    assert_eq!(state_of(&after, s[0].id), LinkState::Queued, "a stopped transfer is queued again");
+    assert!(link_in(&after, s[0].id).bytes_loaded > 0, "progress is written on shutdown");
+    assert!(link_in(&after, l[0].id).finished_at.is_some());
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_problems_become_warnings_and_defaults_are_filled_in() {
+    let data = TempDir::new().unwrap();
+    let dir = data.path().join("engine");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("settings.json"), "{ not json").unwrap();
+    let downloads = data.path().join("dl");
+    let engine = Engine::open(config(&dir, &downloads, Arc::new(MemorySecrets::default())))
+        .await
+        .unwrap();
+    let snap = engine.snapshot().await;
+    assert_eq!(snap.warnings.len(), 1, "{:?}", snap.warnings);
+    assert!(snap.warnings[0].contains("settings"), "{:?}", snap.warnings);
+    assert_eq!(snap.settings.general.download_dir, downloads.display().to_string());
+    engine.shutdown().await;
+    // The filled-in folder was saved.
+    let saved = std::fs::read_to_string(dir.join("settings.json")).unwrap();
+    let saved: Settings = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved.general.download_dir, downloads.display().to_string());
+}
+
+#[tokio::test]
+async fn open_fails_when_the_data_folder_is_unusable() {
+    let data = TempDir::new().unwrap();
+    let not_a_folder = data.path().join("file");
+    std::fs::write(&not_a_folder, "x").unwrap();
+    let result = Engine::open(config(&not_a_folder, data.path(), Arc::new(MemorySecrets::default()))).await;
+    let error = result.err().expect("open must fail");
+    assert!(!error.to_string().is_empty());
+}
+
+#[tokio::test]
+async fn autostart_on_launch_starts_the_queue() {
+    let mut h = harness().await;
+    let url = h.file("/auto.bin", 5_000, 4, None);
+    h.add("auto", &[url]).await;
+    h.settings(|s| s.general.autostart_on_launch = true).await;
+    h.engine.shutdown().await;
+    let dir = h.data.path().join("engine");
+    let engine = Engine::open(config(&dir, &h.downloads, h.secrets.clone())).await.unwrap();
+    let mut rx = engine.subscribe();
+    until_on(&engine, &mut rx, "finished without start", all_finished).await;
+    assert_eq!(std::fs::read(h.target("auto.bin")).unwrap(), pattern_bytes(5_000, 4));
+    engine.shutdown().await;
 }

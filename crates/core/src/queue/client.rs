@@ -140,3 +140,30 @@ fn proxy_client(
     }
     builder(conn).proxy(proxy).build().ok()
 }
+
+#[cfg(test)]
+mod tests {
+    use ferrofetch_shared::ProxyEntry;
+
+    use super::*;
+    use crate::storage::MemorySecrets;
+
+    #[test]
+    fn enabled_proxies_become_clients_in_order() {
+        let entry = |host: &str, port, enabled| ProxyEntry {
+            enabled,
+            kind: ProxyKind::Http,
+            host: host.into(),
+            port,
+            username: None,
+        };
+        let conn = ConnectionSettings {
+            proxies: vec![entry("127.0.0.1", 1, true), entry("127.0.0.1", 2, false), entry("10.0.0.1", 3, true)],
+            ..ConnectionSettings::default()
+        };
+        let clients = Clients::build(&conn, &MemorySecrets::default()).unwrap();
+        let set = clients.lock();
+        let got: Vec<(String, u16)> = set.proxies.iter().map(|p| (p.host.clone(), p.port)).collect();
+        assert_eq!(got, [("127.0.0.1".to_string(), 1), ("10.0.0.1".to_string(), 3)]);
+    }
+}
