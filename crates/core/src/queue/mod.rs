@@ -13,6 +13,7 @@ mod persist;
 mod progress;
 mod prompts;
 mod scheduler;
+mod sort;
 mod transfer;
 
 use ferrofetch_shared::{

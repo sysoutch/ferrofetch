@@ -194,41 +194,82 @@ impl Actor {
             }
             Command::AddLinks(req, reply) => {
                 let result = self.add_links_direct(req);
+                self.publish();
                 let _ = reply.send(result);
             }
-            Command::Confirm(sel, reply) => done(reply, self.confirm(sel)),
-            Command::Start(reply) => done(reply, self.start()),
+            Command::Confirm(sel, reply) => {
+                self.confirm(sel);
+                self.reply(reply);
+            }
+            Command::Start(reply) => {
+                self.start();
+                self.reply(reply);
+            }
             Command::Stop(reply) => self.stop(reply),
-            Command::SetPaused(paused, reply) => done(reply, self.set_paused(paused)),
-            Command::StopAfterCurrent(on, reply) => done(reply, self.stop_after_current(on)),
-            Command::ForceStart(sel, reply) => done(reply, self.force_start(sel)),
+            Command::SetPaused(paused, reply) => {
+                self.set_paused(paused);
+                self.reply(reply);
+            }
+            Command::StopAfterCurrent(on, reply) => {
+                self.stop_after_current(on);
+                self.reply(reply);
+            }
+            Command::ForceStart(sel, reply) => {
+                self.force_start(sel);
+                self.reply(reply);
+            }
             Command::StopItems(sel, reply) => self.stop_items(sel, reply),
             Command::Reset(sel, reply) => self.reset(sel, reply),
-            Command::Retry(sel, reply) => done(reply, self.retry(sel)),
+            Command::Retry(sel, reply) => {
+                self.retry(sel);
+                self.reply(reply);
+            }
             Command::Remove(sel, mode, reply) => self.remove(sel, mode, reply),
             Command::SetEnabled(sel, on, reply) => self.set_enabled(sel, on, reply),
-            Command::SetPriority(sel, p, reply) => done(reply, self.set_priority(sel, p)),
-            Command::Move(sel, to, reply) => done(reply, self.move_items(sel, to)),
-            Command::Sort(list, column, ascending, reply) => {
-                done(reply, self.sort_list(list, &column, ascending))
+            Command::SetPriority(sel, p, reply) => {
+                self.set_priority(sel, p);
+                self.reply(reply);
             }
-            Command::UpdatePackage(patch, reply) => done(reply, self.update_package(patch)),
-            Command::UpdateLink(patch, reply) => done(reply, self.update_link(patch)),
-            Command::Merge(sel, name, reply) => done(reply, self.merge_packages(sel, name)),
-            Command::Split(links, name, reply) => done(reply, self.split_to_new_package(links, name)),
+            Command::Move(sel, to, reply) => {
+                self.move_items(sel, to);
+                self.reply(reply);
+            }
+            Command::Sort(list, column, ascending, reply) => {
+                self.sort_list(list, &column, ascending);
+                self.reply(reply);
+            }
+            Command::UpdatePackage(patch, reply) => {
+                self.update_package(patch);
+                self.reply(reply);
+            }
+            Command::UpdateLink(patch, reply) => {
+                self.update_link(patch);
+                self.reply(reply);
+            }
+            Command::Merge(sel, name, reply) => {
+                self.merge_packages(sel, name);
+                self.reply(reply);
+            }
+            Command::Split(links, name, reply) => {
+                self.split_to_new_package(links, name);
+                self.reply(reply);
+            }
             Command::UpdateSettings(s, reply) => {
                 self.update_settings(s).await;
-                let _ = reply.send(());
+                self.reply(reply);
             }
             Command::SetLogin { host, user, password, reply } => {
                 self.set_login(host, user, password).await;
-                let _ = reply.send(());
+                self.reply(reply);
             }
             Command::RemoveLogin(host, reply) => {
                 self.remove_login(host).await;
-                let _ = reply.send(());
+                self.reply(reply);
             }
-            Command::AnswerPrompt(id, answer, reply) => done(reply, self.answer_prompt(id, answer)),
+            Command::AnswerPrompt(id, answer, reply) => {
+                self.answer_prompt(id, answer);
+                self.reply(reply);
+            }
             Command::Shutdown(reply) => {
                 self.shutdown().await;
                 let _ = reply.send(());
@@ -236,6 +277,13 @@ impl Actor {
             }
         }
         true
+    }
+
+    /// Answers a caller after the events of what it asked for are out, so a call that
+    /// returns has also been announced.
+    pub(super) fn reply(&mut self, reply: Reply) {
+        self.publish();
+        let _ = reply.send(());
     }
 
     // ------------------------------------------------------------ change bookkeeping
@@ -281,7 +329,7 @@ impl Actor {
         }
     }
 
-    fn publish(&mut self) {
+    pub(super) fn publish(&mut self) {
         self.publish_feed();
         if self.dirty.urgent {
             self.save_now();
@@ -626,10 +674,10 @@ impl Actor {
                 self.settle(id, LinkState::Failed { reason });
             }
         }
-        if let Some(reply) = reply {
-            let _ = reply.send(());
-        }
         self.schedule();
+        if let Some(reply) = reply {
+            self.reply(reply);
+        }
     }
 
     fn progress_tick(&mut self) {
@@ -698,11 +746,6 @@ impl Actor {
         tasks.shutdown().await;
         self.persist.close().await;
     }
-}
-
-/// Answers a command that has no result once the actor has done it.
-fn done(reply: Reply, _: ()) {
-    let _ = reply.send(());
 }
 
 fn ticker(ms: u64) -> tokio::time::Interval {

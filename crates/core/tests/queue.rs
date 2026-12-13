@@ -7,10 +7,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferrofetch_core::engine::{Engine, EngineConfig};
-use ferrofetch_core::storage::MemorySecrets;
+use ferrofetch_core::storage::{ChangeSet, MemorySecrets, Store};
 use ferrofetch_shared::{
-    AddLinksRequest, EngineEvent, LinkId, LinkInfo, LinkState, Notice, PackageId, PackageInfo,
-    Priority, RunState, Selection, Settings, Snapshot,
+    AddLinksRequest, Availability, EngineEvent, ExtractState, LinkId, LinkInfo, LinkPatch,
+    LinkState, ListKind, MoveTarget, Notice, PackageId, PackageInfo, PackagePatch, Priority,
+    RemoveMode, RunState, Selection, Settings, Snapshot,
 };
 use ferrofetch_testserver::{pattern_bytes, Behaviour, TestServer};
 use tempfile::TempDir;
@@ -384,5 +385,441 @@ async fn all_finished_emits_notices() {
     assert_eq!(package_notices, 2, "{events:?}");
 }
 
-#[allow(dead_code)]
-fn unused(_: PackageId) {}
+
+// ---------------------------------------------------------------- list actions
+
+fn pkgs(ids: &[&PackageInfo]) -> Selection {
+    Selection { packages: ids.iter().map(|p| p.id).collect(), links: vec![] }
+}
+
+fn download_order(snap: &Snapshot) -> Vec<String> {
+    snap.packages
+        .iter()
+        .filter(|p| p.list == ListKind::Downloads)
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+fn link_names(snap: &Snapshot, package: PackageId) -> Vec<String> {
+    let p = snap.packages.iter().find(|p| p.id == package).expect("package in snapshot");
+    p.links.iter().map(|id| link_in(snap, *id).name.clone()).collect()
+}
+
+fn package_named<'a>(snap: &'a Snapshot, name: &str) -> &'a PackageInfo {
+    snap.packages.iter().find(|p| p.name == name).expect("package by name")
+}
+
+/// The next `Reordered` event's package names.
+async fn next_reorder(h: &mut Harness) -> Vec<String> {
+    let event = wait_for(&mut h.rx, |e| matches!(e, EngineEvent::Reordered { .. })).await;
+    let EngineEvent::Reordered { list, packages } = event else { unreachable!() };
+    assert_eq!(list, ListKind::Downloads);
+    let snap = h.engine.snapshot().await;
+    let names: Vec<String> = packages
+        .iter()
+        .map(|id| snap.packages.iter().find(|p| p.id == *id).unwrap().name.clone())
+        .collect();
+    assert_eq!(names, download_order(&snap), "the event and the snapshot agree");
+    names
+}
+
+/// The next `PackagesUpserted` that carries `package`, as its link names.
+async fn next_package_update(h: &mut Harness, package: PackageId) -> Vec<String> {
+    let event = wait_for(&mut h.rx, |e| {
+        matches!(e, EngineEvent::PackagesUpserted(ps) if ps.iter().any(|p| p.id == package))
+    })
+    .await;
+    let EngineEvent::PackagesUpserted(ps) = event else { unreachable!() };
+    let p = ps.into_iter().find(|p| p.id == package).unwrap();
+    let snap = h.engine.snapshot().await;
+    let names: Vec<String> = p.links.iter().map(|id| link_in(&snap, *id).name.clone()).collect();
+    assert_eq!(names, link_names(&snap, package), "the event and the snapshot agree");
+    names
+}
+
+#[tokio::test]
+async fn move_items_top_bottom_up_down_and_into_package() {
+    let mut h = harness().await;
+    let (p1, _) = h.add("P1", &[h.file("/1.bin", 10, 1, None)]).await;
+    let (p2, _) = h.add("P2", &[h.file("/2.bin", 10, 2, None)]).await;
+    let (p3, _) = h.add("P3", &[h.file("/3.bin", 10, 3, None)]).await;
+    let (p4, _) = h.add("P4", &[h.file("/4.bin", 10, 4, None)]).await;
+    h.rx = h.engine.subscribe();
+
+    h.engine.move_items(pkgs(&[&p3]), MoveTarget::Top).await;
+    assert_eq!(next_reorder(&mut h).await, ["P3", "P1", "P2", "P4"]);
+    h.engine.move_items(pkgs(&[&p1]), MoveTarget::Bottom).await;
+    assert_eq!(next_reorder(&mut h).await, ["P3", "P2", "P4", "P1"]);
+    // A block moves together and keeps its order.
+    h.engine.move_items(pkgs(&[&p4, &p2]), MoveTarget::Up).await;
+    assert_eq!(next_reorder(&mut h).await, ["P2", "P4", "P3", "P1"]);
+    h.engine.move_items(pkgs(&[&p2]), MoveTarget::Down).await;
+    assert_eq!(next_reorder(&mut h).await, ["P4", "P2", "P3", "P1"]);
+    h.engine.move_items(pkgs(&[&p4, &p3]), MoveTarget::Before(p1.id)).await;
+    assert_eq!(next_reorder(&mut h).await, ["P2", "P4", "P3", "P1"]);
+    h.engine.move_items(pkgs(&[&p2, &p3]), MoveTarget::Before(p1.id)).await;
+    assert_eq!(next_reorder(&mut h).await, ["P4", "P2", "P3", "P1"]);
+
+    // Links inside one package.
+    let names = ["a", "b", "c", "d"];
+    let list: Vec<String> = names.iter().map(|n| h.file(&format!("/{n}"), 10, 5, None)).collect();
+    let (p, l) = h.add("letters", &list).await;
+    h.rx = h.engine.subscribe();
+    h.engine.move_items(links(&[&l[2]]), MoveTarget::Top).await;
+    assert_eq!(next_package_update(&mut h, p.id).await, ["c", "a", "b", "d"]);
+    h.engine.move_items(links(&[&l[0]]), MoveTarget::Bottom).await;
+    assert_eq!(next_package_update(&mut h, p.id).await, ["c", "b", "d", "a"]);
+    h.engine.move_items(links(&[&l[3], &l[1]]), MoveTarget::Up).await;
+    assert_eq!(next_package_update(&mut h, p.id).await, ["b", "d", "c", "a"]);
+    h.engine.move_items(links(&[&l[1]]), MoveTarget::Down).await;
+    assert_eq!(next_package_update(&mut h, p.id).await, ["d", "b", "c", "a"]);
+
+    // Into another package at an index; the moved links keep their relative order.
+    let others: Vec<String> = ["x", "y"].iter().map(|n| h.file(&format!("/{n}"), 10, 6, None)).collect();
+    let (q, _) = h.add("others", &others).await;
+    h.rx = h.engine.subscribe();
+    h.engine
+        .move_items(links(&[&l[2], &l[1]]), MoveTarget::IntoPackage { package: q.id, index: 1 })
+        .await;
+    let moved = wait_for(&mut h.rx, |e| {
+        matches!(e, EngineEvent::LinksUpserted(ls) if ls.iter().any(|x| x.id == l[1].id))
+    })
+    .await;
+    let EngineEvent::LinksUpserted(moved) = moved else { unreachable!() };
+    let mut moved: Vec<(String, PackageId)> = moved.iter().map(|l| (l.name.clone(), l.package_id)).collect();
+    moved.sort();
+    assert_eq!(moved, [("b".to_string(), q.id), ("c".to_string(), q.id)]);
+    let snap = h.engine.snapshot().await;
+    assert_eq!(link_names(&snap, q.id), ["x", "b", "c", "y"]);
+    assert_eq!(link_names(&snap, p.id), ["d", "a"]);
+
+    // Moving the last links out removes the emptied package.
+    h.engine
+        .move_items(links(&[&l[3], &l[0]]), MoveTarget::IntoPackage { package: q.id, index: 99 })
+        .await;
+    let removed = wait_for(&mut h.rx, |e| matches!(e, EngineEvent::Removed { .. })).await;
+    assert_eq!(removed, EngineEvent::Removed { packages: vec![p.id], links: vec![] });
+    let snap = h.engine.snapshot().await;
+    assert_eq!(link_names(&snap, q.id), ["x", "b", "c", "y", "d", "a"]);
+    assert!(snap.packages.iter().all(|x| x.id != p.id));
+}
+
+#[tokio::test]
+async fn sort_list_reorders_packages_and_links() {
+    let mut h = harness().await;
+    let (_, l) = h
+        .add("beta", &[h.file("/big.bin", 300, 1, None), h.file("/small.bin", 100, 2, None)])
+        .await;
+    let unknown = h.file("/unknown.bin", 200, 3, None);
+    h.add("alpha", &[h.file("/z.bin", 50, 4, None), h.file("/m.bin", 60, 5, None)]).await;
+    h.add("gamma", &[unknown]).await;
+    // Sizes become known by downloading; "unknown.bin" is disabled and stays unknown.
+    let snap = h.engine.snapshot().await;
+    let gamma_link = package_named(&snap, "gamma").links[0];
+    let off = Selection { packages: vec![], links: vec![gamma_link] };
+    h.engine.set_enabled(off, false).await;
+    h.engine.start().await;
+    h.until("stopped", |s| s.run_state == RunState::Stopped).await;
+
+    h.engine.sort_list(ListKind::Downloads, "name".into(), true).await;
+    let snap = h.engine.snapshot().await;
+    assert_eq!(download_order(&snap), ["alpha", "beta", "gamma"]);
+    assert_eq!(link_names(&snap, package_named(&snap, "alpha").id), ["m.bin", "z.bin"]);
+    assert_eq!(link_names(&snap, l[0].package_id), ["big.bin", "small.bin"]);
+
+    h.engine.sort_list(ListKind::Downloads, "name".into(), false).await;
+    let snap = h.engine.snapshot().await;
+    assert_eq!(download_order(&snap), ["gamma", "beta", "alpha"]);
+    assert_eq!(link_names(&snap, l[0].package_id), ["small.bin", "big.bin"]);
+
+    // Package size is the sum of its links; an unknown size sorts last when ascending.
+    h.engine.sort_list(ListKind::Downloads, "size".into(), true).await;
+    let snap = h.engine.snapshot().await;
+    assert_eq!(download_order(&snap), ["alpha", "beta", "gamma"]);
+    assert_eq!(link_names(&snap, l[0].package_id), ["small.bin", "big.bin"]);
+
+    // An unknown column changes nothing, and the order survives a restart.
+    h.engine.sort_list(ListKind::Downloads, "colour".into(), true).await;
+    let before = h.engine.snapshot().await;
+    assert_eq!(download_order(&before), ["alpha", "beta", "gamma"]);
+    h.engine.shutdown().await;
+    let engine = Engine::open(config(&h.data.path().join("engine"), &h.downloads, h.secrets.clone()))
+        .await
+        .unwrap();
+    let after = engine.snapshot().await;
+    assert_eq!(after.packages, before.packages);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn merge_and_split_packages() {
+    let h = harness().await;
+    let (p1, l1) = h.add("one", &[h.file("/a", 10, 1, None), h.file("/b", 10, 2, None)]).await;
+    let (p2, _) = h.add("two", &[h.file("/c", 10, 3, None)]).await;
+    let (p3, _) = h.add("three", &[h.file("/d", 10, 4, None)]).await;
+    h.engine
+        .update_package(PackagePatch {
+            id: p1.id,
+            name: None,
+            save_to: Some(h.downloads.join("sub").display().to_string()),
+            comment: Some("note".into()),
+            archive_password: Some(Some("pw".into())),
+            auto_extract: Some(false),
+        })
+        .await;
+    h.engine.set_priority(pkgs(&[&p1]), Priority::Higher).await;
+
+    // Selected out of list order: the first in list order (p1) receives the links.
+    let mut rx = h.engine.subscribe();
+    h.engine.merge_packages(pkgs(&[&p3, &p1]), "merged".into()).await;
+    let removed = wait_for(&mut rx, |e| matches!(e, EngineEvent::Removed { .. })).await;
+    assert_eq!(removed, EngineEvent::Removed { packages: vec![p3.id], links: vec![] });
+    let snap = h.engine.snapshot().await;
+    assert_eq!(download_order(&snap), ["merged", "two"]);
+    assert_eq!(link_names(&snap, p1.id), ["a", "b", "d"]);
+    assert!(snap.links.iter().filter(|l| l.name == "d").all(|l| l.package_id == p1.id));
+
+    // Split b and d into a new package right after their package, same settings.
+    let d = snap.links.iter().find(|l| l.name == "d").unwrap().id;
+    h.engine.split_to_new_package(vec![d, l1[1].id], "split".into()).await;
+    let snap = h.engine.snapshot().await;
+    assert_eq!(download_order(&snap), ["merged", "split", "two"]);
+    let split = package_named(&snap, "split");
+    let merged = package_named(&snap, "merged");
+    assert_eq!(link_names(&snap, split.id), ["b", "d"]);
+    assert_eq!(link_names(&snap, merged.id), ["a"]);
+    assert_eq!(split.save_to, merged.save_to);
+    assert_eq!(split.priority, Priority::Higher);
+    assert_eq!(split.archive_password.as_deref(), Some("pw"));
+    assert!(snap.links.iter().filter(|l| l.name == "b").all(|l| l.package_id == split.id));
+    assert_eq!(merged.comment, "note");
+    assert!(!merged.auto_extract);
+    let _ = p2;
+}
+
+#[tokio::test]
+async fn update_link_renames_with_a_safe_name() {
+    let h = harness().await;
+    let (_, l) = h.add("p", &[h.file("/a.bin", 10, 1, None)]).await;
+    h.engine
+        .update_link(LinkPatch { id: l[0].id, name: Some("..\\evil:name?.bin".into()), comment: Some("c".into()) })
+        .await;
+    let snap = h.engine.snapshot().await;
+    let link = link_in(&snap, l[0].id);
+    assert_eq!(link.name, "evil_name_.bin");
+    assert_eq!(link.comment, "c");
+}
+
+#[tokio::test]
+async fn confirm_moves_grabber_packages_to_downloads() {
+    let data = TempDir::new().unwrap();
+    let dir = data.path().join("engine");
+    // The grabber is filled by a later task; here the lists are written directly.
+    {
+        let store = Store::open(&dir).unwrap();
+        let mut changes = ChangeSet::default();
+        for (pos, id) in [(0, 1u64), (1, 2), (2, 3)] {
+            let link = stored_link(id, id);
+            changes.upsert_links.push(link);
+            changes.upsert_packages.push((stored_package(id, ListKind::Grabber, &[id]), pos));
+        }
+        changes.upsert_links.push(stored_link(4, 4));
+        changes.upsert_packages.push((stored_package(4, ListKind::Downloads, &[4]), 0));
+        store.save_batch(&changes).unwrap();
+    }
+    let downloads = data.path().join("dl");
+    let engine = Engine::open(config(&dir, &downloads, Arc::new(MemorySecrets::default())))
+        .await
+        .unwrap();
+    let mut rx = engine.subscribe();
+    let grab = |snap: &Snapshot, list| -> Vec<u64> {
+        snap.packages.iter().filter(|p| p.list == list).map(|p| p.id.0).collect()
+    };
+    engine.confirm(Selection { packages: vec![PackageId(3), PackageId(1)], links: vec![] }).await.unwrap();
+    let snap = engine.snapshot().await;
+    assert_eq!(grab(&snap, ListKind::Grabber), [2]);
+    assert_eq!(grab(&snap, ListKind::Downloads), [4, 1, 3]);
+    let reorders: Vec<EngineEvent> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|e| matches!(e, EngineEvent::Reordered { .. }))
+        .collect();
+    assert!(reorders.contains(&EngineEvent::Reordered {
+        list: ListKind::Downloads,
+        packages: vec![PackageId(4), PackageId(1), PackageId(3)]
+    }));
+    // An empty selection confirms everything left.
+    engine.confirm(Selection::default()).await.unwrap();
+    let snap = engine.snapshot().await;
+    assert!(grab(&snap, ListKind::Grabber).is_empty());
+    assert_eq!(grab(&snap, ListKind::Downloads), [4, 1, 3, 2]);
+    engine.shutdown().await;
+    // Saved: the order is the same after a restart.
+    let engine = Engine::open(config(&dir, &downloads, Arc::new(MemorySecrets::default())))
+        .await
+        .unwrap();
+    assert_eq!(grab(&engine.snapshot().await, ListKind::Downloads), [4, 1, 3, 2]);
+    engine.shutdown().await;
+}
+
+fn stored_link(id: u64, package: u64) -> LinkInfo {
+    LinkInfo {
+        id: LinkId(id),
+        package_id: PackageId(package),
+        url: format!("http://127.0.0.1:9/{id}.bin"),
+        name: format!("{id}.bin"),
+        host: "127.0.0.1".into(),
+        size: None,
+        state: LinkState::Queued,
+        availability: Availability::Unknown,
+        enabled: true,
+        priority: Priority::Default,
+        resumable: None,
+        checksum: None,
+        bytes_loaded: 0,
+        speed_bps: 0,
+        eta_secs: None,
+        connections: 0,
+        added_at: 0,
+        finished_at: None,
+        comment: String::new(),
+    }
+}
+
+fn stored_package(id: u64, list: ListKind, links: &[u64]) -> PackageInfo {
+    PackageInfo {
+        id: PackageId(id),
+        list,
+        name: format!("p{id}"),
+        save_to: String::new(),
+        comment: String::new(),
+        priority: Priority::Default,
+        archive_password: None,
+        auto_extract: false,
+        extract_state: ExtractState::Idle,
+        links: links.iter().map(|l| LinkId(*l)).collect(),
+        added_at: 0,
+    }
+}
+
+#[tokio::test]
+async fn failed_link_has_reason_and_retry_works() {
+    let mut h = harness().await;
+    let missing = format!("http://127.0.0.1:{}/later.bin", h.server.port());
+    let (_, l) = h.add("pk", &[missing]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let notice = wait_for(&mut rx, |e| matches!(e, EngineEvent::Notice(Notice::PackageFailed { .. }))).await;
+    let snap = h.engine.snapshot().await;
+    let LinkState::Failed { reason } = state_of(&snap, l[0].id) else {
+        panic!("not failed: {:?}", state_of(&snap, l[0].id))
+    };
+    assert!(reason.contains("404"), "{reason}");
+    assert_eq!(notice, EngineEvent::Notice(Notice::PackageFailed { name: "pk".into(), reason }));
+    assert_eq!(h.server.hits("/later.bin"), 0, "a 404 is not retried");
+    h.until("stopped", |s| s.run_state == RunState::Stopped).await;
+
+    // The file appears; retry queues the link again and it downloads.
+    h.file("/later.bin", 20_000, 7, None);
+    h.engine.retry(links(&[&l[0]])).await;
+    h.engine.start().await;
+    h.until("finished", all_finished).await;
+    assert_eq!(std::fs::read(h.target("later.bin")).unwrap(), pattern_bytes(20_000, 7));
+
+    // Retry leaves links in other states alone.
+    h.engine.retry(links(&[&l[0]])).await;
+    assert_eq!(state_of(&h.engine.snapshot().await, l[0].id), LinkState::Finished);
+}
+
+#[tokio::test]
+async fn transient_failures_wait_then_finish() {
+    let mut h = harness().await;
+    let b = Behaviour { fail_first: 2, ..Behaviour::default() };
+    let url = h.server.add_file("/flaky.bin", pattern_bytes(10_000, 3), b);
+    let (_, l) = h.add("p", &[url]).await;
+    let mut seen = Vec::new();
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    wait_for(&mut rx, |e| {
+        if let EngineEvent::LinksUpserted(ls) = e {
+            seen.extend(ls.iter().filter(|x| x.id == l[0].id).map(|x| x.state.clone()));
+        }
+        matches!(e, EngineEvent::RunStateChanged(RunState::Stopped))
+    })
+    .await;
+    let waits = seen.iter().filter(|s| matches!(s, LinkState::Waiting { .. })).count();
+    assert_eq!(waits, 2, "{seen:?}");
+    assert_eq!(seen.last(), Some(&LinkState::Finished));
+    assert_eq!(h.server.hits("/flaky.bin"), 3);
+}
+
+#[tokio::test]
+async fn reset_deletes_part_and_requeues() {
+    let mut h = harness().await;
+    const LEN: usize = 400_000;
+    let url = h.file("/r.bin", LEN, 4, Some(200_000));
+    let (_, l) = h.add("p", &[url]).await;
+    let target = h.target("r.bin");
+    h.engine.start().await;
+    h.until("some bytes", |s| link_in(s, l[0].id).bytes_loaded > 0).await;
+    h.engine.stop().await;
+    assert!(part(&target).exists());
+
+    h.engine.reset(links(&[&l[0]])).await;
+    let snap = h.engine.snapshot().await;
+    assert_eq!(state_of(&snap, l[0].id), LinkState::Queued);
+    assert_eq!(link_in(&snap, l[0].id).bytes_loaded, 0);
+    assert!(!part(&target).exists());
+    assert!(!part_state(&target).exists());
+
+    // It starts over from zero and finishes.
+    let served = h.server.bytes_served("/r.bin");
+    h.engine.start().await;
+    h.until("finished", all_finished).await;
+    assert_eq!(std::fs::read(&target).unwrap(), pattern_bytes(LEN, 4));
+    assert!(h.server.bytes_served("/r.bin") - served >= LEN as u64);
+
+    // Resetting a finished link deletes the file too.
+    h.engine.reset(links(&[&l[0]])).await;
+    let snap = h.engine.snapshot().await;
+    assert!(!target.exists());
+    assert_eq!(link_in(&snap, l[0].id).finished_at, None);
+    assert_eq!(state_of(&snap, l[0].id), LinkState::Queued);
+}
+
+#[tokio::test]
+async fn remove_with_files_deletes_part_and_finished_file() {
+    let mut h = harness().await;
+    let done = h.file("/done.bin", 5_000, 1, None);
+    let (_, first) = h.add("first", &[done]).await;
+    h.engine.start().await;
+    h.until("first finished", all_finished).await;
+    let slow = h.file("/slow.bin", 400_000, 2, Some(100_000));
+    let (p2, second) = h.add("second", &[slow]).await;
+    h.engine.start().await;
+    h.until("bytes", |s| link_in(s, second[0].id).bytes_loaded > 0).await;
+    let (finished, partial) = (h.target("done.bin"), h.target("slow.bin"));
+    assert!(finished.exists() && part(&partial).exists());
+
+    let mut rx = h.engine.subscribe();
+    h.engine.remove(links(&[&first[0], &second[0]]), RemoveMode::WithFiles).await;
+    assert!(!finished.exists());
+    assert!(!part(&partial).exists());
+    assert!(!part_state(&partial).exists());
+    let snap = h.engine.snapshot().await;
+    assert!(snap.links.is_empty() && snap.packages.is_empty(), "{snap:?}");
+    let removed = wait_for(&mut rx, |e| matches!(e, EngineEvent::Removed { .. })).await;
+    let EngineEvent::Removed { mut packages, mut links } = removed else { unreachable!() };
+    packages.sort();
+    links.sort();
+    assert_eq!(packages, [first[0].package_id, p2.id]);
+    assert_eq!(links, [first[0].id, second[0].id]);
+    h.until("stopped", |s| s.run_state == RunState::Stopped).await;
+
+    // List only: the file stays.
+    let keep = h.file("/keep.bin", 5_000, 3, None);
+    let (p3, _) = h.add("third", &[keep]).await;
+    h.engine.start().await;
+    h.until("finished", all_finished).await;
+    h.engine.remove(pkgs(&[&p3]), RemoveMode::ListOnly).await;
+    assert!(h.target("keep.bin").exists());
+    assert!(h.engine.snapshot().await.packages.is_empty());
+}
