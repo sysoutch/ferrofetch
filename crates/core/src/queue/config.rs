@@ -1,0 +1,76 @@
+//! Settings and logins changed while the engine runs: saved, announced, and applied live
+//! (limits, speed limit, retries, proxies).
+
+use std::sync::Arc;
+
+use ferrofetch_shared::{EngineEvent, Settings};
+
+use super::actor::Actor;
+use crate::storage::{remove_login, save_settings, set_login};
+
+impl Actor {
+    pub(super) async fn update_settings(&mut self, new: Settings) {
+        let connection_changed = new.connection != self.settings.connection;
+        self.settings = Arc::new(new);
+        self.save_settings_file().await;
+        if connection_changed {
+            let (clients, secrets) = (self.clients.clone(), self.secrets.clone());
+            let connection = self.settings.connection.clone();
+            // Proxy passwords come from the credential store, which may block.
+            let rebuilt =
+                tokio::task::spawn_blocking(move || clients.replace(&connection, secrets.as_ref())).await;
+            match rebuilt {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => self.warn(format!("The connection settings could not be applied: {e}")),
+                Err(e) => self.warn(format!("The connection settings could not be applied: {e}")),
+            }
+        }
+        self.apply_speed_limit();
+        self.emit(EngineEvent::SettingsChanged((*self.settings).clone()));
+        // Raised limits start more transfers now; lowered ones let running ones finish.
+        self.schedule();
+    }
+
+    pub(super) async fn set_login(&mut self, host: String, user: String, password: String) {
+        self.change_logins(move |s, secrets| set_login(s, secrets, &host, &user, &password)).await;
+    }
+
+    pub(super) async fn remove_login(&mut self, host: String) {
+        self.change_logins(move |s, secrets| remove_login(s, secrets, &host)).await;
+    }
+
+    /// Runs a login change against a copy of the settings off the runtime (the credential
+    /// store may block); only a change that worked replaces the settings.
+    async fn change_logins(
+        &mut self,
+        change: impl FnOnce(&mut Settings, &dyn crate::storage::SecretStore) -> crate::storage::Result<()>
+            + Send
+            + 'static,
+    ) {
+        let mut settings = (*self.settings).clone();
+        let secrets = self.secrets.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            change(&mut settings, secrets.as_ref()).map(|()| settings)
+        })
+        .await;
+        match result {
+            Ok(Ok(settings)) => {
+                self.settings = Arc::new(settings);
+                self.save_settings_file().await;
+                self.emit(EngineEvent::SettingsChanged((*self.settings).clone()));
+            }
+            Ok(Err(e)) => self.warn(e.to_string()),
+            Err(e) => self.warn(format!("The login could not be changed: {e}")),
+        }
+    }
+
+    async fn save_settings_file(&mut self) {
+        let (dir, settings) = (self.data_dir.clone(), self.settings.clone());
+        let saved = tokio::task::spawn_blocking(move || save_settings(&dir, &settings)).await;
+        match saved {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => self.warn(e.to_string()),
+            Err(e) => self.warn(format!("The settings could not be saved: {e}")),
+        }
+    }
+}

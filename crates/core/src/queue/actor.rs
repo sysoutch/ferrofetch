@@ -1,0 +1,735 @@
+//! The engine task: owns the model, runs the message loop, starts transfers and settles
+//! how they end. Other files of this folder add the actions as further `impl Actor` blocks.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use ferrofetch_shared::{
+    EngineEvent, LinkId, LinkState, ListKind, Notice, PackageId, RunState, Settings, Snapshot,
+};
+use tokio::sync::mpsc::{UnboundedReceiver, WeakUnboundedSender};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::{interval, Instant, MissedTickBehavior};
+use tokio_util::sync::CancellationToken;
+
+use super::dirty::Dirty;
+use super::progress::{self, LinkProgress, SpeedMeter};
+use super::scheduler::{self, Busy, Limits};
+use super::transfer::{self, ExistsChoice, Job};
+use super::{Clients, Command, Internal, Model, Msg, Outcome, Persist, Reply};
+use crate::constants::{COUNTDOWN_INTERVAL_MS, PROGRESS_INTERVAL_MS, STORE_FLUSH_MS};
+use crate::events::{EventBus, Feed};
+use crate::storage::SecretStore;
+use crate::throttle::Limiter;
+use crate::transfer::RetryPolicy;
+
+/// Why the engine cancelled a run, which decides what its end report may still change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Intent {
+    /// Global stop: the link is back to `Queued`.
+    Requeue,
+    /// Stopped by hand: the link is `Stopped`.
+    Stop,
+    /// Reset or removed: the report changes nothing.
+    Discard,
+}
+
+pub(super) struct Running {
+    pub run: u64,
+    pub host: String,
+    pub cancel: CancellationToken,
+    pub progress: Arc<LinkProgress>,
+    pub meter: SpeedMeter,
+    pub intent: Option<Intent>,
+    /// Closes when the transfer task is gone (its sender is dropped).
+    pub ended: watch::Receiver<()>,
+}
+
+/// A link counting down to its next retry.
+pub(super) struct Waiting {
+    pub run: u64,
+    pub until: Instant,
+}
+
+/// Everything `Engine::open` prepares for the actor.
+pub(crate) struct ActorParts {
+    pub model: Model,
+    pub settings: Settings,
+    pub data_dir: PathBuf,
+    pub secrets: Arc<dyn SecretStore>,
+    pub test_retries: bool,
+    pub limiter: Arc<Limiter>,
+    pub clients: Arc<Clients>,
+    pub bus: EventBus,
+    pub persist: Arc<Persist>,
+    pub tasks: Arc<Mutex<JoinSet<()>>>,
+    pub me: WeakUnboundedSender<Msg>,
+    pub warnings: Vec<String>,
+}
+
+pub(crate) struct Actor {
+    pub(super) model: Model,
+    pub(super) settings: Arc<Settings>,
+    pub(super) data_dir: PathBuf,
+    pub(super) secrets: Arc<dyn SecretStore>,
+    test_retries: bool,
+    pub(super) run_state: RunState,
+    /// Whether this run started anything, so stopping on an empty queue is not
+    /// announced as "all finished".
+    pub(super) started_any: bool,
+    pub(super) running: HashMap<LinkId, Running>,
+    /// Links whose files are being deleted; nothing may start them until that is done.
+    pub(super) held: HashSet<LinkId>,
+    pub(super) waiting: HashMap<LinkId, Waiting>,
+    /// Attempt number the next run of a link continues with, after a retry wait.
+    pub(super) retry_attempt: HashMap<LinkId, u32>,
+    /// A "file exists" answer waiting for the link's next run.
+    pub(super) exists_answer: HashMap<LinkId, ExistsChoice>,
+    /// Open prompts and the link each one is about.
+    pub(super) prompts: BTreeMap<u64, LinkId>,
+    pub(super) next_prompt: u64,
+    next_run: u64,
+    pub(super) limiter: Arc<Limiter>,
+    pub(super) clients: Arc<Clients>,
+    bus: EventBus,
+    feed: Feed,
+    dirty: Dirty,
+    persist: Arc<Persist>,
+    tasks: Arc<Mutex<JoinSet<()>>>,
+    pub(super) me: WeakUnboundedSender<Msg>,
+    pub(super) warnings: Vec<String>,
+}
+
+/// Prompt ids start here and count up.
+const FIRST_PROMPT_ID: u64 = 1;
+
+impl Actor {
+    pub fn new(parts: ActorParts) -> Actor {
+        let actor = Actor {
+            model: parts.model,
+            settings: Arc::new(parts.settings),
+            data_dir: parts.data_dir,
+            secrets: parts.secrets,
+            test_retries: parts.test_retries,
+            run_state: RunState::Stopped,
+            started_any: false,
+            running: HashMap::new(),
+            held: HashSet::new(),
+            waiting: HashMap::new(),
+            retry_attempt: HashMap::new(),
+            exists_answer: HashMap::new(),
+            prompts: BTreeMap::new(),
+            next_prompt: FIRST_PROMPT_ID,
+            next_run: 0,
+            limiter: parts.limiter,
+            clients: parts.clients,
+            bus: parts.bus,
+            feed: Feed::default(),
+            dirty: Dirty::default(),
+            persist: parts.persist,
+            tasks: parts.tasks,
+            me: parts.me,
+            warnings: parts.warnings,
+        };
+        actor.apply_speed_limit();
+        actor
+    }
+
+    /// The loop: one message or timer at a time, then everything it changed goes out as
+    /// events and (unless it was only progress) to the database.
+    pub async fn run(mut self, mut rx: UnboundedReceiver<Msg>) {
+        let mut progress = ticker(PROGRESS_INTERVAL_MS);
+        let mut flush = ticker(STORE_FLUSH_MS);
+        let mut countdown = ticker(COUNTDOWN_INTERVAL_MS);
+        loop {
+            let keep_going = tokio::select! {
+                msg = rx.recv() => match msg {
+                    Some(msg) => self.handle(msg).await,
+                    // Every `Engine` handle is gone: wind down as a shutdown would.
+                    None => {
+                        self.shutdown().await;
+                        false
+                    }
+                },
+                _ = progress.tick() => {
+                    self.progress_tick();
+                    true
+                }
+                _ = flush.tick() => {
+                    self.save_now();
+                    true
+                }
+                _ = countdown.tick() => {
+                    self.countdown();
+                    true
+                }
+            };
+            self.publish();
+            if !keep_going {
+                break;
+            }
+        }
+    }
+
+    async fn handle(&mut self, msg: Msg) -> bool {
+        match msg {
+            Msg::Command(cmd) => return self.command(cmd).await,
+            Msg::Internal(Internal::Renamed { link, run, name }) => self.on_renamed(link, run, name),
+            Msg::Internal(Internal::Ended { link, run, outcome }) => self.on_ended(link, run, outcome),
+            Msg::Internal(Internal::WaitOver { link, run }) => self.on_wait_over(link, run),
+            Msg::Internal(Internal::Cleaned { release, failed, reply }) => {
+                self.on_cleaned(release, failed, reply)
+            }
+        }
+        true
+    }
+
+    async fn command(&mut self, cmd: Command) -> bool {
+        match cmd {
+            Command::Snapshot(reply) => {
+                let _ = reply.send(self.snapshot());
+            }
+            Command::AddLinks(req, reply) => {
+                let result = self.add_links_direct(req);
+                let _ = reply.send(result);
+            }
+            Command::Confirm(sel, reply) => done(reply, self.confirm(sel)),
+            Command::Start(reply) => done(reply, self.start()),
+            Command::Stop(reply) => self.stop(reply),
+            Command::SetPaused(paused, reply) => done(reply, self.set_paused(paused)),
+            Command::StopAfterCurrent(on, reply) => done(reply, self.stop_after_current(on)),
+            Command::ForceStart(sel, reply) => done(reply, self.force_start(sel)),
+            Command::StopItems(sel, reply) => self.stop_items(sel, reply),
+            Command::Reset(sel, reply) => self.reset(sel, reply),
+            Command::Retry(sel, reply) => done(reply, self.retry(sel)),
+            Command::Remove(sel, mode, reply) => self.remove(sel, mode, reply),
+            Command::SetEnabled(sel, on, reply) => self.set_enabled(sel, on, reply),
+            Command::SetPriority(sel, p, reply) => done(reply, self.set_priority(sel, p)),
+            Command::Move(sel, to, reply) => done(reply, self.move_items(sel, to)),
+            Command::Sort(list, column, ascending, reply) => {
+                done(reply, self.sort_list(list, &column, ascending))
+            }
+            Command::UpdatePackage(patch, reply) => done(reply, self.update_package(patch)),
+            Command::UpdateLink(patch, reply) => done(reply, self.update_link(patch)),
+            Command::Merge(sel, name, reply) => done(reply, self.merge_packages(sel, name)),
+            Command::Split(links, name, reply) => done(reply, self.split_to_new_package(links, name)),
+            Command::UpdateSettings(s, reply) => {
+                self.update_settings(s).await;
+                let _ = reply.send(());
+            }
+            Command::SetLogin { host, user, password, reply } => {
+                self.set_login(host, user, password).await;
+                let _ = reply.send(());
+            }
+            Command::RemoveLogin(host, reply) => {
+                self.remove_login(host).await;
+                let _ = reply.send(());
+            }
+            Command::AnswerPrompt(id, answer, reply) => done(reply, self.answer_prompt(id, answer)),
+            Command::Shutdown(reply) => {
+                self.shutdown().await;
+                let _ = reply.send(());
+                return false;
+            }
+        }
+        true
+    }
+
+    // ------------------------------------------------------------ change bookkeeping
+
+    pub(super) fn touch_link(&mut self, id: LinkId) {
+        self.feed.link(id);
+        self.dirty.link(id);
+    }
+
+    pub(super) fn touch_package(&mut self, id: PackageId) {
+        self.feed.package(id);
+        self.dirty.package(id);
+    }
+
+    /// The list's package order changed.
+    pub(super) fn touch_list(&mut self, list: ListKind) {
+        self.feed.reordered(list);
+        self.dirty.list(list);
+    }
+
+    pub(super) fn forget_link(&mut self, id: LinkId) {
+        self.feed.removed_link(id);
+        self.dirty.removed_link(id);
+    }
+
+    pub(super) fn forget_package(&mut self, id: PackageId) {
+        self.feed.removed_package(id);
+        self.dirty.removed_package(id);
+    }
+
+    /// Sends `event` after the list changes made before it, so subscribers see the state
+    /// an event refers to before the event itself.
+    pub(super) fn emit(&mut self, event: EngineEvent) {
+        self.publish_feed();
+        self.bus.send(event);
+    }
+
+    fn publish_feed(&mut self) {
+        if !self.feed.is_empty() {
+            for event in self.feed.take(&self.model) {
+                self.bus.send(event);
+            }
+        }
+    }
+
+    fn publish(&mut self) {
+        self.publish_feed();
+        if self.dirty.urgent {
+            self.save_now();
+        }
+    }
+
+    fn save_now(&mut self) {
+        if !self.dirty.is_empty() {
+            self.persist.save(self.dirty.take(&self.model));
+        }
+    }
+
+    pub(super) fn spawn(&self, task: impl std::future::Future<Output = ()> + Send + 'static) {
+        let mut tasks = self.tasks.lock().unwrap_or_else(|p| p.into_inner());
+        // Finished tasks stay in the set until reaped.
+        while tasks.try_join_next().is_some() {}
+        tasks.spawn(task);
+    }
+
+    pub(super) fn snapshot(&self) -> Snapshot {
+        let (packages, links) = self.model.snapshot();
+        let mut warnings = self.warnings.clone();
+        if let Some(e) = self.persist.last_error() {
+            warnings.push(e);
+        }
+        Snapshot {
+            packages,
+            links,
+            run_state: self.run_state,
+            settings: (*self.settings).clone(),
+            warnings,
+        }
+    }
+
+    pub(super) fn warn(&mut self, message: String) {
+        if !self.warnings.contains(&message) {
+            self.warnings.push(message);
+        }
+    }
+
+    // ------------------------------------------------------------ run state and slots
+
+    pub(super) fn set_run_state(&mut self, state: RunState) {
+        if self.run_state == state {
+            return;
+        }
+        self.run_state = state;
+        self.limiter.set_paused(state == RunState::Paused);
+        self.emit(EngineEvent::RunStateChanged(state));
+    }
+
+    pub(super) fn apply_speed_limit(&self) {
+        let g = &self.settings.general;
+        let limit = g.speed_limit_bps.filter(|bps| g.speed_limit_enabled && *bps > 0);
+        self.limiter.set_limit(limit);
+    }
+
+    fn retry_policy(&self) -> RetryPolicy {
+        let retries = self.settings.general.max_retries;
+        if self.test_retries {
+            RetryPolicy::for_tests(retries)
+        } else {
+            RetryPolicy::new(retries)
+        }
+    }
+
+    /// Starts what the limits allow while running, then stops the run if nothing is left.
+    pub(super) fn schedule(&mut self) {
+        if matches!(self.run_state, RunState::Running | RunState::Paused) {
+            let mut per_host: HashMap<String, usize> = HashMap::new();
+            for r in self.running.values() {
+                *per_host.entry(r.host.clone()).or_default() += 1;
+            }
+            let (running, held) = (&self.running, &self.held);
+            let blocked = |id: LinkId| running.contains_key(&id) || held.contains(&id);
+            let busy = Busy { total: running.len(), per_host: &per_host, blocked: &blocked };
+            let g = &self.settings.general;
+            let picks = scheduler::pick(&self.model, busy, Limits::new(g.max_downloads, g.max_per_host));
+            for id in picks {
+                self.start_transfer(id, false);
+            }
+        }
+        self.check_idle();
+    }
+
+    fn check_idle(&mut self) {
+        match self.run_state {
+            RunState::StoppingAfterCurrent if self.running.is_empty() => {
+                self.set_run_state(RunState::Stopped)
+            }
+            RunState::Running | RunState::Paused
+                if self.running.is_empty() && !self.anything_pending() =>
+            {
+                if self.started_any {
+                    self.emit(EngineEvent::Notice(Notice::AllFinished));
+                }
+                self.set_run_state(RunState::Stopped);
+            }
+            _ => {}
+        }
+    }
+
+    /// Whether a link in the Downloads list may still run in this session without the
+    /// user doing anything but answering a question.
+    fn anything_pending(&self) -> bool {
+        self.model.links_in(ListKind::Downloads).any(|l| {
+            l.enabled
+                && matches!(
+                    l.state,
+                    LinkState::Queued
+                        | LinkState::Checking
+                        | LinkState::Downloading
+                        | LinkState::Waiting { .. }
+                        | LinkState::NeedsInput { .. }
+                )
+        })
+    }
+
+    // ------------------------------------------------------------ transfer lifecycle
+
+    /// Starts one run of `id` now. `forced` runs ignore the limits (the caller decides).
+    pub(super) fn start_transfer(&mut self, id: LinkId, forced: bool) {
+        let Some(target) = self.model.target_of(id) else { return };
+        let Some(link) = self.model.link(id) else { return };
+        let (url, host) = (link.url.clone(), link.host.clone());
+        let exists = self
+            .exists_answer
+            .remove(&id)
+            .unwrap_or_else(|| ExistsChoice::from_policy(self.settings.general.file_exists));
+        let attempt = self.retry_attempt.remove(&id).unwrap_or(0);
+        self.waiting.remove(&id);
+        self.next_run += 1;
+        let run = self.next_run;
+        let cancel = CancellationToken::new();
+        let live = Arc::new(LinkProgress::new());
+        let (ended_tx, ended_rx) = watch::channel(());
+        let job = Job {
+            link: id,
+            run,
+            url,
+            target,
+            exists,
+            attempt,
+            policy: self.retry_policy(),
+            settings: self.settings.clone(),
+            secrets: self.secrets.clone(),
+            clients: self.clients.clone(),
+            limiter: self.limiter.clone(),
+            cancel: cancel.clone(),
+            progress: live.clone(),
+            report: self.me.clone(),
+        };
+        self.spawn(transfer::run(job, ended_tx));
+        self.running.insert(
+            id,
+            Running {
+                run,
+                host,
+                cancel,
+                progress: live,
+                meter: SpeedMeter::new(),
+                intent: None,
+                ended: ended_rx,
+            },
+        );
+        if let Some(link) = self.model.link_mut(id) {
+            link.state = LinkState::Downloading;
+            link.speed_bps = 0;
+            link.eta_secs = None;
+        }
+        self.touch_link(id);
+        if !forced || self.run_state != RunState::Stopped {
+            self.started_any = true;
+        }
+    }
+
+    /// Cancels the run of `id`, if there is one; `intent` decides what its report may do.
+    pub(super) fn cancel_run(&mut self, id: LinkId, intent: Intent) -> bool {
+        match self.running.get_mut(&id) {
+            Some(r) => {
+                // A stronger reason wins: once discarded, a later stop must not revive it.
+                if r.intent != Some(Intent::Discard) {
+                    r.intent = Some(intent);
+                }
+                r.cancel.cancel();
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn on_renamed(&mut self, id: LinkId, run: u64, name: String) {
+        if self.running.get(&id).is_some_and(|r| r.run == run && r.intent.is_none()) {
+            if let Some(link) = self.model.link_mut(id) {
+                link.name = name;
+                self.touch_link(id);
+            }
+        }
+    }
+
+    fn on_ended(&mut self, id: LinkId, run: u64, outcome: Outcome) {
+        if self.running.get(&id).is_none_or(|r| r.run != run) {
+            return;
+        }
+        let Some(r) = self.running.remove(&id) else { return };
+        if let Some(link) = self.model.link_mut(id) {
+            if let Some(bytes) = r.progress.bytes() {
+                link.bytes_loaded = bytes;
+            }
+            link.speed_bps = 0;
+            link.eta_secs = None;
+            link.connections = 0;
+            self.touch_link(id);
+            match (r.intent, outcome) {
+                (Some(Intent::Discard), _) => {}
+                (_, Outcome::Finished) => self.link_finished(id),
+                // The cancel already set the state; a failure while stopping changes nothing.
+                (Some(_), _) => {}
+                (None, Outcome::Failed(e)) => self.settle(id, LinkState::Failed { reason: e.to_string() }),
+                (None, Outcome::Skipped(reason)) => self.settle(id, LinkState::Skipped { reason }),
+                (None, Outcome::Cancelled) => self.set_state(id, LinkState::Queued),
+                (None, Outcome::AskExists(path)) => self.ask_exists(id, path),
+                (None, Outcome::RetryAfter { wait, attempt }) => self.start_wait(id, run, wait, attempt),
+            }
+        }
+        self.schedule();
+    }
+
+    pub(super) fn set_state(&mut self, id: LinkId, state: LinkState) {
+        if let Some(link) = self.model.link_mut(id) {
+            link.state = state;
+            self.touch_link(id);
+        }
+    }
+
+    fn link_finished(&mut self, id: LinkId) {
+        if let Some(link) = self.model.link_mut(id) {
+            if link.size.is_none() {
+                link.size = Some(link.bytes_loaded);
+            }
+            link.bytes_loaded = link.size.unwrap_or(link.bytes_loaded);
+            link.finished_at = Some(unix_now());
+        }
+        self.settle(id, LinkState::Finished);
+    }
+
+    /// Puts the link into an end state and sends the package notice if that was the
+    /// last link of its package left to run.
+    pub(super) fn settle(&mut self, id: LinkId, state: LinkState) {
+        let finished = state == LinkState::Finished;
+        self.set_state(id, state);
+        let Some(package) = self.model.link(id).map(|l| l.package_id) else { return };
+        let mut failed = None;
+        for l in self.model.links_of(package).filter(|l| l.enabled) {
+            match &l.state {
+                LinkState::Queued
+                | LinkState::Checking
+                | LinkState::Downloading
+                | LinkState::Waiting { .. }
+                | LinkState::NeedsInput { .. } => return,
+                LinkState::Failed { reason } if failed.is_none() => failed = Some(reason.clone()),
+                _ => {}
+            }
+        }
+        let Some(name) = self.model.package(package).map(|p| p.name.clone()) else { return };
+        if let Some(reason) = failed {
+            self.emit(EngineEvent::Notice(Notice::PackageFailed { name, reason }));
+        } else if finished {
+            self.package_finished(package, name);
+        }
+    }
+
+    /// Every link of the package that is to run has finished. Task 10 starts extraction
+    /// here.
+    fn package_finished(&mut self, _package: PackageId, name: String) {
+        self.emit(EngineEvent::Notice(Notice::PackageFinished { name }));
+    }
+
+    fn start_wait(&mut self, id: LinkId, run: u64, wait: Duration, attempt: u32) {
+        self.waiting.insert(id, Waiting { run, until: Instant::now() + wait });
+        self.retry_attempt.insert(id, attempt);
+        self.set_state(id, LinkState::Waiting { seconds_left: whole_seconds(wait) });
+        let me = self.me.clone();
+        self.spawn(async move {
+            tokio::time::sleep(wait).await;
+            if let Some(tx) = me.upgrade() {
+                let _ = tx.send(Msg::Internal(Internal::WaitOver { link: id, run }));
+            }
+        });
+    }
+
+    fn on_wait_over(&mut self, id: LinkId, run: u64) {
+        if self.waiting.get(&id).is_some_and(|w| w.run == run) {
+            self.waiting.remove(&id);
+            if matches!(self.model.link(id).map(|l| &l.state), Some(LinkState::Waiting { .. })) {
+                self.set_state(id, LinkState::Queued);
+            }
+            self.schedule();
+        }
+    }
+
+    /// Ends a retry countdown without running it (the link was stopped, reset, removed).
+    pub(super) fn drop_wait(&mut self, id: LinkId) {
+        self.waiting.remove(&id);
+        self.retry_attempt.remove(&id);
+    }
+
+    /// Once the runs of `links` have ended, deletes `delete` (off the runtime), releases
+    /// `release` for scheduling and answers `reply`.
+    pub(super) fn after_ended(
+        &mut self,
+        links: &[LinkId],
+        delete: Vec<(LinkId, PathBuf)>,
+        release: Vec<LinkId>,
+        reply: Option<Reply>,
+    ) {
+        let mut ends: Vec<watch::Receiver<()>> =
+            links.iter().filter_map(|l| self.running.get(l)).map(|r| r.ended.clone()).collect();
+        let me = self.me.clone();
+        self.spawn(async move {
+            for end in &mut ends {
+                // Only ever errors, when the transfer task drops its sender.
+                while end.changed().await.is_ok() {}
+            }
+            let failed = if delete.is_empty() {
+                Vec::new()
+            } else {
+                tokio::task::spawn_blocking(move || delete_files(delete)).await.unwrap_or_default()
+            };
+            if let Some(tx) = me.upgrade() {
+                let _ = tx.send(Msg::Internal(Internal::Cleaned { release, failed, reply }));
+            }
+        });
+    }
+
+    fn on_cleaned(&mut self, release: Vec<LinkId>, failed: Vec<(LinkId, String)>, reply: Option<Reply>) {
+        for id in release {
+            self.held.remove(&id);
+        }
+        for (id, reason) in failed {
+            if self.model.link(id).is_some() {
+                self.settle(id, LinkState::Failed { reason });
+            }
+        }
+        if let Some(reply) = reply {
+            let _ = reply.send(());
+        }
+        self.schedule();
+    }
+
+    fn progress_tick(&mut self) {
+        let now = Instant::now();
+        let mut ticks = Vec::new();
+        let mut sized = Vec::new();
+        for (id, r) in self.running.iter_mut() {
+            let Some(link) = self.model.link_mut(*id) else { continue };
+            if link.state != LinkState::Downloading {
+                continue;
+            }
+            let (tick, size_changed) = progress::update(link, &r.progress, &mut r.meter, now);
+            ticks.push(tick);
+            self.dirty.progress(*id);
+            if size_changed {
+                sized.push(*id);
+            }
+        }
+        for id in sized {
+            self.touch_link(id);
+        }
+        if !ticks.is_empty() {
+            ticks.sort_by_key(|t| t.id);
+            self.emit(EngineEvent::Progress(ticks));
+        }
+    }
+
+    fn countdown(&mut self) {
+        let now = Instant::now();
+        let mut changed = Vec::new();
+        for (id, w) in &self.waiting {
+            let left = whole_seconds(w.until.saturating_duration_since(now));
+            if let Some(link) = self.model.link_mut(*id) {
+                if matches!(link.state, LinkState::Waiting { seconds_left } if seconds_left != left) {
+                    link.state = LinkState::Waiting { seconds_left: left };
+                    changed.push(*id);
+                }
+            }
+        }
+        for id in changed {
+            self.touch_link(id);
+        }
+    }
+
+    /// Stops every transfer (their links go back to `Queued`), waits for them to end,
+    /// writes everything and closes the database.
+    pub(super) async fn shutdown(&mut self) {
+        let ids: Vec<LinkId> = self.running.keys().copied().collect();
+        self.stop_runs(&ids, Intent::Requeue, LinkState::Queued);
+        self.set_run_state(RunState::Stopped);
+        let ends: Vec<watch::Receiver<()>> = self.running.values().map(|r| r.ended.clone()).collect();
+        for mut end in ends {
+            while end.changed().await.is_ok() {}
+        }
+        for (id, r) in std::mem::take(&mut self.running) {
+            if let (Some(link), Some(bytes)) = (self.model.link_mut(id), r.progress.bytes()) {
+                link.bytes_loaded = bytes;
+                link.speed_bps = 0;
+                link.connections = 0;
+                self.touch_link(id);
+            }
+        }
+        self.publish();
+        // Retry timers and cleanup waiters have nothing left to report to.
+        let mut tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|p| p.into_inner()));
+        tasks.shutdown().await;
+        self.persist.close().await;
+    }
+}
+
+/// Answers a command that has no result once the actor has done it.
+fn done(reply: Reply, _: ()) {
+    let _ = reply.send(());
+}
+
+fn ticker(ms: u64) -> tokio::time::Interval {
+    let mut t = interval(Duration::from_millis(ms));
+    // After a busy stretch, carry on at the normal pace instead of firing a burst.
+    t.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    t
+}
+
+fn whole_seconds(d: Duration) -> u32 {
+    u32::try_from(d.as_millis().div_ceil(1000)).unwrap_or(u32::MAX)
+}
+
+pub(super) fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+/// Deletes each file; a file that is not there is fine. Returns the failures.
+fn delete_files(files: Vec<(LinkId, PathBuf)>) -> Vec<(LinkId, String)> {
+    files
+        .into_iter()
+        .filter_map(|(id, path)| match std::fs::remove_file(&path) {
+            Ok(()) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some((id, format!("Could not delete {}: {e}", path.display()))),
+        })
+        .collect()
+}

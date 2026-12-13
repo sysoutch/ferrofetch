@@ -1,0 +1,297 @@
+//! The public handle everything goes through. Cheap to clone; every method sends one
+//! message to the engine task and waits until it is done, so a call returns with its
+//! change applied and its events sent.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use ferrofetch_shared::{
+    AddLinksRequest, EngineEvent, LinkId, LinkPatch, ListKind, MoveTarget, PackagePatch, Priority,
+    PromptAnswer, RemoveMode, RunState, Selection, Settings, Snapshot,
+};
+use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::constants::SKIPPED_IDS_SHOWN;
+use crate::error::EngineError;
+use crate::events::EventBus;
+use crate::queue::{Actor, ActorParts, Clients, Command, Model, Msg, Persist, Reply};
+use crate::storage::{load_settings, save_settings, RowKind, SecretStore, SkippedRow, Store};
+use crate::throttle::Limiter;
+
+pub type Result<T> = std::result::Result<T, EngineError>;
+
+pub struct EngineConfig {
+    /// Where the list database and the settings file live.
+    pub data_dir: PathBuf,
+    /// Used when the settings name no download folder yet; the shell knows the user's.
+    pub default_download_dir: PathBuf,
+    pub secrets: Arc<dyn SecretStore>,
+    /// `Some` makes retry waits milliseconds instead of seconds, for tests.
+    pub retry_scale_ms: Option<u64>,
+}
+
+#[derive(Clone)]
+pub struct Engine {
+    tx: mpsc::UnboundedSender<Msg>,
+    bus: EventBus,
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    actor: Mutex<Option<JoinHandle<()>>>,
+    // Reached directly only by the simulated kill; the engine task owns them otherwise.
+    #[cfg_attr(not(feature = "test-util"), allow(dead_code))]
+    tasks: Arc<Mutex<JoinSet<()>>>,
+    #[cfg_attr(not(feature = "test-util"), allow(dead_code))]
+    persist: Arc<Persist>,
+}
+
+impl Engine {
+    /// Loads settings and lists from `cfg.data_dir` and starts the engine task. Fails
+    /// when either cannot be read at all; smaller problems end up in `Snapshot.warnings`.
+    pub async fn open(cfg: EngineConfig) -> Result<Engine> {
+        let dir = cfg.data_dir.clone();
+        let loaded_settings = blocking(move || load_settings(&dir)).await?.map_err(storage)?;
+        let mut settings = loaded_settings.settings;
+        let mut warnings: Vec<String> = loaded_settings.warning.into_iter().collect();
+
+        let dir = cfg.data_dir.clone();
+        let (store, lists, next_ids) = blocking(move || {
+            let store = Store::open(&dir)?;
+            let lists = store.load()?;
+            let next_ids = store.next_ids()?;
+            Ok::<_, crate::storage::StorageError>((store, lists, next_ids))
+        })
+        .await?
+        .map_err(storage)?;
+        if !lists.skipped.is_empty() {
+            warnings.push(describe_skipped(&lists.skipped));
+        }
+
+        if settings.general.download_dir.trim().is_empty() {
+            settings.general.download_dir = cfg.default_download_dir.display().to_string();
+            let (dir, s) = (cfg.data_dir.clone(), settings.clone());
+            if let Err(e) = blocking(move || save_settings(&dir, &s)).await? {
+                warnings.push(e.to_string());
+            }
+        }
+
+        let (connection, secrets) = (settings.connection.clone(), cfg.secrets.clone());
+        let clients = blocking(move || Clients::build(&connection, secrets.as_ref()))
+            .await?
+            .map_err(|e| EngineError(format!("The connection settings cannot be used: {e}")))?;
+
+        let autostart = settings.general.autostart_on_launch;
+        let persist = Arc::new(Persist::start(store));
+        let tasks = Arc::new(Mutex::new(JoinSet::new()));
+        let bus = EventBus::new();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let actor = Actor::new(ActorParts {
+            model: Model::new(lists.packages, lists.links, next_ids),
+            settings,
+            data_dir: cfg.data_dir,
+            secrets: cfg.secrets,
+            test_retries: cfg.retry_scale_ms.is_some(),
+            limiter: Limiter::unlimited(),
+            clients: Arc::new(clients),
+            bus: bus.clone(),
+            persist: persist.clone(),
+            tasks: tasks.clone(),
+            me: tx.downgrade(),
+            warnings,
+        });
+        let handle = tokio::spawn(actor.run(rx));
+        let engine = Engine {
+            tx,
+            bus,
+            shared: Arc::new(Shared { actor: Mutex::new(Some(handle)), tasks, persist }),
+        };
+        if autostart {
+            engine.start().await;
+        }
+        Ok(engine)
+    }
+
+    /// Every change from now on. Take the snapshot after subscribing so nothing is missed.
+    pub fn subscribe(&self) -> broadcast::Receiver<EngineEvent> {
+        self.bus.subscribe()
+    }
+
+    pub async fn snapshot(&self) -> Snapshot {
+        self.ask(Command::Snapshot).await.unwrap_or_else(|| Snapshot {
+            packages: Vec::new(),
+            links: Vec::new(),
+            run_state: RunState::Stopped,
+            settings: Settings::default(),
+            warnings: vec!["The engine has shut down.".into()],
+        })
+    }
+
+    pub async fn add_links(&self, req: AddLinksRequest) -> Result<()> {
+        self.ask(|r| Command::AddLinks(req, r))
+            .await
+            .unwrap_or_else(|| Err(EngineError("The engine has shut down.".into())))
+    }
+
+    /// Grabber packages to the end of the Downloads list; an empty selection takes all.
+    pub async fn confirm(&self, sel: Selection) -> Result<()> {
+        self.call(|r| Command::Confirm(sel, r)).await;
+        Ok(())
+    }
+
+    pub async fn start(&self) {
+        self.call(Command::Start).await
+    }
+
+    /// Returns once the stopped transfers have ended.
+    pub async fn stop(&self) {
+        self.call(Command::Stop).await
+    }
+
+    pub async fn set_paused(&self, paused: bool) {
+        self.call(|r| Command::SetPaused(paused, r)).await
+    }
+
+    pub async fn stop_after_current(&self, on: bool) {
+        self.call(|r| Command::StopAfterCurrent(on, r)).await
+    }
+
+    pub async fn force_start(&self, sel: Selection) {
+        self.call(|r| Command::ForceStart(sel, r)).await
+    }
+
+    pub async fn stop_items(&self, sel: Selection) {
+        self.call(|r| Command::StopItems(sel, r)).await
+    }
+
+    /// Returns once `.part`, its state and finished files are deleted.
+    pub async fn reset(&self, sel: Selection) {
+        self.call(|r| Command::Reset(sel, r)).await
+    }
+
+    pub async fn retry(&self, sel: Selection) {
+        self.call(|r| Command::Retry(sel, r)).await
+    }
+
+    /// Returns once the removed transfers have ended (and, with files, those are deleted).
+    pub async fn remove(&self, sel: Selection, mode: RemoveMode) {
+        self.call(|r| Command::Remove(sel, mode, r)).await
+    }
+
+    pub async fn set_enabled(&self, sel: Selection, enabled: bool) {
+        self.call(|r| Command::SetEnabled(sel, enabled, r)).await
+    }
+
+    pub async fn set_priority(&self, sel: Selection, p: Priority) {
+        self.call(|r| Command::SetPriority(sel, p, r)).await
+    }
+
+    pub async fn move_items(&self, sel: Selection, to: MoveTarget) {
+        self.call(|r| Command::Move(sel, to, r)).await
+    }
+
+    /// Makes a column sort the real order of `list`, packages and the links inside them.
+    pub async fn sort_list(&self, list: ListKind, column: String, ascending: bool) {
+        self.call(|r| Command::Sort(list, column, ascending, r)).await
+    }
+
+    pub async fn update_package(&self, p: PackagePatch) {
+        self.call(|r| Command::UpdatePackage(p, r)).await
+    }
+
+    pub async fn update_link(&self, p: LinkPatch) {
+        self.call(|r| Command::UpdateLink(p, r)).await
+    }
+
+    pub async fn merge_packages(&self, sel: Selection, name: String) {
+        self.call(|r| Command::Merge(sel, name, r)).await
+    }
+
+    pub async fn split_to_new_package(&self, links: Vec<LinkId>, name: String) {
+        self.call(|r| Command::Split(links, name, r)).await
+    }
+
+    pub async fn update_settings(&self, s: Settings) {
+        self.call(|r| Command::UpdateSettings(s, r)).await
+    }
+
+    pub async fn set_login(&self, host: String, user: String, password: String) {
+        self.call(|reply| Command::SetLogin { host, user, password, reply }).await
+    }
+
+    pub async fn remove_login(&self, host: String) {
+        self.call(|r| Command::RemoveLogin(host, r)).await
+    }
+
+    pub async fn answer_prompt(&self, id: u64, answer: PromptAnswer) {
+        self.call(|r| Command::AnswerPrompt(id, answer, r)).await
+    }
+
+    /// Stops transfers, waits for them, writes everything and closes the database; the
+    /// data folder can be opened again afterwards. Later calls do nothing.
+    pub async fn shutdown(&self) {
+        self.call(Command::Shutdown).await;
+        let handle = lock(&self.shared.actor).take();
+        if let Some(handle) = handle {
+            let _ = handle.await;
+        }
+    }
+
+    /// Simulates the process being killed: the engine's tasks stop where they are, with
+    /// nothing flushed, and the database is released so the folder can be opened again.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub async fn abort_for_tests(&self) {
+        let handle = lock(&self.shared.actor).take();
+        if let Some(handle) = handle {
+            handle.abort();
+            let _ = handle.await;
+        }
+        let mut tasks = std::mem::take(&mut *lock(&self.shared.tasks));
+        tasks.shutdown().await;
+        self.shared.persist.abort().await;
+    }
+
+    async fn ask<T>(&self, make: impl FnOnce(Reply<T>) -> Command) -> Option<T> {
+        let (reply, answer) = oneshot::channel();
+        self.tx.send(Msg::Command(make(reply))).ok()?;
+        answer.await.ok()
+    }
+
+    /// After shutdown there is nothing left to do, so a call simply returns.
+    async fn call(&self, make: impl FnOnce(Reply) -> Command) {
+        let _ = self.ask(make).await;
+    }
+}
+
+fn storage(e: crate::storage::StorageError) -> EngineError {
+    EngineError(e.to_string())
+}
+
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| EngineError(e.to_string()))
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// One line for all unreadable rows: how many, the first few, and the first reason.
+fn describe_skipped(rows: &[SkippedRow]) -> String {
+    let shown: Vec<String> = rows
+        .iter()
+        .take(SKIPPED_IDS_SHOWN)
+        .map(|r| match r.kind {
+            RowKind::Package => format!("package {}", r.id),
+            RowKind::Link => format!("link {}", r.id),
+        })
+        .collect();
+    let more = if rows.len() > SKIPPED_IDS_SHOWN { ", …" } else { "" };
+    format!(
+        "{} saved list entries could not be read and are not shown ({}{more}). First problem: {}",
+        rows.len(),
+        shown.join(", "),
+        rows[0].reason
+    )
+}

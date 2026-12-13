@@ -1,0 +1,151 @@
+//! Which queued links start next. Pure: it reads the model and the running counts and
+//! returns ids, so the rule can be tested without any transfer.
+
+use std::collections::HashMap;
+
+use ferrofetch_shared::{LinkId, LinkState, ListKind, Priority};
+
+use super::Model;
+
+/// Slot limits; zero from a hand-edited settings file is read as one, or nothing would
+/// ever start.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    pub max_downloads: usize,
+    pub max_per_host: usize,
+}
+
+impl Limits {
+    pub fn new(max_downloads: u32, max_per_host: u32) -> Limits {
+        Limits {
+            max_downloads: (max_downloads as usize).max(1),
+            max_per_host: (max_per_host as usize).max(1),
+        }
+    }
+}
+
+/// What is already using slots.
+pub(crate) struct Busy<'a> {
+    pub total: usize,
+    pub per_host: &'a HashMap<String, usize>,
+    /// Links that must not start now (running, or their files are being cleaned up).
+    pub blocked: &'a dyn Fn(LinkId) -> bool,
+}
+
+/// Among enabled `Queued` links of the Downloads list, highest effective priority first
+/// (`max(link, package)`), ties by list order, while a total slot and a slot for the
+/// link's host are free. A link whose host is full is passed over, not waited for.
+pub(crate) fn pick(model: &Model, busy: Busy<'_>, limits: Limits) -> Vec<LinkId> {
+    let mut candidates: Vec<(Priority, LinkId, &str)> = model
+        .links_in(ListKind::Downloads)
+        .filter(|l| l.enabled && l.state == LinkState::Queued && !(busy.blocked)(l.id))
+        .map(|l| {
+            let package = model.package(l.package_id).map_or(Priority::Default, |p| p.priority);
+            (l.priority.max(package), l.id, l.host.as_str())
+        })
+        .collect();
+    // Stable: equal priorities keep list order.
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+
+    let mut total = busy.total;
+    let mut per_host: HashMap<&str, usize> =
+        busy.per_host.iter().map(|(h, n)| (h.as_str(), *n)).collect();
+    let mut picked = Vec::new();
+    for (_, id, host) in candidates {
+        if total >= limits.max_downloads {
+            break;
+        }
+        let on_host = per_host.entry(host).or_default();
+        if *on_host < limits.max_per_host {
+            *on_host += 1;
+            total += 1;
+            picked.push(id);
+        }
+    }
+    picked
+}
+
+#[cfg(test)]
+mod tests {
+    use ferrofetch_shared::{
+        Availability, ExtractState, LinkInfo, PackageId, PackageInfo,
+    };
+
+    use super::*;
+
+    fn link(id: u64, package: u64, host: &str, priority: Priority) -> LinkInfo {
+        LinkInfo {
+            id: LinkId(id),
+            package_id: PackageId(package),
+            url: format!("http://{host}/{id}"),
+            name: format!("{id}"),
+            host: host.into(),
+            size: None,
+            state: LinkState::Queued,
+            availability: Availability::Unknown,
+            enabled: true,
+            priority,
+            resumable: None,
+            checksum: None,
+            bytes_loaded: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            connections: 0,
+            added_at: 0,
+            finished_at: None,
+            comment: String::new(),
+        }
+    }
+
+    fn package(id: u64, links: &[u64], priority: Priority) -> PackageInfo {
+        PackageInfo {
+            id: PackageId(id),
+            list: ListKind::Downloads,
+            name: format!("p{id}"),
+            save_to: String::new(),
+            comment: String::new(),
+            priority,
+            archive_password: None,
+            auto_extract: false,
+            extract_state: ExtractState::Idle,
+            links: links.iter().map(|l| LinkId(*l)).collect(),
+            added_at: 0,
+        }
+    }
+
+    fn ids(v: Vec<LinkId>) -> Vec<u64> {
+        v.into_iter().map(|l| l.0).collect()
+    }
+
+    #[test]
+    fn priority_then_order_within_limits() {
+        let model = Model::new(
+            vec![package(1, &[1, 2, 3], Priority::Default), package(2, &[4], Priority::Higher)],
+            vec![
+                link(1, 1, "a", Priority::Default),
+                link(2, 1, "a", Priority::Default),
+                link(3, 1, "b", Priority::Highest),
+                link(4, 2, "a", Priority::Default),
+            ],
+            (3, 5),
+        );
+        let none = HashMap::new();
+        let free = |_| false;
+        let busy = || Busy { total: 0, per_host: &none, blocked: &free };
+        assert_eq!(ids(pick(&model, busy(), Limits::new(2, 9))), [3, 4]);
+        assert_eq!(ids(pick(&model, busy(), Limits::new(9, 9))), [3, 4, 1, 2]);
+        // Host "a" has one slot: 4 takes it, 1 and 2 are passed over.
+        assert_eq!(ids(pick(&model, busy(), Limits::new(9, 1))), [3, 4]);
+        // Slots already in use count, and blocked links are skipped.
+        let a_busy = HashMap::from([("a".to_string(), 1)]);
+        let blocked = |l: LinkId| l == LinkId(3);
+        let busy = Busy { total: 1, per_host: &a_busy, blocked: &blocked };
+        assert_eq!(ids(pick(&model, busy, Limits::new(3, 2))), [4]);
+    }
+
+    #[test]
+    fn zero_limits_read_as_one() {
+        let l = Limits::new(0, 0);
+        assert_eq!((l.max_downloads, l.max_per_host), (1, 1));
+    }
+}

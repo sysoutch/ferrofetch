@@ -213,9 +213,15 @@ mod tests {
             links: vec![sample_link()],
             run_state: RunState::Running,
             settings: Settings::default(),
+            warnings: vec!["one row could not be read".into()],
         };
         let back: Snapshot = serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
         assert_eq!(back, snapshot);
+        // Snapshots from before `warnings` existed still read.
+        let mut old = serde_json::to_value(&snapshot).unwrap();
+        old.as_object_mut().unwrap().remove("warnings");
+        let back: Snapshot = serde_json::from_value(old).unwrap();
+        assert!(back.warnings.is_empty());
 
         let moves = [
             MoveTarget::Top,

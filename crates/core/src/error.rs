@@ -26,3 +26,9 @@ impl From<std::io::Error> for TransferError {
         TransferError::Disk(e.to_string())
     }
 }
+
+/// What an `Engine` call reports when it cannot do what was asked. `Display` is shown to
+/// the user as is.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+#[error("{0}")]
+pub struct EngineError(pub String);

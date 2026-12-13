@@ -1,13 +1,17 @@
-//! The download engine: transfers, rate limiting and (later) the queue.
+//! The download engine: transfers, rate limiting, the queue and the `Engine` handle.
 //! Free of any UI framework so it can be tested against a local server.
 
 pub mod constants;
+pub mod engine;
 pub mod error;
+mod events;
+mod queue;
 pub mod storage;
 pub mod throttle;
 pub mod transfer;
 
-pub use error::TransferError;
+pub use engine::{Engine, EngineConfig};
+pub use error::{EngineError, TransferError};
 pub use throttle::Limiter;
 #[cfg(feature = "test-util")]
 pub use transfer::fault;

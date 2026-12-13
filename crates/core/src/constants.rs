@@ -80,3 +80,31 @@ pub const CRC32_HEX_LEN: usize = 8;
 pub const MD5_HEX_LEN: usize = 32;
 pub const SHA1_HEX_LEN: usize = 40;
 pub const SHA256_HEX_LEN: usize = 64;
+
+/// How often running links' progress goes out as one `EngineEvent::Progress` batch. Often
+/// enough for a live speed column, rare enough that the UI never drowns in events.
+pub const PROGRESS_INTERVAL_MS: u64 = 250;
+
+/// Longest gap between saves of byte counts to the list database while downloading.
+/// Structural changes (states, order, edits) are saved at once; progress may lag this
+/// much, which the `.part.state` beside each file makes harmless.
+pub const STORE_FLUSH_MS: u64 = 2000;
+
+/// The "retrying in N s" countdown of a waiting link ticks at this pace.
+pub const COUNTDOWN_INTERVAL_MS: u64 = 1000;
+
+/// Events a slow subscriber may fall behind by before it starts losing them.
+pub const EVENT_BUFFER: usize = 4096;
+
+/// Weight (in percent) of the newest sample in the smoothed speed; the rest is the old
+/// value. Smooths the jumps a 250 ms window shows without hiding real changes for long.
+pub const SPEED_SMOOTHING_PERCENT: u64 = 30;
+
+/// Package name used when links are added without one.
+pub const DEFAULT_PACKAGE_NAME: &str = "Downloads";
+
+/// Reason shown on a link skipped because its file is already there.
+pub const SKIPPED_EXISTS_REASON: &str = "The file already exists";
+
+/// Ids of unreadable list rows named in the startup warning; the rest are only counted.
+pub const SKIPPED_IDS_SHOWN: usize = 5;

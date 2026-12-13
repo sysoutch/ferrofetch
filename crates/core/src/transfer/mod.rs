@@ -19,7 +19,7 @@ pub use checksum::{checksum_from_headers, checksum_from_url, parse_checksum_file
 pub use download::{run_download, DownloadRequest, ProgressSink};
 pub use exists::{next_free_name, ExistsDecision};
 pub use filename::{file_name_from_response, sanitize_file_name};
-pub use part_file::PartFile;
+pub use part_file::{part_path_for, PartFile};
 pub use plan::{plan_chunks, ChunkPlan, ChunkRange};
 pub use retry::{is_retryable, run_with_retries, RetryPolicy};
-pub use state_file::TransferState;
+pub use state_file::{state_path_for, TransferState};

@@ -89,4 +89,8 @@ pub struct Snapshot {
     pub links: Vec<LinkInfo>,
     pub run_state: RunState,
     pub settings: Settings,
+    /// Problems found while opening (unreadable settings, list rows that could not be
+    /// loaded), one line each. Sent here because events before the UI subscribes are lost.
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
