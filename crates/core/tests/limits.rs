@@ -206,16 +206,3 @@ async fn request_larger_than_the_bucket_is_served_in_pieces() {
     // 3 MiB at 2 MiB/s is 1.5 s.
     assert!((1.2..=4.0).contains(&took), "took {took:.2}s");
 }
-
-#[tokio::test]
-async fn a_dropped_take_does_not_cost_the_next_one() {
-    let limiter = Limiter::unlimited();
-    // A block needs about 0.8 s at this rate.
-    limiter.set_limit(Some(20_000));
-    let started = Instant::now();
-    let cancelled = tokio::time::timeout(Duration::from_millis(100), limiter.take(READ_BLOCK)).await;
-    assert!(cancelled.is_err(), "the first take should still be waiting");
-
-    limiter.take(READ_BLOCK).await;
-    assert!(started.elapsed() < Duration::from_millis(1800), "tokens were lost: {:?}", started.elapsed());
-}

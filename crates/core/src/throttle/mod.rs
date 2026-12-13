@@ -108,3 +108,34 @@ impl Limiter {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::constants::READ_BLOCK;
+
+    /// Virtual time: no wall-clock margins, so the assertions are exact.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_take_keeps_the_tokens_it_waited_for() {
+        let limiter = Limiter::unlimited();
+        // A block needs 16384 / 20000 = 0.82 s of saving up.
+        limiter.set_limit(Some(20_000));
+
+        // Half a block has refilled when the take starts waiting for the rest, then is dropped.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let dropped = tokio::time::timeout(Duration::from_millis(100), limiter.take(READ_BLOCK)).await;
+        assert!(dropped.is_err(), "the take should still have been waiting");
+
+        // Once the full block has refilled, a new take must be granted without waiting:
+        // had the dropped take eaten the partial refill, this would still be short.
+        tokio::time::sleep(Duration::from_millis(330)).await;
+        let ready = tokio::time::timeout(Duration::from_millis(1), limiter.take(READ_BLOCK)).await;
+        assert!(ready.is_ok(), "tokens went missing with the dropped take");
+
+        // And that grant did cost a block: the next one has to wait again.
+        let again = tokio::time::timeout(Duration::from_millis(1), limiter.take(READ_BLOCK)).await;
+        assert!(again.is_err());
+    }
+}
