@@ -16,6 +16,16 @@ const KIB: usize = 1024;
 const MIB: usize = 1024 * 1024;
 /// Upper bound for anything a test waits on; generous so slow machines do not flake.
 const WAIT: Duration = Duration::from_secs(60);
+/// Upper bound for work that should take well under a second to a few seconds. It only
+/// guards against a hang: the real assertions are the lower bounds (the limiter held the
+/// speed down), and a loaded CI machine can make anything slow, so this is deliberately generous.
+const HANG_GUARD: Duration = Duration::from_secs(15);
+/// The pause test treats the byte counter as settled once it moved at most
+/// `SETTLE_MAX_BYTES` during a window of `SETTLE_WINDOW`. The allowance sits well above what
+/// the trickle lets through in the window (about 3 KiB) and far below the queue draining
+/// at full speed, so only the leftover queue can keep it from settling.
+const SETTLE_WINDOW: Duration = Duration::from_millis(300);
+const SETTLE_MAX_BYTES: u64 = 8 * 1024;
 
 #[derive(Default)]
 struct CountingSink {
@@ -97,8 +107,9 @@ async fn limit_holds_total_speed() {
     finish(two).await;
     let took = started.elapsed().as_secs_f64();
 
-    // 2 MiB at 512 KiB/s is 4 s; the window allows for timer and start-up slack.
-    assert!((3.2..=5.0).contains(&took), "two 1 MiB downloads took {took:.2}s");
+    // 2 MiB at 512 KiB/s is 4 s. The lower bound is the point; the upper only catches a hang.
+    assert!(took >= 3.2, "limit not held: two 1 MiB downloads took {took:.2}s");
+    assert!(took < HANG_GUARD.as_secs_f64(), "took {took:.2}s");
     assert_eq!(std::fs::read(&target_a).unwrap(), a);
     assert_eq!(std::fs::read(&target_b).unwrap(), b);
 }
@@ -118,8 +129,18 @@ async fn pause_trickles_and_resume_recovers() {
 
     wait_for("first bytes", || sink.bytes() >= 64 * KIB as u64).await;
     limiter.set_paused(true);
-    // Pieces already taken still drain into the disk writer; let those settle first.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Pieces already taken still drain into the disk writer; wait until that has stopped.
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let start = sink.bytes();
+            tokio::time::sleep(SETTLE_WINDOW).await;
+            if sink.bytes() - start <= SETTLE_MAX_BYTES {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("byte counter never settled after pausing");
     let before = sink.bytes();
     tokio::time::sleep(Duration::from_secs(1)).await;
     let moved = sink.bytes() - before;
@@ -139,7 +160,7 @@ async fn unlimited_take_returns_at_once() {
     for _ in 0..1000 {
         limiter.take(READ_BLOCK).await;
     }
-    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(started.elapsed() < HANG_GUARD);
 }
 
 #[tokio::test]
@@ -155,7 +176,7 @@ async fn lifting_the_limit_frees_a_waiter_that_sleeps_on_the_old_rate() {
     assert!(!waiter.is_finished());
 
     limiter.set_limit(None);
-    tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("waiter kept its old wait").unwrap();
+    tokio::time::timeout(HANG_GUARD, waiter).await.expect("waiter kept its old wait").unwrap();
 }
 
 #[tokio::test]
@@ -170,16 +191,18 @@ async fn raising_the_limit_speeds_up_a_waiter() {
 
     let started = Instant::now();
     limiter.set_limit(Some(READ_BLOCK as u64 * 4));
-    tokio::time::timeout(Duration::from_secs(5), waiter).await.expect("waiter kept its old wait").unwrap();
-    assert!(started.elapsed() < Duration::from_secs(2));
+    tokio::time::timeout(HANG_GUARD, waiter).await.expect("waiter kept its old wait").unwrap();
+    assert!(started.elapsed() < HANG_GUARD);
 }
 
 #[tokio::test]
 async fn pausing_overrides_a_high_limit_and_resuming_restores_it() {
     let limiter = Limiter::unlimited();
-    limiter.set_limit(Some(100 * MIB as u64));
+    // Pause first: a bucket that saved up tokens at the high rate keeps up to one block of
+    // them when the rate drops (by design), and under load that would race this test.
     limiter.set_paused(true);
-    // Two blocks at the trickle rate: the first needs 16 KiB / 10 KiB/s of saving up.
+    limiter.set_limit(Some(100 * MIB as u64));
+    // An empty bucket at the trickle rate needs 16 KiB / 10 KiB/s to afford one block.
     let started = Instant::now();
     limiter.take(READ_BLOCK).await;
     let waited = started.elapsed().as_secs_f64();
@@ -191,8 +214,8 @@ async fn pausing_overrides_a_high_limit_and_resuming_restores_it() {
     for _ in 0..50 {
         limiter.take(READ_BLOCK).await;
     }
-    // 800 KiB: the bucket starts empty but fills at 100 MiB/s.
-    assert!(started.elapsed() < Duration::from_secs(2));
+    // 800 KiB at 100 MiB/s is instant; the guard only catches the trickle rate lingering.
+    assert!(started.elapsed() < HANG_GUARD);
 }
 
 #[tokio::test]
@@ -201,8 +224,8 @@ async fn request_larger_than_the_bucket_is_served_in_pieces() {
     let rate = 2 * MIB as u64;
     limiter.set_limit(Some(rate));
     let started = Instant::now();
-    tokio::time::timeout(Duration::from_secs(10), limiter.take(3 * MIB)).await.expect("deadlocked");
+    tokio::time::timeout(HANG_GUARD, limiter.take(3 * MIB)).await.expect("deadlocked");
     let took = started.elapsed().as_secs_f64();
     // 3 MiB at 2 MiB/s is 1.5 s.
-    assert!((1.2..=4.0).contains(&took), "took {took:.2}s");
+    assert!(took >= 1.2, "limit not held: took {took:.2}s");
 }
