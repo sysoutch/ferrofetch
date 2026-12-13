@@ -9,5 +9,6 @@ pub mod transfer;
 pub use error::TransferError;
 pub use throttle::Limiter;
 pub use transfer::{
-    file_name_from_response, run_download, sanitize_file_name, DownloadRequest, ProgressSink,
+    file_name_from_response, plan_chunks, run_download, sanitize_file_name, ChunkPlan,
+    ChunkRange, DownloadRequest, ProgressSink, TransferState,
 };

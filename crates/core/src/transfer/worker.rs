@@ -1,0 +1,276 @@
+//! The network side of a transfer: building requests, checking range answers, and the
+//! per-chunk worker that streams one byte range into the disk writer.
+
+use std::error::Error as _;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::{Response, StatusCode};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use url::Url;
+
+use super::plan::ChunkRange;
+use super::writer::Piece;
+use crate::constants::{CHUNK_RETRIES, CHUNK_RETRY_PAUSE_MS};
+use crate::error::TransferError;
+use crate::throttle::Limiter;
+
+/// Everything needed to ask the server for the file again: every connection of one
+/// download sends the same URL, headers and login.
+#[derive(Clone)]
+pub(crate) struct Source {
+    pub client: reqwest::Client,
+    pub url: Url,
+    pub headers: Vec<(String, String)>,
+    pub basic_auth: Option<(String, String)>,
+}
+
+impl Source {
+    /// GET, optionally for bytes `from..=to` (`to == None` means "to the end").
+    pub async fn get(
+        &self,
+        range: Option<(u64, Option<u64>)>,
+        cancel: &CancellationToken,
+    ) -> Result<Response, TransferError> {
+        let mut builder = self.client.get(self.url.clone());
+        for (name, value) in &self.headers {
+            builder = builder.header(name, value);
+        }
+        if let Some((user, pass)) = &self.basic_auth {
+            builder = builder.basic_auth(user, Some(pass));
+        }
+        if let Some((from, to)) = range {
+            let to = to.map(|t| t.to_string()).unwrap_or_default();
+            builder = builder.header(RANGE, format!("bytes={from}-{to}"));
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(TransferError::Cancelled),
+            r = builder.send() => r.map_err(|e| network_error(&e)),
+        }
+    }
+}
+
+/// Reqwest's own `Display` hides the cause ("error sending request"); join the chain.
+pub(crate) fn network_error(e: &reqwest::Error) -> TransferError {
+    let mut text = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        text.push_str(": ");
+        text.push_str(&s.to_string());
+        source = s.source();
+    }
+    TransferError::Network(text)
+}
+
+/// A parsed `Content-Range: bytes first-last/total` (`total` is `None` for `*`).
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ContentRange {
+    pub first: u64,
+    pub last: u64,
+    pub total: Option<u64>,
+}
+
+pub(crate) fn parse_content_range(value: &str) -> Option<ContentRange> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (span, total) = rest.split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    let first: u64 = first.trim().parse().ok()?;
+    let last: u64 = last.trim().parse().ok()?;
+    let total = match total.trim() {
+        "*" => None,
+        t => Some(t.parse::<u64>().ok()?),
+    };
+    let fits = total.is_none_or(|t| last < t);
+    (first <= last && fits).then_some(ContentRange { first, last, total })
+}
+
+/// The answer's range, if it is a `206` whose `Content-Range` starts exactly at `from`.
+/// Anything else means the server did not do what was asked, and writing its bytes at
+/// `from` would corrupt the file.
+pub(crate) fn partial_range(response: &Response, from: u64) -> Option<ContentRange> {
+    if response.status() != StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    let header = response.headers().get(CONTENT_RANGE)?.to_str().ok()?;
+    parse_content_range(header).filter(|r| r.first == from)
+}
+
+/// Why streaming a response stopped early.
+pub(crate) enum PumpError {
+    Cancelled,
+    Network(TransferError),
+    /// The disk writer stopped (it failed); its own error is the one to report.
+    WriterGone,
+}
+
+/// Streams `response` into the writer as chunk `chunk`, advancing `pos` per piece sent.
+/// Stops after `limit` bytes when given (bytes past it belong to another chunk), or at the
+/// end of the body. The caller decides whether stopping where it did is complete.
+pub(crate) async fn pump(
+    response: Response,
+    chunk: usize,
+    pos: &mut u64,
+    mut limit: Option<u64>,
+    tx: &mpsc::Sender<Piece>,
+    limiter: &Limiter,
+    cancel: &CancellationToken,
+) -> Result<(), PumpError> {
+    let mut stream = response.bytes_stream();
+    loop {
+        if limit == Some(0) {
+            return Ok(());
+        }
+        let next = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(PumpError::Cancelled),
+            n = stream.next() => n,
+        };
+        let mut data = match next {
+            None => return Ok(()),
+            Some(Err(e)) => return Err(PumpError::Network(network_error(&e))),
+            Some(Ok(d)) => d,
+        };
+        if let Some(left) = limit {
+            data.truncate(usize::try_from(left).unwrap_or(usize::MAX));
+        }
+        if data.is_empty() {
+            continue;
+        }
+        let n = data.len() as u64;
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(PumpError::Cancelled),
+            _ = limiter.take(data.len()) => {}
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(PumpError::Cancelled),
+            sent = tx.send(Piece { chunk, data }) => sent.map_err(|_| PumpError::WriterGone)?,
+        }
+        *pos += n;
+        if let Some(left) = limit.as_mut() {
+            *left -= n;
+        }
+    }
+}
+
+/// How a chunk worker ended, other than finishing its range.
+#[derive(Debug)]
+pub(crate) enum ChunkFailure {
+    /// Out of attempts, cancelled, or the writer stopped.
+    Failed(TransferError),
+    /// The server stopped honouring ranges for this file; the download must restart
+    /// on one plain connection.
+    RangeRefused,
+}
+
+/// Downloads what is missing of one chunk, reconnecting from where it stopped.
+pub(crate) struct ChunkWorker {
+    pub source: Source,
+    pub index: usize,
+    pub range: ChunkRange,
+    /// Expected `Content-Range` total; a different one means a different file.
+    pub total: u64,
+    /// An already-checked response starting at this chunk's next offset (the probe's),
+    /// used as the first attempt so no request is wasted.
+    pub first: Option<Response>,
+    pub tx: mpsc::Sender<Piece>,
+    pub limiter: Arc<Limiter>,
+    pub cancel: CancellationToken,
+}
+
+/// One attempt's failure that may be retried.
+enum Attempt {
+    Retry(TransferError),
+    Stop(ChunkFailure),
+}
+
+impl ChunkWorker {
+    pub async fn run(mut self) -> Result<(), ChunkFailure> {
+        let mut pos = self.range.next_offset();
+        let mut failures = 0;
+        loop {
+            let error = match self.attempt(&mut pos).await {
+                Ok(()) => return Ok(()),
+                Err(Attempt::Stop(f)) => return Err(f),
+                Err(Attempt::Retry(e)) => e,
+            };
+            // Every failed attempt counts, even one that made progress: a server that drops
+            // each connection after a little data must not keep a worker busy forever.
+            failures += 1;
+            if failures >= CHUNK_RETRIES {
+                return Err(ChunkFailure::Failed(error));
+            }
+            tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => return Err(ChunkFailure::Failed(TransferError::Cancelled)),
+                _ = tokio::time::sleep(Duration::from_millis(CHUNK_RETRY_PAUSE_MS)) => {}
+            }
+        }
+    }
+
+    async fn attempt(&mut self, pos: &mut u64) -> Result<(), Attempt> {
+        let end = self.range.end;
+        let response = match self.first.take() {
+            Some(r) => r,
+            None => self.request(*pos).await?,
+        };
+        let limit = end + 1 - *pos;
+        match pump(response, self.index, pos, Some(limit), &self.tx, &self.limiter, &self.cancel)
+            .await
+        {
+            Ok(()) if *pos > end => Ok(()),
+            Ok(()) => Err(Attempt::Retry(TransferError::Network(format!(
+                "connection ended at byte {pos} inside a range ending at {end}"
+            )))),
+            Err(PumpError::Cancelled) => Err(Attempt::Stop(ChunkFailure::Failed(TransferError::Cancelled))),
+            Err(PumpError::WriterGone) => Err(Attempt::Stop(ChunkFailure::Failed(
+                TransferError::Disk("the disk writer stopped".into()),
+            ))),
+            Err(PumpError::Network(e)) => Err(Attempt::Retry(e)),
+        }
+    }
+
+    /// Asks for `from..=end` and checks the answer before a single byte is written.
+    async fn request(&self, from: u64) -> Result<Response, Attempt> {
+        let response = match self.source.get(Some((from, Some(self.range.end))), &self.cancel).await {
+            Ok(r) => r,
+            Err(TransferError::Cancelled) => {
+                return Err(Attempt::Stop(ChunkFailure::Failed(TransferError::Cancelled)))
+            }
+            Err(e) => return Err(Attempt::Retry(e)),
+        };
+        let status = response.status();
+        if status.is_success() || status == StatusCode::RANGE_NOT_SATISFIABLE {
+            // A 2xx that is not a matching 206 ignores or misplaces the range; a 416 means
+            // the file shrank. Either way these bytes cannot go at `from`.
+            return match partial_range(&response, from) {
+                Some(r) if r.total == Some(self.total) => Ok(response),
+                _ => Err(Attempt::Stop(ChunkFailure::RangeRefused)),
+            };
+        }
+        Err(Attempt::Retry(TransferError::Http(status.as_u16())))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_content_range() {
+        let r = |first, last, total| Some(ContentRange { first, last, total });
+        assert_eq!(parse_content_range("bytes 0-0/100"), r(0, 0, Some(100)));
+        assert_eq!(parse_content_range(" bytes 10-99/100 "), r(10, 99, Some(100)));
+        assert_eq!(parse_content_range("bytes 5-9/*"), r(5, 9, None));
+        assert_eq!(parse_content_range("bytes 1-0/100"), None, "first after last");
+        assert_eq!(parse_content_range("bytes 0-100/100"), None, "last past the end");
+        assert_eq!(parse_content_range("bytes */100"), None);
+        assert_eq!(parse_content_range("items 0-1/2"), None);
+        assert_eq!(parse_content_range("bytes a-b/c"), None);
+    }
+}

@@ -13,6 +13,33 @@ pub const FALLBACK_FILE_NAME: &str = "download";
 /// Suffix of the file a transfer writes into until it is complete.
 pub const PART_SUFFIX: &str = ".part";
 
+/// Appended to the `.part` path for the chunk progress file (`name.zip.part.state`).
+pub const STATE_SUFFIX: &str = ".state";
+
+/// The state file is written here first and renamed over the old one, so a crash
+/// mid-write never leaves a torn state file.
+pub const STATE_TMP_SUFFIX: &str = ".tmp";
+
+/// Longest gap between state file rewrites while bytes are arriving. Bounds how much
+/// progress a crash can lose without turning every write into a file rewrite.
+pub const STATE_FLUSH_MS: u64 = 1000;
+
+/// Smallest chunk worth its own connection; below this the extra request costs more
+/// than the parallelism gains.
+pub const MIN_CHUNK_SIZE: u64 = 1024 * 1024;
+
+/// Failed attempts one chunk worker may make before the whole download fails.
+/// Progress does not refill this budget; whole-download retries are a level above.
+pub const CHUNK_RETRIES: u32 = 3;
+
+/// Pause between a chunk worker's attempts, so a briefly overloaded server can recover.
+pub const CHUNK_RETRY_PAUSE_MS: u64 = 500;
+
+/// Pieces waiting for the disk writer. Bounded so a slow disk makes the network
+/// readers wait instead of piling received data up in memory (about 1 MiB at the
+/// typical 16 KiB piece size).
+pub const WRITE_QUEUE_DEPTH: usize = 64;
+
 /// Characters Windows (and some servers' paths) do not allow in a file name.
 pub const FORBIDDEN_NAME_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
 

@@ -24,8 +24,8 @@ pub struct BodyPlan {
     pub end: usize,
     pub throttle_bps: Option<u64>,
     pub drop_after: Option<u64>,
-    /// Held only so the in-flight count drops when the stream is dropped.
-    pub _guard: InFlight,
+    /// Counts served bytes, and ends the in-flight mark when the stream is dropped.
+    pub guard: InFlight,
 }
 
 pub fn make_body(plan: BodyPlan) -> Body {
@@ -59,6 +59,7 @@ pub fn make_body(plan: BodyPlan) -> Body {
             tokio::time::sleep(Duration::from_secs_f64(st.last as f64 / bps as f64)).await;
         }
         let chunk = bytes::Bytes::copy_from_slice(&st.plan.bytes[st.pos..st.pos + n]);
+        st.plan.guard.add_served(n as u64);
         st.pos += n;
         st.sent += n as u64;
         st.last = n;

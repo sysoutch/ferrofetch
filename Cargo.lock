@@ -220,11 +220,14 @@ version = "0.1.0"
 name = "ferrofetch-core"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "ferrofetch-shared",
  "ferrofetch-testserver",
  "futures",
  "percent-encoding",
  "reqwest",
+ "serde",
+ "serde_json",
  "thiserror",
  "tokio",
  "tokio-util",

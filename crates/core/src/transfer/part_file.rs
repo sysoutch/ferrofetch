@@ -34,9 +34,30 @@ impl PartFile {
         Ok(PartFile { file, part_path, target: target.to_path_buf() })
     }
 
+    /// Opens an existing part file to continue it, keeping its contents.
+    /// `None` when there is no file or its size is not `len`: then nothing in it can be trusted.
+    pub fn reopen(target: &Path, len: u64) -> io::Result<Option<PartFile>> {
+        let part_path = part_path_for(target);
+        let file = match File::options().write(true).open(&part_path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if file.metadata()?.len() != len {
+            return Ok(None);
+        }
+        Ok(Some(PartFile { file, part_path, target: target.to_path_buf() }))
+    }
+
     /// Positional write: does not move a shared cursor, so chunks may write concurrently later.
     pub fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
         write_all_at(&self.file, buf, offset)
+    }
+
+    /// Pushes written data to the disk, so a state file saved afterwards never claims
+    /// bytes a power cut could still take away.
+    pub fn sync(&self) -> io::Result<()> {
+        self.file.sync_data()
     }
 
     /// Flushes and renames the part file onto the target, replacing an older file there.
@@ -96,6 +117,25 @@ mod tests {
         part.finish().unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"abcdef");
         assert!(!part_path_for(&target).exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reopen_keeps_contents_and_checks_size() {
+        let dir = std::env::temp_dir().join(format!("ff-reopen-{}", std::process::id()));
+        let target = dir.join("f.bin");
+        assert!(PartFile::reopen(&target, 6).unwrap().is_none(), "missing file");
+
+        let part = PartFile::create(&target, Some(6)).unwrap();
+        part.write_at(0, b"abc").unwrap();
+        drop(part);
+        assert!(PartFile::reopen(&target, 7).unwrap().is_none(), "wrong size");
+
+        let part = PartFile::reopen(&target, 6).unwrap().unwrap();
+        part.write_at(3, b"def").unwrap();
+        part.sync().unwrap();
+        part.finish().unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"abcdef");
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

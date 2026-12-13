@@ -122,7 +122,7 @@ pub async fn handle(State(shared): State<Shared>, req: Request) -> Response<Body
             end: end as usize,
             throttle_bps: throttle(&behaviour),
             drop_after: behaviour.drop_after,
-            _guard: guard,
+            guard,
         }))
         .unwrap()
 }

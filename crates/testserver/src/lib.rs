@@ -58,6 +58,7 @@ impl TestServer {
             hits: 0,
             in_flight: 0,
             max_parallel: 0,
+            served: 0,
         };
         self.shared.lock().unwrap().entries.insert(path.clone(), entry);
         self.url(&path)
@@ -71,6 +72,7 @@ impl TestServer {
             hits: 0,
             in_flight: 0,
             max_parallel: 0,
+            served: 0,
             fail_remaining: 0,
         };
         self.shared.lock().unwrap().entries.insert(path.clone(), entry);
@@ -102,6 +104,12 @@ impl TestServer {
     pub fn hits(&self, path: &str) -> u32 {
         let inner = self.shared.lock().unwrap();
         inner.entries.get(&normalise(path)).map_or(0, |e| e.hits)
+    }
+
+    /// Body bytes sent for GETs of the path, counted as each piece leaves for the client.
+    pub fn bytes_served(&self, path: &str) -> u64 {
+        let inner = self.shared.lock().unwrap();
+        inner.entries.get(&normalise(path)).map_or(0, |e| e.served)
     }
 
     /// Most GET responses for the path that were in flight at once.
@@ -140,6 +148,28 @@ mod tests {
         assert_eq!(resp.status(), 206);
         assert_eq!(resp.headers()["content-range"], "bytes 10-19/100");
         assert_eq!(resp.bytes().await.unwrap().as_ref(), &data[10..20]);
+    }
+
+    #[tokio::test]
+    async fn counts_served_bytes() {
+        let server = TestServer::start().await;
+        let url = server.add_file("/s.bin", pattern_bytes(1_000, 4), Behaviour::default());
+        let client = reqwest::Client::new();
+        assert_eq!(server.bytes_served("/s.bin"), 0);
+        client.get(&url).send().await.unwrap().bytes().await.unwrap();
+        assert_eq!(server.bytes_served("/s.bin"), 1_000);
+        let resp = client.get(&url).header("Range", "bytes=100-199").send().await.unwrap();
+        assert_eq!(resp.bytes().await.unwrap().len(), 100);
+        assert_eq!(server.bytes_served("/s.bin"), 1_100);
+        // HEAD sends no body, and a dropped response counts only what went out before the drop.
+        client.head(&url).send().await.unwrap();
+        assert_eq!(server.bytes_served("/s.bin"), 1_100);
+        server.set_behaviour("/s.bin", Behaviour { drop_after: Some(300), ..Behaviour::default() });
+        if let Ok(resp) = reqwest::Client::new().get(&url).send().await {
+            assert!(resp.bytes().await.is_err(), "a dropped response must not complete");
+        }
+        assert_eq!(server.bytes_served("/s.bin"), 1_400);
+        assert_eq!(server.bytes_served("/unknown"), 0);
     }
 
     #[tokio::test]

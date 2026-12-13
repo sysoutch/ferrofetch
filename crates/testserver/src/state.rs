@@ -15,6 +15,8 @@ pub struct Entry {
     pub hits: u32,
     pub in_flight: u32,
     pub max_parallel: u32,
+    /// Body bytes handed to the connection for GETs, so tests can tell a resume from a restart.
+    pub served: u64,
     /// Remaining GETs to fail with 503 (from `Behaviour::fail_first`).
     pub fail_remaining: u32,
 }
@@ -53,6 +55,16 @@ impl InFlight {
             entry.max_parallel = entry.max_parallel.max(entry.in_flight);
         }
         Self { shared: shared.clone(), path: path.to_string() }
+    }
+}
+
+impl InFlight {
+    /// Counts body bytes as they leave for the client.
+    pub fn add_served(&self, n: u64) {
+        let mut inner = self.shared.lock().unwrap();
+        if let Some(entry) = inner.entries.get_mut(&self.path) {
+            entry.served += n;
+        }
     }
 }
 
