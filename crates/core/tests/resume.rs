@@ -410,6 +410,47 @@ async fn complete_state_only_confirms_and_renames() {
     assert!(!state_of(&target).exists());
 }
 
+/// Puts a `.part` with known bytes next to a state path that cannot be deleted
+/// (a non-empty folder), the way a locked stale state file would behave.
+fn plant_unremovable_state(target: &Path, part_bytes: &[u8]) {
+    std::fs::write(part_of(target), part_bytes).unwrap();
+    let state = state_of(target);
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("keep"), b"x").unwrap();
+}
+
+async fn assert_unremovable_state_stops(b: Behaviour, name: &str) {
+    let server = TestServer::start().await;
+    let len = 2 * MIB;
+    let url = server.add_file("/stuck.bin", pattern_bytes(len, 31), b);
+    let target = temp_dir(name).join("stuck.bin");
+    let junk = vec![0x5A; len];
+    plant_unremovable_state(&target, &junk);
+
+    let err = download(request(&url, &target, 4), Arc::new(RecordingSink::default()))
+        .await
+        .unwrap_err();
+
+    match &err {
+        TransferError::Disk(text) => assert!(text.contains(".part.state"), "names the path: {text}"),
+        other => panic!("expected a disk error, got {other:?}"),
+    }
+    // Refusing before truncation: the old .part is exactly as it was.
+    assert_eq!(std::fs::read(part_of(&target)).unwrap(), junk);
+    assert!(!target.exists());
+}
+
+#[tokio::test]
+async fn unremovable_state_fails_before_truncating_ranged() {
+    assert_unremovable_state_stops(Behaviour::default(), "stuck-ranged").await;
+}
+
+#[tokio::test]
+async fn unremovable_state_fails_before_truncating_single() {
+    let b = Behaviour { ranges: false, ..Behaviour::default() };
+    assert_unremovable_state_stops(b, "stuck-single").await;
+}
+
 #[tokio::test]
 async fn no_ranges_means_one_connection() {
     let server = TestServer::start().await;

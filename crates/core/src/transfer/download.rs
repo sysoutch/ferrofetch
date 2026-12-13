@@ -179,8 +179,10 @@ async fn run_ranged(
             blocking(move || -> std::io::Result<()> {
                 part.finish()?;
                 // Only after the rename: a crash in between leaves a state without a
-                // `.part`, which the next run ignores.
-                state_file::remove(&target);
+                // `.part`, which the next run ignores. A failed removal is ignored for the
+                // same reason; the file is complete, and any later rewrite of this `.part`
+                // must remove the state first and refuses to start if it cannot.
+                let _ = state_file::remove(&target);
                 Ok(())
             })
             .await??;
@@ -191,7 +193,8 @@ async fn run_ranged(
                 let target = ctx.target.clone();
                 let _ = blocking(move || {
                     part.discard();
-                    state_file::remove(&target);
+                    // With the `.part` gone a leftover state is ignored (see above).
+                    let _ = state_file::remove(&target);
                 })
                 .await;
             }
@@ -219,7 +222,8 @@ fn open_part(
             return Ok((part, state));
         }
     }
-    state_file::remove(target);
+    // Before truncating: a stale state must never outlive the bytes it describes.
+    state_file::remove(target)?;
     Ok((PartFile::create(target, Some(total))?, fresh))
 }
 
@@ -357,8 +361,9 @@ async fn run_single(
     let part = {
         let target = ctx.target.clone();
         blocking(move || {
-            // Any earlier ranged progress is void: this path rewrites the file from zero.
-            state_file::remove(&target);
+            // Any earlier ranged progress is void: this path rewrites the file from zero,
+            // so the state must be gone before the `.part` is truncated.
+            state_file::remove(&target)?;
             PartFile::create(&target, total)
         })
         .await??

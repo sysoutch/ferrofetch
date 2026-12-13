@@ -62,10 +62,22 @@ pub fn save(target: &Path, state: &TransferState) -> io::Result<()> {
     std::fs::rename(&tmp, state_path_for(target))
 }
 
-/// Deletes the state file (and a stray temp file); a missing file is not an error.
-pub fn remove(target: &Path) {
-    let _ = std::fs::remove_file(state_path_for(target));
+/// Deletes the state file; a missing file is fine. Any other failure (a sharing violation
+/// from antivirus or the indexer, say) is returned with the path: a stale state left next
+/// to a `.part` that gets rewritten would later "resume" over the wrong bytes, so callers
+/// must stop before touching the `.part`.
+pub fn remove(target: &Path) -> io::Result<()> {
+    let path = state_path_for(target);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(io::Error::new(e.kind(), format!("cannot remove {}: {e}", path.display())))
+        }
+    }
+    // The temp file is never read back, so a leftover one is harmless.
     let _ = std::fs::remove_file(tmp_path_for(target));
+    Ok(())
 }
 
 #[cfg(test)]
@@ -108,9 +120,20 @@ mod tests {
         assert_eq!(load(&target), Some(state));
         assert!(!tmp_path_for(&target).exists());
 
-        remove(&target);
+        remove(&target).unwrap();
         assert!(!state_path_for(&target).exists());
-        remove(&target); // twice is fine
+        remove(&target).unwrap(); // a missing file is fine
+    }
+
+    #[test]
+    fn removal_failure_is_reported_with_path() {
+        let target = dir("stuck").join("f.bin");
+        // A non-empty folder at the state path cannot be removed as a file.
+        let state = state_path_for(&target);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join("keep"), b"x").unwrap();
+        let err = remove(&target).unwrap_err();
+        assert!(err.to_string().contains("f.bin.part.state"), "{err}");
     }
 
     #[test]
