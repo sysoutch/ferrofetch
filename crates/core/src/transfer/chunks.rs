@@ -74,10 +74,7 @@ pub(super) async fn run_chunks(
     let mut refused = false;
     while let Some(joined) = workers.join_next().await {
         live -= 1;
-        // The last worker leaves the count as it was; the queue clears it with the state.
-        if live > 0 {
-            sink.set_connections(connections(live));
-        }
+        sink.set_connections(connections(live));
         match joined {
             Ok(Ok(())) => {}
             Ok(Err(ChunkFailure::RangeRefused)) => {

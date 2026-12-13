@@ -17,6 +17,8 @@ struct CountingSink {
     bytes: AtomicU64,
     total: AtomicU64,
     connections: AtomicU64,
+    /// Highest connection count reported, so a test can see what ran after it reset to 0.
+    peak_connections: AtomicU64,
 }
 
 impl ProgressSink for CountingSink {
@@ -28,6 +30,7 @@ impl ProgressSink for CountingSink {
     }
     fn set_connections(&self, n: u8) {
         self.connections.store(n as u64, Ordering::SeqCst);
+        self.peak_connections.fetch_max(n as u64, Ordering::SeqCst);
     }
 }
 
@@ -81,7 +84,9 @@ async fn downloads_file_and_renames_part() {
     assert!(!part_of(&target).exists());
     assert_eq!(sink.bytes.load(Ordering::SeqCst), ONE_MIB as u64);
     assert_eq!(sink.total.load(Ordering::SeqCst), ONE_MIB as u64);
-    assert_eq!(sink.connections.load(Ordering::SeqCst), 1);
+    // One connection while running; back to 0 once the download has ended.
+    assert_eq!(sink.peak_connections.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.connections.load(Ordering::SeqCst), 0);
     assert_eq!(server.hits("/big.bin"), 1);
 }
 
@@ -189,6 +194,8 @@ async fn cancel_keeps_part_file() {
     assert_eq!(result, Err(TransferError::Cancelled));
     assert!(part_of(&target).exists());
     assert!(!target.exists());
+    assert_eq!(sink.peak_connections.load(Ordering::SeqCst), 1);
+    assert_eq!(sink.connections.load(Ordering::SeqCst), 0, "a cancelled download shows 0");
 }
 
 #[tokio::test]

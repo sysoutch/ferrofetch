@@ -118,6 +118,7 @@ async fn cancel_part_way(url: &str, target: &Path, len: usize, fraction: f64) ->
     cancel.cancel();
     let result = tokio::time::timeout(WAIT, task).await.expect("cancel hung").unwrap();
     assert_eq!(result, Err(TransferError::Cancelled));
+    assert_eq!(sink.connections().last(), Some(&0), "a cancelled download shows 0");
     sink
 }
 
@@ -173,6 +174,7 @@ async fn four_chunks_use_four_connections() {
     assert_eq!(sink.bytes(), data.len() as u64);
     assert_eq!(sink.totals(), vec![Some(data.len() as u64)]);
     assert_eq!(sink.connections().first(), Some(&4));
+    assert_eq!(sink.connections().last(), Some(&0), "back to 0 once finished");
     assert!(!part_of(&target).exists());
     assert!(!state_of(&target).exists());
 }
@@ -267,6 +269,8 @@ async fn worker_gives_up_after_three_attempts_without_progress() {
     let err = tokio::time::timeout(WAIT, task).await.expect("download hung").unwrap().unwrap_err();
 
     assert!(matches!(err, TransferError::Network(_)), "got {err:?}");
+    assert_eq!(sink.connections().first(), Some(&4));
+    assert_eq!(sink.connections().last(), Some(&0), "a failed download shows 0");
     // At most one answer with bytes plus three empty ones per worker.
     assert!(server.hits("/flaky.bin") <= 16, "hits: {}", server.hits("/flaky.bin"));
     // Bytes were written, so both files stay for a later resume and agree with the sink.
@@ -405,6 +409,8 @@ async fn complete_state_only_confirms_and_renames() {
 
     assert_eq!(std::fs::read(&target).unwrap(), data);
     assert_eq!(server.bytes_served("/done.bin"), 1, "only the one-byte check is fetched");
+    // No worker was needed, yet the count is still reset for the UI.
+    assert_eq!(sink.connections(), vec![0]);
     assert_eq!(sink.bytes(), len as u64);
     assert!(!part_of(&target).exists());
     assert!(!state_of(&target).exists());
@@ -427,10 +433,10 @@ async fn assert_unremovable_state_stops(b: Behaviour, name: &str) {
     let junk = vec![0x5A; len];
     plant_unremovable_state(&target, &junk);
 
-    let err = download(request(&url, &target, 4), Arc::new(RecordingSink::default()))
-        .await
-        .unwrap_err();
+    let sink = Arc::new(RecordingSink::default());
+    let err = download(request(&url, &target, 4), sink.clone()).await.unwrap_err();
 
+    assert_eq!(sink.connections().last(), Some(&0), "even an early failure resets the count");
     match &err {
         TransferError::Disk(text) => assert!(text.contains(".part.state"), "names the path: {text}"),
         other => panic!("expected a disk error, got {other:?}"),
@@ -466,7 +472,7 @@ async fn no_ranges_means_one_connection() {
     assert_eq!(server.max_parallel("/norange.bin"), 1);
     // The probe's full answer is the download; nothing is fetched twice.
     assert_eq!(server.hits("/norange.bin"), 1);
-    assert_eq!(sink.connections(), vec![1]);
+    assert_eq!(sink.connections(), vec![1, 0]);
     assert!(!state_of(&target).exists());
 }
 
@@ -517,6 +523,7 @@ async fn no_content_length_with_ranges_uses_content_range_total() {
     assert_eq!(std::fs::read(&target).unwrap(), data);
     assert_eq!(sink.totals(), vec![Some(data.len() as u64)]);
     assert_eq!(sink.connections().first(), Some(&3));
+    assert_eq!(sink.connections().last(), Some(&0));
 }
 
 #[tokio::test]
@@ -532,7 +539,7 @@ async fn server_ignoring_range_falls_back() {
 
     assert_eq!(std::fs::read(&target).unwrap(), data);
     assert_eq!(server.max_parallel("/ignore.bin"), 1);
-    assert_eq!(sink.connections(), vec![1]);
+    assert_eq!(sink.connections(), vec![1, 0]);
     assert_eq!(sink.bytes(), data.len() as u64);
     assert!(!state_of(&target).exists());
 }
@@ -549,7 +556,7 @@ async fn wrong_content_range_falls_back() {
     download(request(&url, &target, 4), sink.clone()).await.unwrap();
 
     assert_eq!(std::fs::read(&target).unwrap(), data);
-    assert_eq!(sink.connections(), vec![1]);
+    assert_eq!(sink.connections(), vec![1, 0]);
     assert_eq!(sink.bytes(), data.len() as u64);
     assert!(!state_of(&target).exists());
 }
@@ -575,7 +582,9 @@ async fn range_support_lost_mid_download_falls_back() {
     assert_eq!(std::fs::read(&target).unwrap(), data);
     let connections = sink.connections();
     assert_eq!(connections.first(), Some(&4));
-    assert_eq!(connections.last(), Some(&1), "ends on one connection: {connections:?}");
+    // The plain restart runs on one connection, and the count ends at 0.
+    assert_eq!(connections.last(), Some(&0), "{connections:?}");
+    assert_eq!(connections[connections.len() - 2], 1, "{connections:?}");
     // The plain restart announces its size again; the chunked run alone would not.
     assert_eq!(sink.totals(), vec![Some(len as u64), Some(len as u64)]);
     // Bytes written before the restart must not be counted twice.

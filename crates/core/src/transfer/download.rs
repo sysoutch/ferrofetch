@@ -52,6 +52,20 @@ pub async fn run_download(
     limiter: Arc<Limiter>,
     cancel: CancellationToken,
 ) -> Result<PathBuf, TransferError> {
+    let result = download(client, req, sink.clone(), limiter, cancel).await;
+    // The UI shows this number, and no connection outlives the call, whatever the outcome.
+    sink.set_connections(0);
+    result
+}
+
+/// `run_download` without the final connection reset, so every early return is covered.
+async fn download(
+    client: &reqwest::Client,
+    req: DownloadRequest,
+    sink: Arc<dyn ProgressSink>,
+    limiter: Arc<Limiter>,
+    cancel: CancellationToken,
+) -> Result<PathBuf, TransferError> {
     let source = Source {
         client: client.clone(),
         url: req.url.clone(),
