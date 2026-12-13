@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use ferrofetch_core::engine::{Engine, EngineConfig};
 use ferrofetch_core::storage::{ChangeSet, MemorySecrets, Store};
+use ferrofetch_core::TransferState;
 use ferrofetch_shared::{
     AddLinksRequest, Availability, EngineEvent, ExtractState, FileExistsPolicy, LinkId, LinkInfo,
     LinkPatch, LinkState, ListKind, MoveTarget, Notice, PackageId, PackageInfo, PackagePatch,
@@ -1090,7 +1091,15 @@ async fn shutdown_saves_everything_and_releases_the_folder() {
     let (p, l) = h.add("kept", &list).await;
     h.engine.start().await;
     h.until("finished", all_finished).await;
-    let slow = h.file("/slow.bin", 400_000, 3, Some(100_000));
+    // Bytes must arrive continuously, so the last progress tick before the shutdown is
+    // always behind what is on disk: a steady 20 MB/s from the limiter, in 16 KiB grants.
+    const SLOW_LEN: usize = 20 * 1024 * 1024;
+    h.settings(|s| {
+        s.general.speed_limit_bps = Some(20 * 1024 * 1024);
+        s.general.speed_limit_enabled = true;
+    })
+    .await;
+    let slow = h.file("/slow.bin", SLOW_LEN, 3, None);
     let (_, s) = h.add("running", &[slow]).await;
     h.engine.update_link(LinkPatch { id: l[1].id, name: None, comment: Some("remember".into()) }).await;
     h.engine.move_items(pkgs(&[&p]), MoveTarget::Bottom).await;
@@ -1111,7 +1120,13 @@ async fn shutdown_saves_everything_and_releases_the_folder() {
     );
     assert_eq!(state_of(&after, l[0].id), LinkState::Finished);
     assert_eq!(state_of(&after, s[0].id), LinkState::Queued, "a stopped transfer is queued again");
-    assert!(link_in(&after, s[0].id).bytes_loaded > 0, "progress is written on shutdown");
+    // What shutdown guarantees: the stored count is exactly what the stopped transfer
+    // left on disk, as its `.part.state` records it, not the last progress tick.
+    let state = std::fs::read(part_state(&h.target("slow.bin"))).expect(".part.state is kept");
+    let state: TransferState = serde_json::from_slice(&state).unwrap();
+    let loaded = link_in(&after, s[0].id).bytes_loaded;
+    assert!(loaded > 0 && loaded < SLOW_LEN as u64, "{loaded}");
+    assert_eq!(loaded, state.done(), "stored progress matches the bytes on disk");
     assert!(link_in(&after, l[0].id).finished_at.is_some());
     engine.shutdown().await;
 }
@@ -1190,4 +1205,144 @@ async fn links_sharing_a_target_never_run_together() {
     // The second found the first one's file and took a free name.
     assert_eq!(link_in(&snap, l[1].id).name, "same (2).bin");
     assert_eq!(std::fs::read(h.target("same (2).bin")).unwrap(), pattern_bytes(60_000, 5));
+}
+
+// ---------------------------------------------------------------- files follow the list
+
+/// The next `Notice::Warning` text.
+async fn next_warning(rx: &mut Receiver<EngineEvent>) -> String {
+    let e = wait_for(rx, |e| matches!(e, EngineEvent::Notice(Notice::Warning { .. }))).await;
+    let EngineEvent::Notice(Notice::Warning { text }) = e else { unreachable!() };
+    text
+}
+
+fn folder_patch(id: PackageId, folder: &Path) -> PackagePatch {
+    PackagePatch {
+        id,
+        name: None,
+        save_to: Some(folder.display().to_string()),
+        comment: None,
+        archive_password: None,
+        auto_extract: None,
+    }
+}
+
+#[tokio::test]
+async fn changing_package_folder_moves_a_running_download() {
+    let mut h = harness().await;
+    const LEN: usize = 600_000;
+    let url = h.file("/r.bin", LEN, 5, Some(300_000));
+    let (p, l) = h.add("p", &[url]).await;
+    h.engine.start().await;
+    h.until("a quarter loaded", |s| link_in(s, l[0].id).bytes_loaded >= LEN as u64 / 4).await;
+    let served_before = h.server.bytes_served("/r.bin");
+    let moved = h.downloads.join("moved");
+    h.engine.update_package(folder_patch(p.id, &moved)).await;
+    let snap = h.engine.snapshot().await;
+    assert_eq!(snap.packages[0].save_to, moved.display().to_string());
+    h.until("finished in the new folder", all_finished).await;
+    assert_eq!(std::fs::read(moved.join("r.bin")).unwrap(), pattern_bytes(LEN, 5));
+    let old = h.target("r.bin");
+    assert!(!old.exists() && !part(&old).exists() && !part_state(&old).exists());
+    let again = h.server.bytes_served("/r.bin") - served_before;
+    assert!(again < LEN as u64, "fetched {again} of {LEN} again: the .part was not moved");
+}
+
+#[tokio::test]
+async fn renaming_a_finished_link_renames_its_file() {
+    let mut h = harness().await;
+    let (_, l) = h.add("p", &[h.file("/a.bin", 5_000, 1, None)]).await;
+    h.engine.start().await;
+    h.until("finished", all_finished).await;
+    h.engine.update_link(LinkPatch { id: l[0].id, name: Some("renamed.bin".into()), comment: None }).await;
+    assert_eq!(link_in(&h.engine.snapshot().await, l[0].id).name, "renamed.bin");
+    assert!(!h.target("a.bin").exists());
+    assert_eq!(std::fs::read(h.target("renamed.bin")).unwrap(), pattern_bytes(5_000, 1));
+    // Reset now acts on the new name.
+    h.engine.reset(links(&[&l[0]])).await;
+    assert!(!h.target("renamed.bin").exists());
+}
+
+#[tokio::test]
+async fn moving_a_partial_link_into_another_folder_moves_part_and_state() {
+    let mut h = harness().await;
+    const LEN: usize = 400_000;
+    let url = h.file("/m.bin", LEN, 6, Some(200_000));
+    let (_, l) = h.add("p", &[url]).await;
+    h.engine.start().await;
+    h.until("some loaded", |s| link_in(s, l[0].id).bytes_loaded >= LEN as u64 / 4).await;
+    h.engine.stop().await;
+    let old = h.target("m.bin");
+    assert!(part(&old).exists() && part_state(&old).exists());
+
+    let other = h.downloads.join("other");
+    h.engine
+        .add_links(AddLinksRequest {
+            text: h.file("/q.bin", 1_000, 7, None),
+            save_to: Some(other.display().to_string()),
+            package_name: Some("q".into()),
+            archive_password: None,
+            priority: Priority::Default,
+            auto_extract: None,
+            auto_start: false,
+        })
+        .await
+        .unwrap();
+    let q = package_named(&h.engine.snapshot().await, "q").id;
+    h.engine.move_items(links(&[&l[0]]), MoveTarget::IntoPackage { package: q, index: 0 }).await;
+    let new = other.join("m.bin");
+    assert!(part(&new).exists() && part_state(&new).exists(), "both moved");
+    assert!(!part(&old).exists() && !part_state(&old).exists());
+    assert_eq!(link_in(&h.engine.snapshot().await, l[0].id).package_id, q);
+
+    let served = h.server.bytes_served("/m.bin");
+    h.engine.start().await;
+    h.until("finished there", all_finished).await;
+    assert_eq!(std::fs::read(&new).unwrap(), pattern_bytes(LEN, 6));
+    assert!(h.server.bytes_served("/m.bin") - served < LEN as u64, "resumed from the moved .part");
+}
+
+#[tokio::test]
+async fn a_taken_destination_changes_nothing_and_warns() {
+    let mut h = harness().await;
+    let (p, l) = h.add("p", &[h.file("/a.bin", 3_000, 1, None), h.file("/b.bin", 3_000, 2, None)]).await;
+    h.engine.start().await;
+    h.until("finished", all_finished).await;
+    // Only b's name is taken at the destination: the package change is all or nothing.
+    let dest = h.downloads.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("b.bin"), b"someone else's").unwrap();
+    let mut rx = h.engine.subscribe();
+    h.engine.update_package(folder_patch(p.id, &dest)).await;
+    let text = next_warning(&mut rx).await;
+    assert!(text.contains("b.bin"), "{text}");
+    let snap = h.engine.snapshot().await;
+    assert_eq!(snap.packages[0].save_to, h.downloads.display().to_string());
+    assert_eq!(std::fs::read(h.target("a.bin")).unwrap(), pattern_bytes(3_000, 1));
+    assert_eq!(std::fs::read(h.target("b.bin")).unwrap(), pattern_bytes(3_000, 2));
+    assert!(!dest.join("a.bin").exists(), "a was moved back");
+    assert_eq!(std::fs::read(dest.join("b.bin")).unwrap(), b"someone else's");
+
+    // Same for a link rename onto an existing name.
+    h.engine.update_link(LinkPatch { id: l[0].id, name: Some("b.bin".into()), comment: None }).await;
+    let text = next_warning(&mut rx).await;
+    assert!(text.contains("b.bin"), "{text}");
+    assert_eq!(link_in(&h.engine.snapshot().await, l[0].id).name, "a.bin");
+    assert_eq!(std::fs::read(h.target("a.bin")).unwrap(), pattern_bytes(3_000, 1));
+}
+
+#[tokio::test]
+async fn reset_and_remove_after_a_folder_change_use_the_new_location() {
+    let mut h = harness().await;
+    let (p, l) = h.add("p", &[h.file("/a.bin", 3_000, 1, None), h.file("/b.bin", 3_000, 2, None)]).await;
+    h.engine.start().await;
+    h.until("finished", all_finished).await;
+    let moved = h.downloads.join("moved");
+    h.engine.update_package(folder_patch(p.id, &moved)).await;
+    assert!(moved.join("a.bin").exists() && moved.join("b.bin").exists());
+    assert!(!h.target("a.bin").exists() && !h.target("b.bin").exists());
+    h.engine.reset(links(&[&l[0]])).await;
+    assert!(!moved.join("a.bin").exists());
+    h.engine.remove(links(&[&l[1]]), RemoveMode::WithFiles).await;
+    assert!(!moved.join("b.bin").exists());
 }

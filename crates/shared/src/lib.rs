@@ -153,6 +153,7 @@ mod tests {
                 reason: "r".into(),
             }),
             EngineEvent::Notice(Notice::AllFinished),
+            EngineEvent::Notice(Notice::Warning { text: "w".into() }),
         ];
         for event in events {
             let json = serde_json::to_string(&event).unwrap();

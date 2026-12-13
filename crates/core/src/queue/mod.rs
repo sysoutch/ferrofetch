@@ -12,6 +12,7 @@ mod model;
 mod persist;
 mod progress;
 mod prompts;
+mod relocate;
 mod scheduler;
 mod sort;
 mod transfer;
@@ -72,6 +73,8 @@ pub(crate) enum Internal {
     WaitOver { link: LinkId, run: u64 },
     /// Transfers that had to end first have ended and their files are deleted.
     Cleaned { release: Vec<LinkId>, failed: Vec<(LinkId, String)>, reply: Option<Reply> },
+    /// Files of `links` were moved for a location change (or could not be).
+    Relocated { links: Vec<LinkId>, result: Result<(), String>, edit: relocate::Edit, reply: Reply },
 }
 
 pub(crate) enum Msg {

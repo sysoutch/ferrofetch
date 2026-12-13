@@ -59,6 +59,8 @@ pub enum Notice {
     PackageFinished { name: String },
     PackageFailed { name: String, reason: String },
     AllFinished,
+    /// Something the user asked for could not be done; `text` says what and why.
+    Warning { text: String },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

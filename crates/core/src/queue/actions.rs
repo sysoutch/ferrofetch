@@ -2,6 +2,7 @@
 //! and patching packages and links. Run-state actions live in `control.rs`.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use ferrofetch_shared::{
     AddLinksRequest, Availability, ExtractState, LinkId, LinkInfo, LinkPatch, LinkState, ListKind,
@@ -10,6 +11,8 @@ use ferrofetch_shared::{
 use url::Url;
 
 use super::actor::{unix_now, Actor};
+use super::relocate::{Edit, Relocation};
+use super::Reply;
 use super::sort::{self, Column, Key};
 use crate::constants::DEFAULT_PACKAGE_NAME;
 use crate::error::EngineError;
@@ -116,13 +119,22 @@ impl Actor {
     }
 
     /// Packages move within their list; links within their package, or into another
-    /// package with `IntoPackage`. Several items keep their relative order.
-    pub(super) fn move_items(&mut self, sel: Selection, to: MoveTarget) {
+    /// package with `IntoPackage` (their files follow when its folder differs). Several
+    /// items keep their relative order.
+    pub(super) fn move_items(&mut self, sel: Selection, to: MoveTarget, reply: Reply) {
+        if let MoveTarget::IntoPackage { package, index } = to {
+            let links = self.model.expand(&sel);
+            let plan = self.plan_into(&links, package);
+            let edit: Edit = Box::new(move |a: &mut Actor| a.move_links_into(links, package, index));
+            return self.relocate(plan, edit, reply);
+        }
+        self.reorder_items(sel, to);
+        self.reply(reply);
+    }
+
+    fn reorder_items(&mut self, sel: Selection, to: MoveTarget) {
         let step = match to {
-            MoveTarget::IntoPackage { package, index } => {
-                let links = self.model.expand(&sel);
-                return self.move_links_into(links, package, index);
-            }
+            MoveTarget::IntoPackage { .. } => return,
             MoveTarget::Top => Step::Top,
             MoveTarget::Bottom => Step::Bottom,
             MoveTarget::Up => Step::Up,
@@ -235,15 +247,13 @@ impl Actor {
         }
     }
 
-    /// A folder change applies from the package's next transfers on; one already running
-    /// finishes where it started.
-    pub(super) fn update_package(&mut self, patch: PackagePatch) {
-        let Some(p) = self.model.package_mut(patch.id) else { return };
+    /// A new folder takes the package's files along (a running transfer continues from
+    /// the moved `.part`); if any cannot move, the folder stays as it was.
+    pub(super) fn update_package(&mut self, patch: PackagePatch, reply: Reply) {
+        let id = patch.id;
+        let Some(p) = self.model.package_mut(id) else { return self.reply(reply) };
         if let Some(name) = patch.name.filter(|n| !n.trim().is_empty()) {
             p.name = name.trim().to_string();
-        }
-        if let Some(save_to) = patch.save_to {
-            p.save_to = save_to;
         }
         if let Some(comment) = patch.comment {
             p.comment = comment;
@@ -254,30 +264,65 @@ impl Actor {
         if let Some(auto_extract) = patch.auto_extract {
             p.auto_extract = auto_extract;
         }
-        self.touch_package(patch.id);
+        self.touch_package(id);
+        let Some(save_to) = patch.save_to else { return self.reply(reply) };
+        let folder = PathBuf::from(&save_to);
+        let plan: Vec<Relocation> = self
+            .model
+            .links_of(id)
+            .filter_map(|l| {
+                let from = self.model.target_of(l.id)?;
+                Some(Relocation { link: l.id, from, to: folder.join(&l.name) })
+            })
+            .collect();
+        let edit: Edit = Box::new(move |a: &mut Actor| {
+            if let Some(p) = a.model.package_mut(id) {
+                p.save_to = save_to;
+                a.touch_package(id);
+            }
+        });
+        self.relocate(plan, edit, reply);
     }
 
-    /// The name is made safe as a file name. It is left alone while the link downloads
-    /// (the transfer writes under the old name) and once it has finished (the file on
-    /// disk keeps its name, and reset must still find it).
-    pub(super) fn update_link(&mut self, patch: LinkPatch) {
-        let running = self.running.contains_key(&patch.id);
-        let Some(link) = self.model.link_mut(patch.id) else { return };
-        if let Some(name) = patch.name {
-            if !running && link.state != LinkState::Finished {
-                link.name = sanitize_file_name(&name);
-            }
-        }
+    /// The name is made safe as a file name, and the link's file (or `.part`) is renamed
+    /// with it; if that cannot be done the old name stays.
+    pub(super) fn update_link(&mut self, patch: LinkPatch, reply: Reply) {
+        let id = patch.id;
+        let Some(link) = self.model.link_mut(id) else { return self.reply(reply) };
         if let Some(comment) = patch.comment {
             link.comment = comment;
         }
-        self.touch_link(patch.id);
+        self.touch_link(id);
+        let Some(name) = patch.name.map(|n| sanitize_file_name(&n)) else { return self.reply(reply) };
+        let plan: Vec<Relocation> = self
+            .model
+            .target_of(id)
+            .map(|from| Relocation { link: id, to: from.with_file_name(&name), from })
+            .into_iter()
+            .collect();
+        let edit: Edit = Box::new(move |a: &mut Actor| {
+            if let Some(link) = a.model.link_mut(id) {
+                link.name = name;
+                a.touch_link(id);
+            }
+        });
+        self.relocate(plan, edit, reply);
     }
 
     /// All links of the selected packages move into the first of them (in list order),
-    /// which takes `name`; the others are removed.
-    pub(super) fn merge_packages(&mut self, sel: Selection, name: String) {
+    /// which takes `name`; the others are removed. Files of links from a package with
+    /// another folder move to the first package's folder.
+    pub(super) fn merge_packages(&mut self, sel: Selection, name: String, reply: Reply) {
         let selected = self.model.selected_packages(&sel.packages);
+        let Some(&first) = selected.first() else { return self.reply(reply) };
+        let links: Vec<LinkId> =
+            selected[1..].iter().flat_map(|p| self.model.links_of(*p).map(|l| l.id)).collect();
+        let plan = self.plan_into(&links, first);
+        let edit: Edit = Box::new(move |a: &mut Actor| a.merge_now(&selected, name));
+        self.relocate(plan, edit, reply);
+    }
+
+    fn merge_now(&mut self, selected: &[PackageId], name: String) {
         let Some((&first, rest)) = selected.split_first() else { return };
         for &other in rest {
             let links: Vec<LinkId> = self.model.package(other).map(|p| p.links.clone()).unwrap_or_default();
@@ -319,6 +364,21 @@ impl Actor {
         self.model.insert_package(package, position + 1);
         self.touch_list(list);
         self.move_links_into(links, id, 0);
+    }
+
+    /// Where each of `links` would have to go to live in `target`'s folder.
+    fn plan_into(&self, links: &[LinkId], target: PackageId) -> Vec<Relocation> {
+        let Some(folder) = self.model.package(target).map(|p| PathBuf::from(&p.save_to)) else {
+            return Vec::new();
+        };
+        links
+            .iter()
+            .filter_map(|&id| {
+                let from = self.model.target_of(id)?;
+                let to = folder.join(&self.model.link(id)?.name);
+                Some(Relocation { link: id, from, to })
+            })
+            .collect()
     }
 
     /// Removes every package left without links; a package with no links has nothing

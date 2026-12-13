@@ -1,7 +1,7 @@
 //! The engine task: owns the model, runs the message loop, starts transfers and settles
 //! how they end. Other files of this folder add the actions as further `impl Actor` blocks.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -102,6 +102,10 @@ pub(crate) struct Actor {
     tasks: Arc<Mutex<JoinSet<()>>>,
     pub(super) me: WeakUnboundedSender<Msg>,
     pub(super) warnings: Vec<String>,
+    /// Files are being moved for a location change; commands wait in `backlog` until
+    /// the change is applied, so none acts on the list halfway through.
+    pub(super) relocating: bool,
+    pub(super) backlog: VecDeque<Command>,
 }
 
 /// Prompt ids start here and count up.
@@ -134,6 +138,8 @@ impl Actor {
             tasks: parts.tasks,
             me: parts.me,
             warnings: parts.warnings,
+            relocating: false,
+            backlog: VecDeque::new(),
         };
         actor.apply_speed_limit();
         actor
@@ -177,7 +183,14 @@ impl Actor {
 
     async fn handle(&mut self, msg: Msg) -> bool {
         match msg {
+            // A snapshot only reads, so it need not wait for a move to finish.
+            Msg::Command(cmd) if self.relocating && !matches!(cmd, Command::Snapshot(_)) => {
+                self.backlog.push_back(cmd)
+            }
             Msg::Command(cmd) => return self.command(cmd).await,
+            Msg::Internal(Internal::Relocated { links, result, edit, reply }) => {
+                return self.on_relocated(links, result, edit, reply).await
+            }
             Msg::Internal(Internal::Renamed { link, run, name }) => self.on_renamed(link, run, name),
             Msg::Internal(Internal::Ended { link, run, outcome }) => self.on_ended(link, run, outcome),
             Msg::Internal(Internal::WaitOver { link, run }) => self.on_wait_over(link, run),
@@ -188,7 +201,7 @@ impl Actor {
         true
     }
 
-    async fn command(&mut self, cmd: Command) -> bool {
+    pub(super) async fn command(&mut self, cmd: Command) -> bool {
         match cmd {
             Command::Snapshot(reply) => {
                 let _ = reply.send(self.snapshot());
@@ -231,26 +244,14 @@ impl Actor {
                 self.set_priority(sel, p);
                 self.reply(reply);
             }
-            Command::Move(sel, to, reply) => {
-                self.move_items(sel, to);
-                self.reply(reply);
-            }
+            Command::Move(sel, to, reply) => self.move_items(sel, to, reply),
             Command::Sort(list, column, ascending, reply) => {
                 self.sort_list(list, &column, ascending);
                 self.reply(reply);
             }
-            Command::UpdatePackage(patch, reply) => {
-                self.update_package(patch);
-                self.reply(reply);
-            }
-            Command::UpdateLink(patch, reply) => {
-                self.update_link(patch);
-                self.reply(reply);
-            }
-            Command::Merge(sel, name, reply) => {
-                self.merge_packages(sel, name);
-                self.reply(reply);
-            }
+            Command::UpdatePackage(patch, reply) => self.update_package(patch, reply),
+            Command::UpdateLink(patch, reply) => self.update_link(patch, reply),
+            Command::Merge(sel, name, reply) => self.merge_packages(sel, name, reply),
             Command::Split(links, name, reply) => {
                 self.split_to_new_package(links, name);
                 self.reply(reply);
