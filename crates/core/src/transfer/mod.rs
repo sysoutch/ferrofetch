@@ -1,9 +1,11 @@
 //! Moving one file from a URL to disk.
 
+mod chunks;
 mod download;
 mod filename;
 mod part_file;
 mod plan;
+mod single;
 mod state_file;
 mod worker;
 mod writer;
