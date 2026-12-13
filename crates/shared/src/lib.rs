@@ -60,6 +60,7 @@ mod tests {
             extract_state: ExtractState::Extracting { percent: 40 },
             links: vec![LinkId(7)],
             added_at: 1_700_000_000,
+            finish_announced: false,
         }
     }
 

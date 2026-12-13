@@ -715,6 +715,7 @@ fn stored_package(id: u64, list: ListKind, links: &[u64]) -> PackageInfo {
         extract_state: ExtractState::Idle,
         links: links.iter().map(|l| LinkId(*l)).collect(),
         added_at: 0,
+        finish_announced: false,
     }
 }
 
@@ -1644,6 +1645,7 @@ async fn failed_folder_move_applies_no_part_of_the_patch() {
     let dest = h.downloads.join("dest");
     std::fs::create_dir_all(&dest).unwrap();
     std::fs::write(dest.join("a.bin"), b"taken").unwrap();
+    let before = h.engine.snapshot().await.packages[0].clone();
     let mut rx = h.engine.subscribe();
     h.engine
         .update_package(PackagePatch {
@@ -1657,7 +1659,8 @@ async fn failed_folder_move_applies_no_part_of_the_patch() {
         .await;
     next_warning(&mut rx).await;
     let after = h.engine.snapshot().await.packages[0].clone();
-    assert_eq!(after, p, "nothing of the patch applied");
+    assert_eq!(after, before, "nothing of the patch applied");
+    assert_eq!(after.id, p.id);
 }
 
 // ---------------------------------------------------------------- review round 2
@@ -1866,4 +1869,124 @@ async fn shutdown_runs_commands_waiting_for_a_move() {
     assert_eq!(link_in(&snap, l[2].id).bytes_loaded, 0);
     assert!(!part(&folder.join("r.bin")).exists() && !part(&dest.join("r.bin")).exists());
     engine.shutdown().await;
+}
+
+// ---------------------------------------------------------------- review round 3
+
+/// Every notice until the run stops, for a package name.
+async fn finished_notices(rx: &mut Receiver<EngineEvent>, name: &str) -> usize {
+    finished_count(&notices_until_stopped(rx).await, name)
+}
+
+/// 1: a reset and fresh download of a finished single-link package is announced again.
+#[tokio::test]
+async fn reset_and_download_again_announces_again() {
+    let h = harness().await;
+    let (_, l) = h.add("pk", &[h.file("/a.bin", 3_000, 1, None)]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let first = finished_notices(&mut rx, "pk").await;
+    h.engine.reset(links(&[&l[0]])).await;
+    h.engine.start().await;
+    let second = finished_notices(&mut rx, "pk").await;
+    assert_eq!((first, second), (1, 1));
+}
+
+/// 2: the same with two links reset and downloaded again.
+#[tokio::test]
+async fn reset_of_a_whole_package_announces_again() {
+    let h = harness().await;
+    let list = urls(&h, &["a.bin", "b.bin"], 3_000, None);
+    let (p, _) = h.add("pk", &list).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let first = finished_notices(&mut rx, "pk").await;
+    h.engine.reset(pkgs(&[&p])).await;
+    h.engine.start().await;
+    let second = finished_notices(&mut rx, "pk").await;
+    assert_eq!((first, second), (1, 1));
+}
+
+/// 4: the announcement is kept across a restart; opening announces nothing.
+#[tokio::test]
+async fn a_restart_does_not_announce_again() {
+    let h = harness().await;
+    h.settings(|s| s.general.file_exists = FileExistsPolicy::Skip).await;
+    let list = urls(&h, &["a.bin", "b.bin"], 3_000, None);
+    let (_, l) = h.add("pk", &list).await;
+    h.engine.set_enabled(links(&[&l[1]]), false).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    assert_eq!(finished_notices(&mut rx, "pk").await, 1);
+    h.engine.shutdown().await;
+    // b's file is already there, so once enabled it is skipped.
+    std::fs::write(h.target("b.bin"), b"there").unwrap();
+
+    let dir = h.data.path().join("engine");
+    let engine = Engine::open(config(&dir, &h.downloads, h.secrets.clone())).await.unwrap();
+    let mut rx = engine.subscribe();
+    engine.set_enabled(links(&[&l[1]]), true).await;
+    engine.start().await;
+    let notices = notices_until_stopped(&mut rx).await;
+    assert!(matches!(state_of(&engine.snapshot().await, l[1].id), LinkState::Skipped { .. }));
+    assert_eq!(finished_count(&notices, "pk"), 0, "{notices:?}");
+    engine.shutdown().await;
+
+    // Opening alone announces nothing.
+    let engine = Engine::open(config(&dir, &h.downloads, h.secrets.clone())).await.unwrap();
+    let mut rx = engine.subscribe();
+    engine.start().await;
+    let notices = notices_until_stopped(&mut rx).await;
+    assert!(!notices.iter().any(|n| matches!(n, Notice::PackageFinished { .. })), "{notices:?}");
+    engine.shutdown().await;
+}
+
+/// 5: removing or disabling the failed link that kept a package from being complete
+/// announces it, once.
+#[tokio::test]
+async fn removing_or_disabling_the_blocking_link_announces_the_package() {
+    let mut h = harness().await;
+    for (name, disable) in [("by remove", false), ("by disable", true)] {
+        let good = h.file(&format!("/{}-ok.bin", disable), 3_000, 1, None);
+        let missing = format!("http://127.0.0.1:{}/{}-missing.bin", h.server.port(), disable);
+        let (_, l) = h.add(name, &[good, missing]).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        let notices = notices_until_stopped(&mut rx).await;
+        assert_eq!(finished_count(&notices, name), 0, "{notices:?}");
+        assert!(notices.iter().any(|n| matches!(n, Notice::PackageFailed { .. })), "{notices:?}");
+        if disable {
+            h.engine.set_enabled(links(&[&l[1]]), false).await;
+        } else {
+            h.engine.remove(links(&[&l[1]]), RemoveMode::ListOnly).await;
+        }
+        let event = Notice::PackageFinished { name: name.into() };
+        wait_for(&mut rx, |e| *e == EngineEvent::Notice(event.clone())).await;
+        // Doing it again changes nothing: no second notice.
+        h.engine.set_enabled(links(&[&l[1]]), false).await;
+        h.engine.set_priority(links(&[&l[0]]), Priority::Higher).await;
+        let later: Vec<EngineEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(!later.contains(&EngineEvent::Notice(event)), "{later:?}");
+        h.until("stopped", |s| s.run_state == RunState::Stopped).await;
+    }
+}
+
+/// 6: a finished link moved into an otherwise complete package announces that package.
+#[tokio::test]
+async fn a_finished_link_moved_in_announces_the_package() {
+    let h = harness().await;
+    let (q, _) = h.add("target", &[h.file("/q.bin", 3_000, 1, None)]).await;
+    let (_, m) = h.add("source", &[h.file("/m.bin", 3_000, 2, None)]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    assert_eq!(finished_notices(&mut rx, "target").await, 1);
+    h.engine.move_items(links(&[&m[0]]), MoveTarget::IntoPackage { package: q.id, index: 1 }).await;
+    let notices: Vec<EngineEvent> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    let announced = notices
+        .iter()
+        .filter(|e| **e == EngineEvent::Notice(Notice::PackageFinished { name: "target".into() }))
+        .count();
+    assert_eq!(announced, 1, "{notices:?}");
+    let snap = h.engine.snapshot().await;
+    assert_eq!(link_names(&snap, q.id), ["q.bin", "m.bin"]);
 }

@@ -1,7 +1,7 @@
 //! The engine task: owns the model, runs the message loop, starts transfers and settles
 //! how they end. Other files of this folder add the actions as further `impl Actor` blocks.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -97,9 +97,6 @@ pub(crate) struct Actor {
     /// Set on shutdown: copies across volumes stop between blocks.
     pub(super) file_cancel: Arc<AtomicBool>,
     shutting_down: bool,
-    /// The finished links each package was last announced finished with, so the same
-    /// completion is announced once (a link skipped afterwards changes nothing).
-    announced: HashMap<PackageId, BTreeSet<LinkId>>,
     pub(super) waiting: HashMap<LinkId, Waiting>,
     /// Attempt number the next run of a link continues with, after a retry wait.
     pub(super) retry_attempt: HashMap<LinkId, u32>,
@@ -148,7 +145,6 @@ impl Actor {
             file_jobs: Vec::new(),
             file_cancel: Arc::new(AtomicBool::new(false)),
             shutting_down: false,
-            announced: HashMap::new(),
             waiting: HashMap::new(),
             retry_attempt: HashMap::new(),
             exists_answer: HashMap::new(),
@@ -666,43 +662,76 @@ impl Actor {
         self.settle(id, LinkState::Finished);
     }
 
-    /// Puts the link into an end state and sends the package notice if that settled
-    /// the package: failed when nothing is left to run and a link failed; finished when
-    /// every enabled link is finished or skipped and at least one finished. A stopped
-    /// link only has a `.part`, so it keeps the package from counting as finished.
+    /// Puts the link into an end state, sends `PackageFailed` when that leaves nothing of
+    /// the package to run and a link failed, and announces the package if it is now
+    /// complete (see `check_complete`).
     pub(super) fn settle(&mut self, id: LinkId, state: LinkState) {
-        let done = matches!(state, LinkState::Finished | LinkState::Skipped { .. });
+        let finished = state == LinkState::Finished;
+        let done = finished || matches!(state, LinkState::Skipped { .. });
         self.set_state(id, state);
         let Some(package) = self.model.link(id).map(|l| l.package_id) else { return };
+        if finished {
+            self.unannounce(package);
+        }
         let mut failed = None;
-        let mut complete = true;
-        let mut finished = BTreeSet::new();
+        let mut pending = false;
         for l in self.model.links_of(package).filter(|l| l.enabled) {
             match &l.state {
                 LinkState::Queued
                 | LinkState::Checking
                 | LinkState::Downloading
                 | LinkState::Waiting { .. }
-                | LinkState::NeedsInput { .. } => return,
+                | LinkState::NeedsInput { .. } => pending = true,
                 LinkState::Failed { reason } if failed.is_none() => failed = Some(reason.clone()),
-                LinkState::Finished => {
-                    finished.insert(l.id);
-                }
-                LinkState::Skipped { .. } => {}
-                _ => complete = false,
+                _ => {}
             }
         }
-        let Some(name) = self.model.package(package).map(|p| p.name.clone()) else { return };
-        if let Some(reason) = failed {
-            self.emit(EngineEvent::Notice(Notice::PackageFailed { name, reason }));
-        } else if done
-            && complete
-            && !finished.is_empty()
-            && self.announced.get(&package) != Some(&finished)
-        {
-            self.announced.insert(package, finished);
-            self.package_finished(package, name);
+        if let (false, Some(reason)) = (pending, failed) {
+            if let Some(name) = self.model.package(package).map(|p| p.name.clone()) {
+                self.emit(EngineEvent::Notice(Notice::PackageFailed { name, reason }));
+            }
         }
+        if done {
+            self.check_complete(package);
+        }
+    }
+
+    /// A link entered `Finished` in this package: there is something new to announce.
+    pub(super) fn unannounce(&mut self, package: PackageId) {
+        if let Some(p) = self.model.package_mut(package) {
+            if p.finish_announced {
+                p.finish_announced = false;
+                self.touch_package(package);
+            }
+        }
+    }
+
+    /// Announces the package if it is complete (every enabled link `Finished` or
+    /// `Skipped`, at least one `Finished`) and this completion was not announced yet.
+    /// The flag is saved with the package, so neither a restart nor a link skipped later
+    /// announces the same files twice. Call after anything that can change completeness.
+    pub(super) fn check_complete(&mut self, package: PackageId) {
+        let Some(p) = self.model.package(package) else { return };
+        if p.finish_announced {
+            return;
+        }
+        let mut any_finished = false;
+        for l in self.model.links_of(package).filter(|l| l.enabled) {
+            match l.state {
+                LinkState::Finished => any_finished = true,
+                LinkState::Skipped { .. } => {}
+                _ => return,
+            }
+        }
+        if !any_finished {
+            return;
+        }
+        let name = p.name.clone();
+        if let Some(p) = self.model.package_mut(package) {
+            p.finish_announced = true;
+        }
+        self.touch_package(package);
+        self.package_finished(package, name);
     }
 
     /// Every enabled link of the package is finished or skipped, at least one finished.

@@ -25,7 +25,8 @@ CREATE TABLE packages (
     archive_password TEXT,
     auto_extract INTEGER NOT NULL,
     extract_state TEXT NOT NULL,
-    added_at INTEGER NOT NULL
+    added_at INTEGER NOT NULL,
+    finish_announced INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX packages_order ON packages (list, position);
 -- The foreign key is deferred so a batch may insert a package and its links

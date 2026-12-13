@@ -60,6 +60,7 @@ impl Actor {
             extract_state: ExtractState::Idle,
             links: ids,
             added_at: now,
+            finish_announced: false,
         };
         let end = self.model.list(ListKind::Downloads).len();
         self.model.insert_package(package, end);
@@ -193,15 +194,21 @@ impl Actor {
         }
         let moving: HashSet<LinkId> = links.iter().copied().collect();
         let mut sources = Vec::new();
+        let mut finished_arrived = false;
         for &id in &links {
             let Some(link) = self.model.link_mut(id) else { continue };
             if link.package_id != target {
                 sources.push(link.package_id);
                 link.package_id = target;
+                finished_arrived |= link.state == LinkState::Finished;
                 self.touch_link(id);
             }
         }
-        for source in dedup(sources) {
+        if finished_arrived {
+            self.unannounce(target);
+        }
+        let sources = dedup(sources);
+        for &source in &sources {
             if let Some(p) = self.model.package_mut(source) {
                 p.links.retain(|l| !moving.contains(l));
             }
@@ -214,6 +221,11 @@ impl Actor {
         }
         self.touch_package(target);
         self.drop_empty_packages();
+        // Links leaving or arriving can complete either side.
+        self.check_complete(target);
+        for source in sources {
+            self.check_complete(source);
+        }
     }
 
     /// Makes `column` the real order of `list`: its packages, and the links inside each.
@@ -383,6 +395,7 @@ impl Actor {
             extract_state: ExtractState::Idle,
             links: Vec::new(),
             added_at: unix_now(),
+            finish_announced: false,
         };
         let list = package.list;
         self.model.insert_package(package, position + 1);

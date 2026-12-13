@@ -50,6 +50,8 @@ fn package(id: u64, list: ListKind, links: &[u64]) -> PackageInfo {
         extract_state: ExtractState::Idle,
         links: links.iter().map(|l| LinkId(*l)).collect(),
         added_at: 1_700_000_000,
+        // Both values, so a column that is not stored shows up in the round trip.
+        finish_announced: id % 2 == 1,
     }
 }
 

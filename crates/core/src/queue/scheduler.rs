@@ -118,6 +118,7 @@ mod tests {
             extract_state: ExtractState::Idle,
             links: links.iter().map(|l| LinkId(*l)).collect(),
             added_at: 0,
+            finish_announced: false,
         }
     }
 

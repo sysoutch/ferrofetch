@@ -45,4 +45,9 @@ pub struct PackageInfo {
     pub links: Vec<LinkId>,
     /// Unix seconds.
     pub added_at: i64,
+    /// Engine bookkeeping: the current set of finished files of this package has been
+    /// announced (`PackageFinished`), so it is not announced again until a link finishes
+    /// anew. Kept with the package so a restart does not announce it twice.
+    #[serde(default)]
+    pub finish_announced: bool,
 }

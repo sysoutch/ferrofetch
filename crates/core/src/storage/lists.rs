@@ -88,14 +88,15 @@ pub fn apply(tx: &Transaction<'_>, changes: &ChangeSet) -> Res<()> {
 fn upsert_package(tx: &Transaction<'_>, p: &PackageInfo, position: i64) -> Res<()> {
     tx.execute(
         "INSERT INTO packages (id, list, position, name, save_to, comment, priority,
-                               archive_password, auto_extract, extract_state, added_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                               archive_password, auto_extract, extract_state, added_at,
+                               finish_announced)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
          ON CONFLICT(id) DO UPDATE SET
             list = excluded.list, position = excluded.position, name = excluded.name,
             save_to = excluded.save_to, comment = excluded.comment,
             priority = excluded.priority, archive_password = excluded.archive_password,
             auto_extract = excluded.auto_extract, extract_state = excluded.extract_state,
-            added_at = excluded.added_at",
+            added_at = excluded.added_at, finish_announced = excluded.finish_announced",
         params![
             to_db(p.id.0),
             list_code(p.list),
@@ -108,6 +109,7 @@ fn upsert_package(tx: &Transaction<'_>, p: &PackageInfo, position: i64) -> Res<(
             p.auto_extract,
             to_json(&p.extract_state)?,
             p.added_at,
+            p.finish_announced,
         ],
     )?;
     Ok(())
@@ -201,7 +203,7 @@ pub fn load(conn: &Connection) -> Res<Loaded> {
     {
         let mut stmt = conn.prepare(
             "SELECT id, list, name, save_to, comment, priority, archive_password,
-                    auto_extract, extract_state, added_at
+                    auto_extract, extract_state, added_at, finish_announced
              FROM packages ORDER BY list, position, id",
         )?;
         let mut rows = stmt.query([])?;
@@ -282,6 +284,7 @@ fn package_from_row(row: &Row<'_>) -> RowRes<PackageInfo> {
         extract_state: settle_extract_state(extract_state),
         links: Vec::new(),
         added_at: col(row, 9, "added_at")?,
+        finish_announced: col(row, 10, "finish_announced")?,
     })
 }
 
