@@ -1,7 +1,8 @@
 //! Which queued links start next. Pure: it reads the model and the running counts and
 //! returns ids, so the rule can be tested without any transfer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use ferrofetch_shared::{LinkId, LinkState, ListKind, Priority};
 
@@ -30,11 +31,15 @@ pub(crate) struct Busy<'a> {
     pub per_host: &'a HashMap<String, usize>,
     /// Links that must not start now (running, or their files are being cleaned up).
     pub blocked: &'a dyn Fn(LinkId) -> bool,
+    /// Files running transfers write to: a second link with the same target would write
+    /// into the same `.part`, so it waits until the first is done.
+    pub targets: &'a HashSet<PathBuf>,
 }
 
 /// Among enabled `Queued` links of the Downloads list, highest effective priority first
 /// (`max(link, package)`), ties by list order, while a total slot and a slot for the
-/// link's host are free. A link whose host is full is passed over, not waited for.
+/// link's host are free, and no other transfer writes the same file. A link that cannot
+/// start is passed over, not waited for.
 pub(crate) fn pick(model: &Model, busy: Busy<'_>, limits: Limits) -> Vec<LinkId> {
     let mut candidates: Vec<(Priority, LinkId, &str)> = model
         .links_in(ListKind::Downloads)
@@ -45,20 +50,23 @@ pub(crate) fn pick(model: &Model, busy: Busy<'_>, limits: Limits) -> Vec<LinkId>
         })
         .collect();
     // Stable: equal priorities keep list order.
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
 
     let mut total = busy.total;
     let mut per_host: HashMap<&str, usize> =
         busy.per_host.iter().map(|(h, n)| (h.as_str(), *n)).collect();
+    let mut targets = busy.targets.clone();
     let mut picked = Vec::new();
     for (_, id, host) in candidates {
         if total >= limits.max_downloads {
             break;
         }
+        let Some(target) = model.target_of(id) else { continue };
         let on_host = per_host.entry(host).or_default();
-        if *on_host < limits.max_per_host {
+        if *on_host < limits.max_per_host && !targets.contains(&target) {
             *on_host += 1;
             total += 1;
+            targets.insert(target);
             picked.push(id);
         }
     }
@@ -131,7 +139,8 @@ mod tests {
         );
         let none = HashMap::new();
         let free = |_| false;
-        let busy = || Busy { total: 0, per_host: &none, blocked: &free };
+        let no_files = HashSet::new();
+        let busy = || Busy { total: 0, per_host: &none, blocked: &free, targets: &no_files };
         assert_eq!(ids(pick(&model, busy(), Limits::new(2, 9))), [3, 4]);
         assert_eq!(ids(pick(&model, busy(), Limits::new(9, 9))), [3, 4, 1, 2]);
         // Host "a" has one slot: 4 takes it, 1 and 2 are passed over.
@@ -139,8 +148,28 @@ mod tests {
         // Slots already in use count, and blocked links are skipped.
         let a_busy = HashMap::from([("a".to_string(), 1)]);
         let blocked = |l: LinkId| l == LinkId(3);
-        let busy = Busy { total: 1, per_host: &a_busy, blocked: &blocked };
+        let busy = Busy { total: 1, per_host: &a_busy, blocked: &blocked, targets: &no_files };
         assert_eq!(ids(pick(&model, busy, Limits::new(3, 2))), [4]);
+    }
+
+    #[test]
+    fn one_transfer_per_target_file() {
+        // Links 1 and 2 have the same name in the same folder.
+        let mut same = link(2, 1, "a", Priority::Default);
+        same.name = "1".into();
+        let model = Model::new(
+            vec![package(1, &[1, 2, 3], Priority::Default)],
+            vec![link(1, 1, "a", Priority::Default), same, link(3, 1, "a", Priority::Default)],
+            (2, 4),
+        );
+        let none = HashMap::new();
+        let free = |_| false;
+        let no_files = HashSet::new();
+        let busy = Busy { total: 0, per_host: &none, blocked: &free, targets: &no_files };
+        assert_eq!(ids(pick(&model, busy, Limits::new(9, 9))), [1, 3]);
+        let in_use = HashSet::from([PathBuf::from("1")]);
+        let busy = Busy { total: 1, per_host: &none, blocked: &free, targets: &in_use };
+        assert_eq!(ids(pick(&model, busy, Limits::new(9, 9))), [3]);
     }
 
     #[test]

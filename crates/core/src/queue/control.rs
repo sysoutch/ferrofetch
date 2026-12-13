@@ -72,7 +72,8 @@ impl Actor {
     }
 
     /// Starts the selected links of the Downloads list now, whatever the limits and the
-    /// run state. Finished links and links already running are left alone.
+    /// run state. Finished links, links already running and links whose file another
+    /// transfer is writing are left alone.
     pub(super) fn force_start(&mut self, sel: Selection) {
         for id in self.model.expand(&sel) {
             let Some(link) = self.model.link(id) else { continue };
@@ -82,6 +83,7 @@ impl Actor {
                 || link.state == LinkState::Finished
                 || self.running.contains_key(&id)
                 || self.held.contains(&id)
+                || self.target_in_use(id)
             {
                 continue;
             }

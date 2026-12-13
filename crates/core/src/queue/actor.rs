@@ -40,6 +40,7 @@ pub(super) enum Intent {
 pub(super) struct Running {
     pub run: u64,
     pub host: String,
+    pub target: PathBuf,
     pub cancel: CancellationToken,
     pub progress: Arc<LinkProgress>,
     pub meter: SpeedMeter,
@@ -403,9 +404,15 @@ impl Actor {
             for r in self.running.values() {
                 *per_host.entry(r.host.clone()).or_default() += 1;
             }
+            let targets: HashSet<PathBuf> = self.running.values().map(|r| r.target.clone()).collect();
             let (running, held) = (&self.running, &self.held);
             let blocked = |id: LinkId| running.contains_key(&id) || held.contains(&id);
-            let busy = Busy { total: running.len(), per_host: &per_host, blocked: &blocked };
+            let busy = Busy {
+                total: running.len(),
+                per_host: &per_host,
+                blocked: &blocked,
+                targets: &targets,
+            };
             let g = &self.settings.general;
             let picks = scheduler::pick(&self.model, busy, Limits::new(g.max_downloads, g.max_per_host));
             for id in picks {
@@ -470,7 +477,7 @@ impl Actor {
             link: id,
             run,
             url,
-            target,
+            target: target.clone(),
             exists,
             attempt,
             policy: self.retry_policy(),
@@ -488,6 +495,7 @@ impl Actor {
             Running {
                 run,
                 host,
+                target,
                 cancel,
                 progress: live,
                 meter: SpeedMeter::new(),
@@ -504,6 +512,11 @@ impl Actor {
         if !forced || self.run_state != RunState::Stopped {
             self.started_any = true;
         }
+    }
+
+    /// Whether a running transfer writes to the file `id` would write to.
+    pub(super) fn target_in_use(&self, id: LinkId) -> bool {
+        self.model.target_of(id).is_some_and(|t| self.running.values().any(|r| r.target == t))
     }
 
     /// Cancels the run of `id`, if there is one; `intent` decides what its report may do.

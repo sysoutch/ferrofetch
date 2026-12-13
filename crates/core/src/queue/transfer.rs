@@ -2,11 +2,13 @@
 //! `DownloadRequest`, download, and report how it ended. A retryable failure ends the run
 //! with the wait instead of waiting here, so a waiting link holds no download slot.
 
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ferrofetch_shared::{FileExistsPolicy, LinkId, PromptAnswer, Settings};
+use futures::FutureExt;
 use tokio::sync::mpsc::WeakUnboundedSender;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
@@ -19,6 +21,9 @@ use crate::error::TransferError;
 use crate::storage::{lookup_login, SecretStore};
 use crate::throttle::Limiter;
 use crate::transfer::{is_retryable, next_free_name, run_download, DownloadRequest, RetryPolicy};
+
+/// Reason shown when a transfer stopped on an internal error instead of an outcome.
+const PANIC_REASON: &str = "the download stopped unexpectedly";
 
 /// What to do when the finished file is already there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,7 +97,12 @@ impl Job {
 /// Runs the job and reports the outcome. `ended` is dropped only after the report is
 /// sent, so whoever waits on it sees the outcome already queued for the engine.
 pub(crate) async fn run(job: Job, ended: watch::Sender<()>) {
-    let outcome = attempt(&job).await;
+    // A panic must still end the run with a report, or the link would stay
+    // "downloading" and keep its slot for good.
+    let outcome = match AssertUnwindSafe(attempt(&job)).catch_unwind().await {
+        Ok(outcome) => outcome,
+        Err(_) => Outcome::Failed(TransferError::Internal(PANIC_REASON.into())),
+    };
     job.send(Internal::Ended { link: job.link, run: job.run, outcome });
     drop(ended);
 }
@@ -110,7 +120,11 @@ async fn attempt(job: &Job) -> Outcome {
         Err(e) => return Outcome::Failed(e),
     };
     job.progress.new_attempt();
-    let client = job.clients.pick().await;
+    // Probing a proxy can take up to the connect timeout; a stop must not wait for it.
+    let client = tokio::select! {
+        client = job.clients.pick() => client,
+        _ = job.cancel.cancelled() => return Outcome::Cancelled,
+    };
     let result = run_download(
         &client,
         request,
@@ -167,7 +181,7 @@ async fn build_request(job: &Job, target: PathBuf) -> Result<DownloadRequest, Tr
     // The credential store may block.
     let basic_auth = blocking(move || lookup_login(&settings, secrets.as_ref(), &host))
         .await
-        .map_err(|_| TransferError::Disk("the login lookup stopped unexpectedly".into()))?;
+        .map_err(|_| TransferError::Internal("the login lookup stopped unexpectedly".into()))?;
     let max_chunks = job.settings.general.max_chunks.clamp(1, u32::from(u8::MAX)) as u8;
     Ok(DownloadRequest { url, headers: Vec::new(), target, max_chunks, basic_auth, expected: None })
 }

@@ -210,7 +210,7 @@ async fn respects_max_downloads() {
 
 #[tokio::test]
 async fn respects_max_per_host() {
-    let mut h = harness().await;
+    let h = harness().await;
     h.settings(|s| {
         s.general.max_downloads = 4;
         s.general.max_per_host = 1;
@@ -340,7 +340,7 @@ async fn stop_then_start_resumes() {
 
 #[tokio::test]
 async fn progress_is_batched() {
-    let mut h = harness().await;
+    let h = harness().await;
     h.settings(|s| s.general.max_downloads = 1).await;
     let list = urls(&h, &["a.bin", "b.bin"], 60_000, Some(50_000));
     let (_, l) = h.add("p", &list).await;
@@ -741,7 +741,7 @@ async fn failed_link_has_reason_and_retry_works() {
 
 #[tokio::test]
 async fn transient_failures_wait_then_finish() {
-    let mut h = harness().await;
+    let h = harness().await;
     let b = Behaviour { fail_first: 2, ..Behaviour::default() };
     let url = h.server.add_file("/flaky.bin", pattern_bytes(10_000, 3), b);
     let (_, l) = h.add("p", &[url]).await;
@@ -1149,7 +1149,7 @@ async fn open_fails_when_the_data_folder_is_unusable() {
 
 #[tokio::test]
 async fn autostart_on_launch_starts_the_queue() {
-    let mut h = harness().await;
+    let h = harness().await;
     let url = h.file("/auto.bin", 5_000, 4, None);
     h.add("auto", &[url]).await;
     h.settings(|s| s.general.autostart_on_launch = true).await;
@@ -1160,4 +1160,34 @@ async fn autostart_on_launch_starts_the_queue() {
     until_on(&engine, &mut rx, "finished without start", all_finished).await;
     assert_eq!(std::fs::read(h.target("auto.bin")).unwrap(), pattern_bytes(5_000, 4));
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn links_sharing_a_target_never_run_together() {
+    let h = harness().await;
+    h.settings(|s| {
+        s.general.max_downloads = 3;
+        s.general.max_per_host = 3;
+        s.general.file_exists = FileExistsPolicy::Rename;
+    })
+    .await;
+    let url = h.file("/same.bin", 60_000, 5, Some(60_000));
+    let (_, l) = h.add("twice", &[url.clone(), url]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let mut seen = HashMap::new();
+    let mut together = false;
+    wait_for(&mut rx, |e| {
+        track(&mut seen, e);
+        together |= seen.values().filter(|s| **s == LinkState::Downloading).count() > 1;
+        matches!(e, EngineEvent::RunStateChanged(RunState::Stopped))
+    })
+    .await;
+    assert!(!together, "both links downloaded into one file at once");
+    assert_eq!(h.server.max_parallel("/same.bin"), 1);
+    let snap = h.engine.snapshot().await;
+    assert!(all_finished(&snap), "{:?}", states(&snap));
+    // The second found the first one's file and took a free name.
+    assert_eq!(link_in(&snap, l[1].id).name, "same (2).bin");
+    assert_eq!(std::fs::read(h.target("same (2).bin")).unwrap(), pattern_bytes(60_000, 5));
 }

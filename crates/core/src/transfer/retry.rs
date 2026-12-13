@@ -61,7 +61,8 @@ pub fn is_retryable(e: &TransferError) -> bool {
         | TransferError::Changed
         | TransferError::Checksum
         | TransferError::Cancelled
-        | TransferError::Unsupported(_) => false,
+        | TransferError::Unsupported(_)
+        | TransferError::Internal(_) => false,
     }
 }
 
