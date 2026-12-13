@@ -1,0 +1,21 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/shared",
+    "crates/testserver",
+    "crates/core",
+    "crates/app",
+    "crates/ui",
+]
+# The UI is a wasm-only crate and cannot build for the host target.
+default-members = [
+    "crates/shared",
+    "crates/testserver",
+    "crates/core",
+    "crates/app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"

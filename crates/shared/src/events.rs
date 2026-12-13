@@ -1,0 +1,92 @@
+//! Everything the engine pushes to the front end.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{LinkId, PackageId};
+use crate::link::LinkInfo;
+use crate::package::{ListKind, PackageInfo};
+use crate::settings::Settings;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum RunState {
+    #[default]
+    Stopped,
+    Running,
+    Paused,
+    StoppingAfterCurrent,
+}
+
+/// Cheap per-tick update so progress does not resend whole links.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ProgressTick {
+    pub id: LinkId,
+    pub bytes_loaded: u64,
+    pub speed_bps: u64,
+    pub eta_secs: Option<u64>,
+    pub connections: u8,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum PromptKind {
+    FileExists { path: String },
+    ArchivePassword { archive: String },
+    Plugin { text: String },
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct UserPrompt {
+    pub id: u64,
+    pub kind: PromptKind,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum PromptAnswer {
+    Overwrite,
+    Skip,
+    Rename,
+    Password(String),
+    Text(String),
+    Cancel,
+}
+
+/// Something worth a desktop notification.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum Notice {
+    PackageFinished { name: String },
+    PackageFailed { name: String, reason: String },
+    AllFinished,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum EngineEvent {
+    PackagesUpserted(Vec<PackageInfo>),
+    LinksUpserted(Vec<LinkInfo>),
+    Removed {
+        packages: Vec<PackageId>,
+        links: Vec<LinkId>,
+    },
+    Reordered {
+        list: ListKind,
+        packages: Vec<PackageId>,
+    },
+    Progress(Vec<ProgressTick>),
+    RunStateChanged(RunState),
+    SettingsChanged(Settings),
+    Prompt(UserPrompt),
+    PromptClosed(u64),
+    Notice(Notice),
+}
+
+/// Full state sent once when the front end connects.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Snapshot {
+    pub packages: Vec<PackageInfo>,
+    pub links: Vec<LinkInfo>,
+    pub run_state: RunState,
+    pub settings: Settings,
+}

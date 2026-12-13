@@ -1,0 +1,229 @@
+//! User settings. Every struct tolerates missing fields so old files keep loading.
+
+use serde::{Deserialize, Serialize};
+
+use crate::rules::{FilterRule, PackagizerRule};
+
+const DEFAULT_MAX_DOWNLOADS: u32 = 3;
+const DEFAULT_MAX_PER_HOST: u32 = 2;
+const DEFAULT_MAX_CHUNKS: u32 = 4;
+const DEFAULT_MAX_RETRIES: u32 = 5;
+const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 30;
+const DEFAULT_READ_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_CHECK_PARALLEL: u32 = 4;
+const DEFAULT_CHECK_PER_HOST: u32 = 1;
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum FileExistsPolicy {
+    #[default]
+    Ask,
+    Overwrite,
+    Skip,
+    Rename,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum OnFinish {
+    #[default]
+    Nothing,
+    Quit,
+    Sleep,
+    Shutdown,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum ProxyKind {
+    #[default]
+    Http,
+    Socks5,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct ProxyEntry {
+    pub enabled: bool,
+    pub kind: ProxyKind,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum ExtractTarget {
+    #[default]
+    SameFolder,
+    SubfolderPerArchive,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum Theme {
+    Dark,
+    Light,
+    #[default]
+    System,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    En,
+    De,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum Density {
+    Compact,
+    #[default]
+    Comfortable,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct GeneralSettings {
+    /// Empty until the shell fills in the user's downloads folder.
+    pub download_dir: String,
+    pub max_downloads: u32,
+    pub max_per_host: u32,
+    pub max_chunks: u32,
+    pub speed_limit_bps: Option<u64>,
+    /// Kept apart from the value so toggling does not lose the number.
+    pub speed_limit_enabled: bool,
+    pub file_exists: FileExistsPolicy,
+    pub autostart_on_launch: bool,
+    pub max_retries: u32,
+    pub on_finish: OnFinish,
+}
+
+impl Default for GeneralSettings {
+    fn default() -> Self {
+        Self {
+            download_dir: String::new(),
+            max_downloads: DEFAULT_MAX_DOWNLOADS,
+            max_per_host: DEFAULT_MAX_PER_HOST,
+            max_chunks: DEFAULT_MAX_CHUNKS,
+            speed_limit_bps: None,
+            speed_limit_enabled: false,
+            file_exists: FileExistsPolicy::default(),
+            autostart_on_launch: false,
+            max_retries: DEFAULT_MAX_RETRIES,
+            on_finish: OnFinish::default(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct ConnectionSettings {
+    pub proxies: Vec<ProxyEntry>,
+    pub connect_timeout_secs: u64,
+    pub read_timeout_secs: u64,
+    pub user_agent: String,
+}
+
+impl Default for ConnectionSettings {
+    fn default() -> Self {
+        Self {
+            proxies: Vec::new(),
+            connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
+            read_timeout_secs: DEFAULT_READ_TIMEOUT_SECS,
+            user_agent: format!("Ferrofetch/{}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct GrabberSettings {
+    pub clipboard_watch: bool,
+    pub auto_add: bool,
+    pub check_parallel: u32,
+    pub check_per_host: u32,
+}
+
+impl Default for GrabberSettings {
+    fn default() -> Self {
+        Self {
+            clipboard_watch: false,
+            auto_add: false,
+            check_parallel: DEFAULT_CHECK_PARALLEL,
+            check_per_host: DEFAULT_CHECK_PER_HOST,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct ExtractionSettings {
+    pub enabled: bool,
+    pub target: ExtractTarget,
+    pub overwrite: bool,
+    pub delete_archives: bool,
+    pub passwords: Vec<String>,
+}
+
+impl Default for ExtractionSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            target: ExtractTarget::default(),
+            overwrite: false,
+            delete_archives: false,
+            passwords: Vec::new(),
+        }
+    }
+}
+
+/// The password itself lives in the OS credential store, never here.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct LoginHost {
+    pub host: String,
+    pub username: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppearanceSettings {
+    pub theme: Theme,
+    pub language: Language,
+    pub density: Density,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct TraySettings {
+    pub close_to_tray: bool,
+    pub notify_finished: bool,
+    pub notify_failed: bool,
+}
+
+impl Default for TraySettings {
+    fn default() -> Self {
+        Self {
+            close_to_tray: false,
+            notify_finished: true,
+            notify_failed: true,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Settings {
+    pub general: GeneralSettings,
+    pub connection: ConnectionSettings,
+    pub grabber: GrabberSettings,
+    pub packagizer: Vec<PackagizerRule>,
+    pub filters: Vec<FilterRule>,
+    pub extraction: ExtractionSettings,
+    pub login_hosts: Vec<LoginHost>,
+    pub appearance: AppearanceSettings,
+    pub tray: TraySettings,
+}
