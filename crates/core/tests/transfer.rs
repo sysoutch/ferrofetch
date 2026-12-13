@@ -535,3 +535,58 @@ async fn disk_error_keeps_part() {
     );
     assert!(!target.exists());
 }
+
+/// Servers that force the single-connection path: one ignores `Range` but sends a length,
+/// the other has no ranges and no `Content-Length` (size unknown until the body ends).
+fn single_path_behaviours() -> [(&'static str, Behaviour); 2] {
+    [
+        ("known-length", Behaviour { ignore_range: true, ..Behaviour::default() }),
+        (
+            "unknown-length",
+            Behaviour { ranges: false, content_length: false, ..Behaviour::default() },
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn single_path_checksum_match_ok() {
+    let server = TestServer::start().await;
+    let data = pattern_bytes(300 * 1024, 9);
+    let dir = temp_dir("single-sum-ok");
+    for (name, behaviour) in single_path_behaviours() {
+        let url = server.add_file(&format!("/{name}.bin"), data.clone(), behaviour);
+        let target = dir.join(format!("{name}.bin"));
+        let mut req = request(&url, &target);
+        req.max_chunks = 4;
+        req.expected = Some(sha256_of(&data));
+
+        let path = download(req, Arc::new(CountingSink::default())).await.unwrap();
+
+        assert_eq!(std::fs::read(path).unwrap(), data, "{name}");
+        assert!(!part_of(&target).exists(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn single_path_checksum_mismatch_fails() {
+    let server = TestServer::start().await;
+    let data = pattern_bytes(300 * 1024, 9);
+    let dir = temp_dir("single-sum-bad");
+    for (name, behaviour) in single_path_behaviours() {
+        let url = server.add_file(&format!("/{name}.bin"), data.clone(), behaviour);
+        let target = dir.join(format!("{name}.bin"));
+        let mut req = request(&url, &target);
+        req.max_chunks = 4;
+        req.expected = Some(sha256_of(b"something else"));
+
+        let result = download(req, Arc::new(CountingSink::default())).await;
+
+        assert_eq!(result, Err(TransferError::Checksum), "{name}");
+        assert!(!target.exists(), "{name}: the target must not appear");
+        assert!(!part_of(&target).exists(), "{name}: the bad .part is removed");
+        assert!(
+            !PathBuf::from(format!("{}.state", part_of(&target).display())).exists(),
+            "{name}: no state file"
+        );
+    }
+}
