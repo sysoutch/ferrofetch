@@ -233,24 +233,65 @@ async fn resumes_after_dropped_connection() {
 }
 
 #[tokio::test]
-async fn worker_gives_up_after_repeated_failures() {
+async fn many_drops_still_finish_while_each_attempt_progresses() {
+    let server = TestServer::start().await;
+    let len = 600_000;
+    let data = pattern_bytes(len, 29);
+    // One worker, and every answer dies after 100 KB: five drops, more than CHUNK_RETRIES.
+    let b = Behaviour { drop_after: Some(100_000), ..Behaviour::default() };
+    let url = server.add_file("/many-drops.bin", data.clone(), b);
+    let target = temp_dir("many-drops").join("many-drops.bin");
+    let sink = Arc::new(RecordingSink::default());
+
+    download(request(&url, &target, 1), sink.clone()).await.unwrap();
+
+    assert_eq!(std::fs::read(&target).unwrap(), data);
+    assert_eq!(server.hits("/many-drops.bin"), 6, "each reconnect continues where it stopped");
+    assert_eq!(sink.bytes(), len as u64);
+    assert!(!state_of(&target).exists());
+}
+
+#[tokio::test]
+async fn worker_gives_up_after_three_attempts_without_progress() {
     let server = TestServer::start().await;
     let len = 4 * MIB;
-    // Each 1 MiB chunk would need about eleven attempts; the retry budget is three.
-    let b = Behaviour { drop_after: Some(100_000), ..Behaviour::default() };
+    // Slow first answers that die after 100 KB; once bytes flow, nothing gets anywhere.
+    let b = Behaviour { throttle_bps: Some(200_000), drop_after: Some(100_000), ..Behaviour::default() };
     let url = server.add_file("/flaky.bin", pattern_bytes(len, 14), b);
     let target = temp_dir("flaky").join("flaky.bin");
     let sink = Arc::new(RecordingSink::default());
+    let task = spawn_download(request(&url, &target, 4), sink.clone(), CancellationToken::new());
 
-    let err = download(request(&url, &target, 4), sink.clone()).await.unwrap_err();
+    wait_for("first bytes", || sink.bytes() > 0).await;
+    server.set_behaviour("/flaky.bin", Behaviour { drop_after: Some(0), ..Behaviour::default() });
+    let err = tokio::time::timeout(WAIT, task).await.expect("download hung").unwrap().unwrap_err();
 
     assert!(matches!(err, TransferError::Network(_)), "got {err:?}");
-    assert!(server.hits("/flaky.bin") <= 12, "no worker may exceed three attempts");
+    // At most one answer with bytes plus three empty ones per worker.
+    assert!(server.hits("/flaky.bin") <= 16, "hits: {}", server.hits("/flaky.bin"));
     // Bytes were written, so both files stay for a later resume and agree with the sink.
     assert!(part_of(&target).exists());
     let claimed: u64 = read_state(&target).chunks.iter().map(|c| c.done).sum();
     assert!(claimed > 0);
     assert_eq!(claimed, sink.bytes());
+}
+
+#[tokio::test]
+async fn no_progress_at_all_fails_and_leaves_nothing() {
+    let server = TestServer::start().await;
+    // Every answer dies before its first byte. Whether the probe already fails or the
+    // workers give up after three empty attempts each, nothing was written, so nothing stays.
+    let b = Behaviour { drop_after: Some(0), ..Behaviour::default() };
+    let url = server.add_file("/dead.bin", pattern_bytes(2 * MIB, 30), b);
+    let target = temp_dir("dead").join("dead.bin");
+
+    let err = download(request(&url, &target, 2), Arc::new(RecordingSink::default()))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, TransferError::Network(_)), "got {err:?}");
+    assert!(!part_of(&target).exists());
+    assert!(!state_of(&target).exists());
 }
 
 #[tokio::test]

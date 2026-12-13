@@ -192,18 +192,37 @@ async fn cancel_keeps_part_file() {
 }
 
 #[tokio::test]
-async fn dropped_connection_is_network_error_and_keeps_part() {
+async fn stalled_connection_is_network_error_and_keeps_part() {
     let server = TestServer::start().await;
-    let b = Behaviour { drop_after: Some(10_000), ..Behaviour::default() };
+    // The first answer delivers some bytes slowly, then dies; nothing after it gets anywhere.
+    let b = Behaviour { throttle_bps: Some(20_000), drop_after: Some(10_000), ..Behaviour::default() };
     let url = server.add_file("/drop.bin", pattern_bytes(100_000, 4), b);
     let target = temp_dir("drop").join("drop.bin");
+    let sink = Arc::new(CountingSink::default());
 
-    let err = download(request(&url, &target), Arc::new(CountingSink::default()))
+    let task = tokio::spawn(download(request(&url, &target), sink.clone()));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while sink.bytes.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("transfer never started");
+    // The first answer is still streaming (it drops after about half a second plus the
+    // retry pause), so every reconnect sees this: a response that dies before any byte.
+    server.set_behaviour("/drop.bin", Behaviour { drop_after: Some(0), ..Behaviour::default() });
+
+    let err = tokio::time::timeout(Duration::from_secs(30), task)
         .await
+        .expect("download hung")
+        .unwrap()
         .unwrap_err();
 
     assert!(matches!(err, TransferError::Network(_)), "got {err:?}");
+    assert!(sink.bytes.load(Ordering::SeqCst) > 0);
+    // Bytes were written, so both the part file and its progress record stay for a resume.
     assert!(part_of(&target).exists());
+    assert!(PathBuf::from(format!("{}.part.state", target.display())).exists());
     assert!(!target.exists());
 }
 

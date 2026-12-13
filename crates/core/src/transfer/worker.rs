@@ -192,17 +192,23 @@ enum Attempt {
 impl ChunkWorker {
     pub async fn run(mut self) -> Result<(), ChunkFailure> {
         let mut pos = self.range.next_offset();
-        let mut failures = 0;
+        let mut stalled = 0;
         loop {
+            let before = pos;
             let error = match self.attempt(&mut pos).await {
                 Ok(()) => return Ok(()),
                 Err(Attempt::Stop(f)) => return Err(f),
                 Err(Attempt::Retry(e)) => e,
             };
-            // Every failed attempt counts, even one that made progress: a server that drops
-            // each connection after a little data must not keep a worker busy forever.
-            failures += 1;
-            if failures >= CHUNK_RETRIES {
+            // Only attempts that moved nothing count: real links drop long responses again
+            // and again, and a huge chunk must survive any number of drops while it advances.
+            // Every attempt is finite, so a worker that keeps progressing always finishes.
+            if pos > before {
+                stalled = 0;
+            } else {
+                stalled += 1;
+            }
+            if stalled >= CHUNK_RETRIES {
                 return Err(ChunkFailure::Failed(error));
             }
             tokio::select! {

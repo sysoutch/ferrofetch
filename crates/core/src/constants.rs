@@ -28,8 +28,8 @@ pub const STATE_FLUSH_MS: u64 = 1000;
 /// than the parallelism gains.
 pub const MIN_CHUNK_SIZE: u64 = 1024 * 1024;
 
-/// Failed attempts one chunk worker may make before the whole download fails.
-/// Progress does not refill this budget; whole-download retries are a level above.
+/// Consecutive attempts without a single new byte after which a chunk worker fails the
+/// download. An attempt that adds bytes resets the count; whole-download retries are a level above.
 pub const CHUNK_RETRIES: u32 = 3;
 
 /// Pause between a chunk worker's attempts, so a briefly overloaded server can recover.
