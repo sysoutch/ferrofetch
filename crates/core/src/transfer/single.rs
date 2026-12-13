@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use reqwest::Response;
 
+use super::checksum::verify_part;
 use super::download::{blocking, Context};
 use super::part_file::PartFile;
 use super::plan::ChunkRange;
@@ -71,6 +72,7 @@ pub(super) async fn run_single(
     let part = end.part;
     match outcome {
         Ok(()) => {
+            let part = verify_part(part, &ctx.target, ctx.expected.as_ref()).await?;
             // fsync and rename can take seconds on a large file; keep them off the runtime workers.
             blocking(move || match total {
                 // Unknown length: size the file to what actually arrived.

@@ -24,12 +24,17 @@ impl PartFile {
     /// With a known length the space is reserved up front so a full disk fails early.
     pub fn create(target: &Path, len: Option<u64>) -> io::Result<PartFile> {
         if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent).map_err(|e| with_path(e, "create folder", parent))?;
         }
         let part_path = part_path_for(target);
-        let file = File::options().write(true).create(true).truncate(true).open(&part_path)?;
+        let file = File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&part_path)
+            .map_err(|e| with_path(e, "create", &part_path))?;
         if let Some(len) = len {
-            file.set_len(len)?;
+            file.set_len(len).map_err(|e| with_path(e, "reserve space in", &part_path))?;
         }
         Ok(PartFile { file, part_path, target: target.to_path_buf() })
     }
@@ -49,8 +54,15 @@ impl PartFile {
         Ok(Some(PartFile { file, part_path, target: target.to_path_buf() }))
     }
 
+    /// Where the `.part` lives, for hashing it before the rename.
+    pub fn path(&self) -> &Path {
+        &self.part_path
+    }
+
     /// Positional write: does not move a shared cursor, so chunks may write concurrently later.
     pub fn write_at(&self, offset: u64, buf: &[u8]) -> io::Result<()> {
+        #[cfg(feature = "test-util")]
+        super::fault::check_write(&self.target, buf.len())?;
         write_all_at(&self.file, buf, offset)
     }
 
@@ -80,6 +92,11 @@ impl PartFile {
         drop(file);
         let _ = std::fs::remove_file(part_path);
     }
+}
+
+/// The OS message alone ("Not a directory") never says which path; the user needs it.
+fn with_path(e: io::Error, action: &str, path: &Path) -> io::Error {
+    io::Error::new(e.kind(), format!("cannot {action} {}: {e}", path.display()))
 }
 
 #[cfg(windows)]

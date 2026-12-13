@@ -57,3 +57,26 @@ pub const READ_BLOCK: usize = 16 * 1024;
 /// What a paused transfer may still move per second, whatever the configured limit.
 /// Keeps connections alive (servers do not time them out) while freeing the link.
 pub const PAUSE_TRICKLE_BPS: u64 = 10 * 1024;
+
+/// First wait before a whole-download retry; each further retry doubles it.
+pub const RETRY_BASE_SECS: u64 = 2;
+
+/// Longest wait between whole-download retries, however many have failed.
+pub const RETRY_MAX_SECS: u64 = 60;
+
+/// Base wait used by `RetryPolicy::for_tests`, so retry tests finish in milliseconds.
+pub const TEST_RETRY_BASE_MS: u64 = 10;
+
+/// Number given to the first renamed copy of an existing file (`a (2).zip`), since the
+/// original counts as the first.
+pub const FIRST_COPY_NUMBER: u32 = 2;
+
+/// Bytes read from disk at a time while hashing; large enough for throughput, small
+/// enough that hashing a multi-GB file never holds more than this in memory.
+pub const HASH_BUFFER: usize = 256 * 1024;
+
+/// Hex digits in each digest, used to reject malformed checksums early.
+pub const CRC32_HEX_LEN: usize = 8;
+pub const MD5_HEX_LEN: usize = 32;
+pub const SHA1_HEX_LEN: usize = 40;
+pub const SHA256_HEX_LEN: usize = 64;

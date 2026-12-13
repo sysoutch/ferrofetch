@@ -10,6 +10,7 @@ use reqwest::{Response, StatusCode};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use super::checksum::{checksum_from_headers, checksum_from_url, verify_part};
 use super::chunks::{run_chunks, ChunksEnd};
 use super::part_file::{part_path_for, PartFile};
 use super::plan::{plan_chunks, ChunkRange};
@@ -20,6 +21,7 @@ use super::writer::Progress;
 use crate::error::TransferError;
 use crate::throttle::Limiter;
 
+#[derive(Clone)]
 pub struct DownloadRequest {
     pub url: Url,
     pub headers: Vec<(String, String)>,
@@ -27,7 +29,8 @@ pub struct DownloadRequest {
     /// Most connections used at once; servers without usable ranges always get one.
     pub max_chunks: u8,
     pub basic_auth: Option<(String, String)>,
-    /// Carried but not yet verified.
+    /// Verified against the finished data before the rename. When `None`, a checksum in
+    /// the link's `#fragment` or in the server's response headers is used if there is one.
     pub expected: Option<Checksum>,
 }
 
@@ -44,7 +47,8 @@ pub trait ProgressSink: Send + Sync {
 /// ranges and progress is kept in `<target>.part.state`, so a later call continues where
 /// this one stopped, unless the remote file changed (size, ETag or Last-Modified).
 /// On cancel or a failure after bytes were written, the `.part` (and state) stay for that
-/// resume; after a failure with nothing written they are removed.
+/// resume; after a failure with nothing written they are removed. A checksum mismatch
+/// ends with `Checksum` and removes them too, as resuming would only rebuild the bad bytes.
 pub async fn run_download(
     client: &reqwest::Client,
     req: DownloadRequest,
@@ -88,7 +92,12 @@ async fn download(
     let probe_at = probe_range.0;
     let probe = source.get(Some(probe_range), &cancel).await?;
     let status = probe.status();
-    let ctx = Context { source, target: req.target, limiter, cancel };
+    // Where the expected checksum comes from, most deliberate first: the caller, the link.
+    let mut expected = req.expected.or_else(|| checksum_from_url(&req.url));
+    if expected.is_none() && covers_whole_file(&probe) {
+        expected = checksum_from_headers(probe.headers());
+    }
+    let ctx = Context { source, target: req.target, limiter, cancel, expected };
     let progress = Progress::new(sink);
 
     if status == StatusCode::PARTIAL_CONTENT {
@@ -128,6 +137,22 @@ pub(super) struct Context {
     pub target: PathBuf,
     pub limiter: Arc<Limiter>,
     pub cancel: CancellationToken,
+    /// What the finished data must hash to, if known.
+    pub expected: Option<Checksum>,
+}
+
+/// Checksum headers describe the whole file, so they are only trusted from an answer that
+/// carries all of it: a plain 200, or a 206 from byte 0 to the end (a resumed probe asks
+/// for a later slice, and `Content-MD5` of a slice would wrongly fail the download).
+fn covers_whole_file(probe: &Response) -> bool {
+    match probe.status() {
+        StatusCode::OK => true,
+        StatusCode::PARTIAL_CONTENT => matches!(
+            partial_range(probe, 0),
+            Some(ContentRange { last, total: Some(total), .. }) if last + 1 == total
+        ),
+        _ => false,
+    }
 }
 
 /// What the probe established for a server whose ranges can be trusted.
@@ -188,6 +213,7 @@ async fn run_ranged(
 
     match run_chunks(ctx, state, part, (ranged.probe_span, probe), progress).await? {
         ChunksEnd::Finished(part) => {
+            let part = verify_part(part, &ctx.target, ctx.expected.as_ref()).await?;
             let target = ctx.target.clone();
             blocking(move || -> std::io::Result<()> {
                 part.finish()?;

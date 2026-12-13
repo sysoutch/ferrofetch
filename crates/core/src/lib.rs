@@ -8,7 +8,11 @@ pub mod transfer;
 
 pub use error::TransferError;
 pub use throttle::Limiter;
+#[cfg(feature = "test-util")]
+pub use transfer::fault;
 pub use transfer::{
-    file_name_from_response, plan_chunks, run_download, sanitize_file_name, ChunkPlan,
-    ChunkRange, DownloadRequest, ProgressSink, TransferState,
+    checksum_from_headers, checksum_from_url, file_name_from_response, is_retryable,
+    next_free_name, parse_checksum_file, plan_chunks, run_download, run_with_retries,
+    sanitize_file_name, verify, ChunkPlan, ChunkRange, DownloadRequest, ExistsDecision,
+    ProgressSink, RetryPolicy, TransferState,
 };
