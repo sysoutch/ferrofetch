@@ -4,6 +4,7 @@ mod behaviour;
 mod body;
 mod handler;
 mod pattern;
+mod proxy;
 mod range;
 mod state;
 
@@ -15,6 +16,7 @@ use tokio::task::JoinHandle;
 
 pub use behaviour::Behaviour;
 pub use pattern::pattern_bytes;
+pub use proxy::TestProxy;
 use state::{normalise, Content, Entry, Inner, Shared};
 
 pub struct TestServer {
@@ -39,6 +41,11 @@ impl TestServer {
             let _ = axum::serve(listener, app).await;
         });
         TestServer { addr, shared, task }
+    }
+
+    /// Starts a minimal HTTP forward proxy (plain `http://` targets) on a free loopback port.
+    pub async fn start_proxy() -> TestProxy {
+        TestProxy::start().await
     }
 
     pub fn port(&self) -> u16 {
@@ -170,6 +177,28 @@ mod tests {
         }
         assert_eq!(server.bytes_served("/s.bin"), 1_400);
         assert_eq!(server.bytes_served("/unknown"), 0);
+    }
+
+    #[tokio::test]
+    async fn proxy_forwards_and_counts() {
+        let server = TestServer::start().await;
+        let data = pattern_bytes(50_000, 9);
+        let url = server.add_file("/p.bin", data.clone(), Behaviour::default());
+        let proxy = TestServer::start_proxy().await;
+        assert_eq!(proxy.requests(), 0);
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::http(format!("http://127.0.0.1:{}", proxy.port())).unwrap())
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            let body = client.get(&url).send().await.unwrap().bytes().await.unwrap();
+            assert_eq!(body.as_ref(), &data[..]);
+        }
+        let resp = client.get(&url).header("Range", "bytes=10-19").send().await.unwrap();
+        assert_eq!(resp.status(), 206);
+        assert_eq!(resp.bytes().await.unwrap().as_ref(), &data[10..20]);
+        assert_eq!(proxy.requests(), 3);
+        assert_eq!(server.hits("/p.bin"), 3);
     }
 
     #[tokio::test]
