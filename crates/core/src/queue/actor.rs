@@ -61,7 +61,7 @@ pub(crate) struct ActorParts {
     pub settings: Settings,
     pub data_dir: PathBuf,
     pub secrets: Arc<dyn SecretStore>,
-    pub test_retries: bool,
+    pub retry_base_ms: Option<u64>,
     pub limiter: Arc<Limiter>,
     pub clients: Arc<Clients>,
     pub bus: EventBus,
@@ -76,7 +76,7 @@ pub(crate) struct Actor {
     pub(super) settings: Arc<Settings>,
     pub(super) data_dir: PathBuf,
     pub(super) secrets: Arc<dyn SecretStore>,
-    test_retries: bool,
+    retry_base_ms: Option<u64>,
     pub(super) run_state: RunState,
     /// Whether this run started anything, so stopping on an empty queue is not
     /// announced as "all finished".
@@ -118,7 +118,7 @@ impl Actor {
             settings: Arc::new(parts.settings),
             data_dir: parts.data_dir,
             secrets: parts.secrets,
-            test_retries: parts.test_retries,
+            retry_base_ms: parts.retry_base_ms,
             run_state: RunState::Stopped,
             started_any: false,
             running: HashMap::new(),
@@ -391,10 +391,9 @@ impl Actor {
 
     fn retry_policy(&self) -> RetryPolicy {
         let retries = self.settings.general.max_retries;
-        if self.test_retries {
-            RetryPolicy::for_tests(retries)
-        } else {
-            RetryPolicy::new(retries)
+        match self.retry_base_ms {
+            Some(ms) => RetryPolicy::with_base_ms(retries, ms),
+            None => RetryPolicy::new(retries),
         }
     }
 
@@ -590,13 +589,16 @@ impl Actor {
         self.settle(id, LinkState::Finished);
     }
 
-    /// Puts the link into an end state and sends the package notice if that was the
-    /// last link of its package left to run.
+    /// Puts the link into an end state and sends the package notice if that settled
+    /// the package: failed when nothing is left to run and a link failed; finished when
+    /// every enabled link is finished or skipped and at least one finished. A stopped
+    /// link only has a `.part`, so it keeps the package from counting as finished.
     pub(super) fn settle(&mut self, id: LinkId, state: LinkState) {
         let finished = state == LinkState::Finished;
         self.set_state(id, state);
         let Some(package) = self.model.link(id).map(|l| l.package_id) else { return };
         let mut failed = None;
+        let mut complete = true;
         for l in self.model.links_of(package).filter(|l| l.enabled) {
             match &l.state {
                 LinkState::Queued
@@ -605,19 +607,20 @@ impl Actor {
                 | LinkState::Waiting { .. }
                 | LinkState::NeedsInput { .. } => return,
                 LinkState::Failed { reason } if failed.is_none() => failed = Some(reason.clone()),
-                _ => {}
+                LinkState::Finished | LinkState::Skipped { .. } => {}
+                _ => complete = false,
             }
         }
         let Some(name) = self.model.package(package).map(|p| p.name.clone()) else { return };
         if let Some(reason) = failed {
             self.emit(EngineEvent::Notice(Notice::PackageFailed { name, reason }));
-        } else if finished {
+        } else if finished && complete {
             self.package_finished(package, name);
         }
     }
 
-    /// Every link of the package that is to run has finished. Task 10 starts extraction
-    /// here.
+    /// Every enabled link of the package is finished or skipped, at least one finished.
+    /// Task 10 starts extraction here.
     fn package_finished(&mut self, _package: PackageId, name: String) {
         self.emit(EngineEvent::Notice(Notice::PackageFinished { name }));
     }
@@ -684,6 +687,8 @@ impl Actor {
             self.held.remove(&id);
         }
         for (id, reason) in failed {
+            // A removed link is gone from the list, so the warning is the only trace.
+            self.emit(EngineEvent::Notice(Notice::Warning { text: reason.clone() }));
             if self.model.link(id).is_some() {
                 self.settle(id, LinkState::Failed { reason });
             }

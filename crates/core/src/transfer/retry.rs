@@ -34,7 +34,12 @@ impl RetryPolicy {
 
     /// Same doubling and cap ratio, scaled down so tests wait milliseconds.
     pub fn for_tests(max_retries: u32) -> Self {
-        let base = Duration::from_millis(TEST_RETRY_BASE_MS);
+        Self::with_base_ms(max_retries, TEST_RETRY_BASE_MS)
+    }
+
+    /// The real doubling and cap ratio from a first wait of `base_ms` milliseconds.
+    pub fn with_base_ms(max_retries: u32, base_ms: u64) -> Self {
+        let base = Duration::from_millis(base_ms);
         RetryPolicy { max_retries, base, cap: base * (RETRY_MAX_SECS / RETRY_BASE_SECS) as u32 }
     }
 

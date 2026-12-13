@@ -27,7 +27,8 @@ pub struct EngineConfig {
     /// Used when the settings name no download folder yet; the shell knows the user's.
     pub default_download_dir: PathBuf,
     pub secrets: Arc<dyn SecretStore>,
-    /// `Some` makes retry waits milliseconds instead of seconds, for tests.
+    /// `Some(ms)`: the first retry wait is `ms` milliseconds instead of the real
+    /// seconds (later waits double as usual), so tests finish quickly.
     pub retry_scale_ms: Option<u64>,
 }
 
@@ -92,7 +93,7 @@ impl Engine {
             settings,
             data_dir: cfg.data_dir,
             secrets: cfg.secrets,
-            test_retries: cfg.retry_scale_ms.is_some(),
+            retry_base_ms: cfg.retry_scale_ms,
             limiter: Limiter::unlimited(),
             clients: Arc::new(clients),
             bus: bus.clone(),

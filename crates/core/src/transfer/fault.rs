@@ -46,3 +46,33 @@ pub(super) fn check_write(target: &Path, len: usize) -> io::Result<()> {
         None => Err(io::Error::other("injected disk failure")),
     }
 }
+
+/// source path -> pause after each copied block
+static SLOW_COPIES: Mutex<Option<HashMap<PathBuf, std::time::Duration>>> = Mutex::new(None);
+
+/// Removes an injected slow copy when dropped.
+pub struct SlowCopyGuard(PathBuf);
+
+/// Moving `source` takes the copy path used across volumes (a rename cannot be made
+/// slow), pausing `per_block` after each block, so tests can act while a move runs.
+pub fn slow_copy(source: &Path, per_block: std::time::Duration) -> SlowCopyGuard {
+    SLOW_COPIES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(source.to_path_buf(), per_block);
+    SlowCopyGuard(source.to_path_buf())
+}
+
+impl Drop for SlowCopyGuard {
+    fn drop(&mut self) {
+        if let Some(map) = SLOW_COPIES.lock().unwrap().as_mut() {
+            map.remove(&self.0);
+        }
+    }
+}
+
+/// The pause injected for copying `source`, if any.
+pub(crate) fn copy_pause(source: &Path) -> Option<std::time::Duration> {
+    SLOW_COPIES.lock().unwrap().as_ref().and_then(|m| m.get(source).copied())
+}
