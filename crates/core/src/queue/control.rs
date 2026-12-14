@@ -29,6 +29,17 @@ impl Actor {
         self.schedule();
     }
 
+    /// Starts the run for links that have just arrived (auto start), without the user
+    /// pressing Start: a stopped run begins, a paused or ending one is left as the user
+    /// set it, and links stopped by hand stay stopped. Only `start` wakes those.
+    pub(super) fn run_for_arrivals(&mut self) {
+        if self.run_state == RunState::Stopped {
+            self.started_any = false;
+            self.set_run_state(RunState::Running);
+        }
+        self.schedule();
+    }
+
     /// Cancels every transfer and every retry wait; those links go back to `Queued` and
     /// keep their `.part`. Answers once the transfers have ended.
     pub(super) fn stop(&mut self, reply: Reply) {
@@ -47,9 +58,20 @@ impl Actor {
     pub(super) fn stop_runs(&mut self, ids: &[LinkId], intent: Intent, state: LinkState) {
         for id in ids {
             if self.cancel_run(*id, intent) {
-                self.set_state(*id, state.clone());
+                self.set_state_after_cancel(*id, state.clone());
             }
         }
+    }
+
+    /// The state of a link whose run was just cancelled for another reason than a hand
+    /// stop (a global stop, a move of its files, being disabled, shutdown). A link the
+    /// user stopped by hand whose transfer is still ending is `Stopped` already and
+    /// stays so: only Start, Force start or Retry end a hand stop.
+    pub(super) fn set_state_after_cancel(&mut self, id: LinkId, state: LinkState) {
+        if self.model.link(id).is_some_and(|l| l.state == LinkState::Stopped) {
+            return;
+        }
+        self.set_state(id, state);
     }
 
     /// Pause keeps transfers alive at a trickle; it only means something while running.
@@ -253,7 +275,7 @@ impl Actor {
             }
             if !enabled && self.cancel_run(id, Intent::Requeue) {
                 running.push(id);
-                self.set_state(id, LinkState::Queued);
+                self.set_state_after_cancel(id, LinkState::Queued);
             }
         }
         self.after_ended(&running, Vec::new(), Vec::new(), Some(reply));

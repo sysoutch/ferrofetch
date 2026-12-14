@@ -6,8 +6,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use ferrofetch_shared::{
-    AddLinksRequest, Availability, ExtractState, LinkId, LinkInfo, LinkState, ListKind, PackageId,
-    PackageInfo, Priority, Settings,
+    AddLinksRequest, Availability, EngineEvent, ExtractState, LinkId, LinkInfo, LinkState, ListKind,
+    Notice, PackageId, PackageInfo, Priority, Settings,
 };
 use url::Url;
 
@@ -41,6 +41,9 @@ struct OpenIntake {
     intake: Intake,
     /// Links of it whose check has not reported yet.
     pending: usize,
+    /// Packages for which the user was already told that this paste's archive password
+    /// was not taken (see `Actor::apply_paste_choices`): once per paste, not per link.
+    told_password_kept: HashSet<PackageId>,
 }
 
 /// A check or page scan running for a link.
@@ -64,6 +67,9 @@ pub(super) struct GrabberState {
     /// The paste each link of this session came from, so auto add can keep a paste's
     /// links together and in order in Downloads.
     pub paste_of: HashMap<LinkId, u64>,
+    /// Warnings gathered during a grabber change, sent when it ends
+    /// (`after_grabber_change`).
+    notes: Vec<String>,
     next_gen: u64,
 }
 
@@ -76,6 +82,7 @@ impl GrabberState {
             auto_start: Vec::new(),
             placed: HashMap::new(),
             paste_of: HashMap::new(),
+            notes: Vec::new(),
             next_gen: 0,
         }
     }
@@ -83,7 +90,7 @@ impl GrabberState {
     /// `paste` is the id of the paste's first link: unique, and kept with its links
     /// (`IntakeChoices.paste`) across a restart.
     fn open(&mut self, paste: u64, intake: Intake) {
-        self.intakes.insert(paste, OpenIntake { intake, pending: 0 });
+        self.intakes.insert(paste, OpenIntake { intake, pending: 0, told_password_kept: HashSet::new() });
     }
 
     fn intake(&self, id: Option<u64>) -> Option<&Intake> {
@@ -283,7 +290,8 @@ impl Actor {
         let source = intake.source.clone().unwrap_or_else(|| link.url.clone());
         let date = LocalDate::of_unix(link.added_at);
         let placement = place(&link, &source, &intake.overrides, &self.settings, date);
-        let package = self.target_package(intake.home, &placement, grouper);
+        let paste = link.pending_intake.as_ref().map(|c| c.paste);
+        let package = self.target_package(intake.home, &placement, paste, grouper);
         let id = link.id;
         let name = grouper.take_name(&self.model, package, &link.name);
         self.model.insert_link(LinkInfo { package_id: package, name, ..link });
@@ -296,10 +304,18 @@ impl Actor {
     }
 
     /// `home` if it is still a Grabber package, else the Grabber package of the same name
-    /// and folder, else a new one at the end of the Grabber list.
-    fn target_package(&mut self, home: Option<PackageId>, placement: &Placement, grouper: &mut Grouper) -> PackageId {
+    /// and folder, else a new one at the end of the Grabber list. `paste` is the paste
+    /// the link being placed came with.
+    fn target_package(
+        &mut self,
+        home: Option<PackageId>,
+        placement: &Placement,
+        paste: Option<u64>,
+        grouper: &mut Grouper,
+    ) -> PackageId {
         let home = home.filter(|h| self.model.package(*h).is_some_and(|p| p.list == ListKind::Grabber));
         if let Some(found) = home.or_else(|| grouper.find(&placement.package_name, &placement.save_to)) {
+            self.apply_paste_choices(found, placement, paste);
             return found;
         }
         let id = self.model.new_package_id();
@@ -324,6 +340,40 @@ impl Actor {
         self.touch_package(id);
         self.touch_list(ListKind::Grabber);
         id
+    }
+
+    /// What the user chose for a paste, when its links join a package that is already
+    /// there. The rule:
+    /// - per link (priority, enabled): applied to the links that came with the paste,
+    ///   where they are placed (`finish_link`), never to the package's other links;
+    /// - per package, the package keeps its own: its priority, its auto-extract switch
+    ///   (which always has a value) and its folder (the same by how it was found);
+    /// - its archive password is filled in when it has none. One it already has is kept,
+    ///   since a package holds one password and has no list of further ones to try; the
+    ///   user is then told, once per paste and package and without naming a password,
+    ///   that the one typed was not taken.
+    fn apply_paste_choices(&mut self, package: PackageId, placement: &Placement, paste: Option<u64>) {
+        let Some(typed) = placement.archive_password.as_deref().filter(|p| !p.is_empty()) else { return };
+        let Some(p) = self.model.package_mut(package) else { return };
+        match p.archive_password.as_deref().filter(|own| !own.is_empty()) {
+            None => {
+                p.archive_password = Some(typed.to_string());
+                self.touch_package(package);
+            }
+            Some(own) if own == typed => {}
+            Some(_) => {
+                let name = p.name.clone();
+                let first_time = paste
+                    .and_then(|id| self.grabber.intakes.get_mut(&id))
+                    .is_none_or(|open| open.told_password_kept.insert(package));
+                if first_time {
+                    self.grabber.notes.push(format!(
+                        "The package \"{name}\" already has an archive password. It was kept; the one entered \
+                         with the new links was not applied. Change it in the package's properties if needed."
+                    ));
+                }
+            }
+        }
     }
 
     /// Check reports: the facts go to the links, which are then filtered and packaged.
@@ -410,7 +460,7 @@ impl Actor {
         if let Some(intake) = intake.filter(|_| !moved_by_user) {
             let date = LocalDate::of_unix(link.added_at);
             let placement = place(link, &source, &intake.overrides, &self.settings, date);
-            let target = self.target_package(intake.home, &placement, grouper);
+            let target = self.target_package(intake.home, &placement, paste, grouper);
             self.move_within_grabber(id, target, grouper);
             if let Some(link) = self.model.link_mut(id) {
                 link.enabled = placement.enabled;
@@ -495,6 +545,9 @@ impl Actor {
     /// checked is confirmed and the engine started; then the scheduler runs.
     pub(super) fn after_grabber_change(&mut self, auto_add: Vec<LinkId>) {
         self.grabber.forget_finished();
+        for text in std::mem::take(&mut self.grabber.notes) {
+            self.emit(EngineEvent::Notice(Notice::Warning { text }));
+        }
         if !auto_add.is_empty() {
             self.move_to_downloads(auto_add, Arrival::AutoAdd);
         }
@@ -515,7 +568,8 @@ impl Actor {
             return;
         }
         self.move_to_downloads(links, Arrival::Confirmed);
-        self.start();
+        // Not `start`: that would also queue every link the user stopped by hand.
+        self.run_for_arrivals();
     }
 }
 

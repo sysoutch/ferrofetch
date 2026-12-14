@@ -766,8 +766,14 @@ impl Actor {
     pub(super) fn cancel_run(&mut self, id: LinkId, intent: Intent) -> bool {
         match self.running.get_mut(&id) {
             Some(r) => {
-                // A stronger reason wins: once discarded, a later stop must not revive it.
-                if r.intent != Some(Intent::Discard) {
+                // A stronger reason wins: once discarded, a later stop must not revive
+                // it, and a hand stop is not turned into a requeue by what comes after.
+                let keeps = match r.intent {
+                    Some(Intent::Discard) => true,
+                    Some(Intent::Stop) => intent == Intent::Requeue,
+                    Some(Intent::Requeue) | None => false,
+                };
+                if !keeps {
                     r.intent = Some(intent);
                 }
                 r.cancel.cancel();

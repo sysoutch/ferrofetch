@@ -70,8 +70,10 @@ impl Actor {
             }
             self.exists_answer.remove(&id);
             // The transfer writes to the old place; it continues from the moved `.part`.
+            // A link stopped by hand whose transfer is still ending stays stopped:
+            // moving files never changes whether a link is stopped.
             if self.cancel_run(id, Intent::Requeue) {
-                self.set_state(id, LinkState::Queued);
+                self.set_state_after_cancel(id, LinkState::Queued);
             }
             if let Some(r) = self.running.get(&id) {
                 ends.push(r.ended.clone());
