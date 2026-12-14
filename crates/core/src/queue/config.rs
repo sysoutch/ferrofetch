@@ -52,22 +52,26 @@ impl Actor {
         Ok(())
     }
 
-    pub(super) async fn set_login(&mut self, host: String, user: String, password: String) {
-        self.change_logins(move |s, secrets| set_login(s, secrets, &host, &user, &password)).await;
+    /// An error (naming the entry, never the password) when the credential store refuses
+    /// the password; the settings are then unchanged.
+    pub(super) async fn set_login(&mut self, host: String, user: String, password: String) -> Result<(), EngineError> {
+        self.change_logins(move |s, secrets| set_login(s, secrets, &host, &user, &password)).await
     }
 
-    pub(super) async fn remove_login(&mut self, host: String) {
-        self.change_logins(move |s, secrets| remove_login(s, secrets, &host)).await;
+    /// An error when the credential store refuses the delete; the settings are then unchanged.
+    pub(super) async fn remove_login(&mut self, host: String) -> Result<(), EngineError> {
+        self.change_logins(move |s, secrets| remove_login(s, secrets, &host)).await
     }
 
     /// Runs a login change against a copy of the settings off the runtime (the credential
-    /// store may block); only a change that worked replaces the settings.
+    /// store may block); only a change that worked replaces the settings. A failure is the
+    /// caller's to report: it changed nothing.
     async fn change_logins(
         &mut self,
         change: impl FnOnce(&mut Settings, &dyn crate::storage::SecretStore) -> crate::storage::Result<()>
             + Send
             + 'static,
-    ) {
+    ) -> Result<(), EngineError> {
         let mut settings = (*self.settings).clone();
         let secrets = self.secrets.clone();
         let result = tokio::task::spawn_blocking(move || {
@@ -80,33 +84,35 @@ impl Actor {
                 self.settings = Arc::new(settings);
                 self.save_settings_file().await;
                 self.emit(EngineEvent::SettingsChanged((*self.settings).clone()));
+                Ok(())
             }
-            Ok(Err(e)) => self.warn(e.to_string()),
-            Err(e) => self.warn(format!("The login could not be changed: {e}")),
+            // The store's error names the entry (the host), never the password.
+            Ok(Err(e)) => Err(EngineError(format!("The login could not be changed: {e}"))),
+            Err(e) => Err(EngineError(format!("The login could not be changed: {e}"))),
         }
     }
 
     /// Stores or deletes a proxy's password off the runtime (the credential store may
     /// block), then sets the proxies up again so the next transfer uses it. The key is
-    /// the proxy's address as the clients look it up (`proxy_key` of the trimmed host).
-    pub(super) async fn set_proxy_password(&mut self, host: String, port: u16, password: Option<String>) {
+    /// the proxy's address as the clients look it up (`proxy_key`). A refused write or
+    /// delete is an error for the caller, naming the entry, never the password.
+    pub(super) async fn set_proxy_password(&mut self, host: String, port: u16, password: Option<String>) -> Result<(), EngineError> {
         let (clients, secrets) = (self.clients.clone(), self.secrets.clone());
         let connection = self.settings.connection.clone();
         let result = tokio::task::spawn_blocking(move || {
-            let key = proxy_key(host.trim(), port);
+            let key = proxy_key(&host, port);
             let stored = match &password {
                 Some(password) => secrets.set(&key, password),
                 None => secrets.delete(&key),
             };
-            // The store's error names the entry (host and port), never the password.
             stored.map_err(|e| e.to_string())?;
             clients.replace(&connection, secrets.as_ref())
         })
         .await;
         match result {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => self.warn(format!("The proxy password could not be changed: {e}")),
-            Err(e) => self.warn(format!("The proxy password could not be changed: {e}")),
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(EngineError(format!("The proxy password could not be changed: {e}"))),
+            Err(e) => Err(EngineError(format!("The proxy password could not be changed: {e}"))),
         }
     }
 

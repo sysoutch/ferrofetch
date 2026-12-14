@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Mutex;
 
-use ferrofetch_shared::{LoginHost, Settings};
+use ferrofetch_shared::{proxy_address, LoginHost, Settings};
 
 use super::{Result, StorageError};
 
@@ -82,9 +82,15 @@ impl SecretStore for MemorySecrets {
     }
 }
 
-/// Key for a proxy's password.
+/// Key for a proxy's password: its address as the settings pages compute it too
+/// (`ferrofetch_shared::proxy_address`: trimmed host in lower case, and port), so a
+/// password the pages decide to delete is the one the clients read.
 pub fn proxy_key(host: &str, port: u16) -> String {
-    format!("{PROXY_KEY_PREFIX}{host}:{port}")
+    match proxy_address(host, port) {
+        Some(address) => format!("{PROXY_KEY_PREFIX}{address}"),
+        // No host, no proxy: never read, but the key stays well-formed.
+        None => format!("{PROXY_KEY_PREFIX}:{port}"),
+    }
 }
 
 fn login_key(host: &str) -> String {

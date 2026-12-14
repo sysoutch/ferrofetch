@@ -257,19 +257,24 @@ impl Engine {
             .unwrap_or_else(|| Err(EngineError("The engine has shut down.".into())))
     }
 
-    pub async fn set_login(&self, host: String, user: String, password: String) {
-        self.call(|reply| Command::SetLogin { host, user, password, reply }).await
+    /// Stores the login for `host`; a credential store that refuses the password is an
+    /// error (naming the entry, never the password) and nothing changes.
+    pub async fn set_login(&self, host: String, user: String, password: String) -> Result<()> {
+        self.ask(|reply| Command::SetLogin { host, user, password, reply }).await.unwrap_or_else(shut_down)
     }
 
-    pub async fn remove_login(&self, host: String) {
-        self.call(|r| Command::RemoveLogin(host, r)).await
+    /// Removes the login for `host` and its stored password; an error when the credential
+    /// store refuses the delete, and then nothing changes.
+    pub async fn remove_login(&self, host: String) -> Result<()> {
+        self.ask(|r| Command::RemoveLogin(host, r)).await.unwrap_or_else(shut_down)
     }
 
     /// Keeps the password of the proxy at `host:port` in the credential store (`None`
     /// deletes it); the proxies are set up again, so transfers started from now on use
     /// it. The settings do not change: a password is never part of them.
-    pub async fn set_proxy_password(&self, host: String, port: u16, password: Option<String>) {
-        self.call(|reply| Command::SetProxyPassword { host, port, password, reply }).await
+    /// An error when the credential store refuses the write or the delete.
+    pub async fn set_proxy_password(&self, host: String, port: u16, password: Option<String>) -> Result<()> {
+        self.ask(|reply| Command::SetProxyPassword { host, port, password, reply }).await.unwrap_or_else(shut_down)
     }
 
     /// Unpacks the archives of the selected packages (and of the packages of selected
@@ -325,6 +330,11 @@ impl Engine {
     async fn call(&self, make: impl FnOnce(Reply) -> Command) {
         let _ = self.ask(make).await;
     }
+}
+
+/// The answer of a call made after the engine has shut down.
+fn shut_down() -> Result<()> {
+    Err(EngineError("The engine has shut down.".into()))
 }
 
 fn storage(e: crate::storage::StorageError) -> EngineError {

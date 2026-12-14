@@ -1067,7 +1067,7 @@ async fn stored_login_is_used() {
     let snap = h.until("refused", |s| s.run_state == RunState::Stopped).await;
     assert!(matches!(state_of(&snap, l[0].id), LinkState::Failed { reason } if reason.contains("401")));
 
-    h.engine.set_login("127.0.0.1".into(), creds.0.clone(), creds.1.clone()).await;
+    h.engine.set_login("127.0.0.1".into(), creds.0.clone(), creds.1.clone()).await.unwrap();
     let snap = h.engine.snapshot().await;
     assert!(snap.settings.login_hosts.iter().any(|x| x.host == "127.0.0.1" && x.username == "user"));
     let file = std::fs::read_to_string(h.data.path().join("engine").join("settings.json")).unwrap();
@@ -1079,7 +1079,7 @@ async fn stored_login_is_used() {
     h.until("finished", all_finished).await;
     assert_eq!(std::fs::read(h.target("private.bin")).unwrap(), pattern_bytes(9_000, 6));
 
-    h.engine.remove_login("127.0.0.1".into()).await;
+    h.engine.remove_login("127.0.0.1".into()).await.unwrap();
     assert!(h.engine.snapshot().await.settings.login_hosts.is_empty());
     let _ = &h.secrets;
 }
@@ -1101,9 +1101,9 @@ async fn the_settings_revision_counts_every_kind_of_change() {
     s.general.max_downloads = 7;
     engine.update_settings(s).await.unwrap();
     assert_eq!(engine.snapshot().await.settings.revision, 2);
-    engine.set_login("example.test".into(), "u".into(), "p".into()).await;
+    engine.set_login("example.test".into(), "u".into(), "p".into()).await.unwrap();
     assert_eq!(engine.snapshot().await.settings.revision, 3);
-    engine.remove_login("example.test".into()).await;
+    engine.remove_login("example.test".into()).await.unwrap();
     let last = engine.snapshot().await.settings;
     assert_eq!(last.revision, 4);
     let mut echoed = Vec::new();
@@ -1151,7 +1151,7 @@ async fn a_login_added_meanwhile_survives_an_older_save() {
     let h = harness().await;
     let mut stale = h.engine.snapshot().await.settings;
     stale.general.max_downloads = 6;
-    h.engine.set_login("example.test".into(), "alice".into(), "pw".into()).await;
+    h.engine.set_login("example.test".into(), "alice".into(), "pw".into()).await.unwrap();
     assert!(h.engine.update_settings(stale).await.is_err(), "built before the login was added");
     let mut rebased = h.engine.snapshot().await.settings;
     rebased.general.max_downloads = 6;
@@ -1166,7 +1166,7 @@ async fn a_login_added_meanwhile_survives_an_older_save() {
 #[tokio::test]
 async fn update_settings_leaves_the_login_list_alone() {
     let h = harness().await;
-    h.engine.set_login("example.test".into(), "alice".into(), "pw".into()).await;
+    h.engine.set_login("example.test".into(), "alice".into(), "pw".into()).await.unwrap();
     let mut s = h.engine.snapshot().await.settings;
     s.login_hosts.clear();
     s.login_hosts.push(LoginHost { host: "other.test".into(), username: "mallory".into() });
@@ -2400,7 +2400,7 @@ async fn a_link_disabled_while_running_that_still_finishes_does_not_announce_aga
     // The engine waits inside the login change, with the disable queued behind it, until
     // slow's file is complete. The transfer's report is then queued behind the disable.
     let slow_file = h.target("slow.bin");
-    tokio::join!(
+    let (login, (), ()) = tokio::join!(
         h.engine.set_login("example.invalid".into(), "user".into(), "password".into()),
         h.engine.set_enabled(links(&[&l[1]]), false),
         async {
@@ -2408,6 +2408,7 @@ async fn a_link_disabled_while_running_that_still_finishes_does_not_announce_aga
             gate.open();
         },
     );
+    login.unwrap();
     // The disable answers only after the transfer has ended; its report is handled once
     // the link shows what it said.
     let snap = h.until("slow's report", |s| state_of(s, l[1].id) == LinkState::Finished).await;

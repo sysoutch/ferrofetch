@@ -368,16 +368,19 @@ impl Actor {
                 let _ = reply.send(result);
             }
             Command::SetLogin { host, user, password, reply } => {
-                self.set_login(host, user, password).await;
-                self.reply(reply);
+                let result = self.set_login(host, user, password).await;
+                self.publish();
+                let _ = reply.send(result);
             }
             Command::RemoveLogin(host, reply) => {
-                self.remove_login(host).await;
-                self.reply(reply);
+                let result = self.remove_login(host).await;
+                self.publish();
+                let _ = reply.send(result);
             }
             Command::SetProxyPassword { host, port, password, reply } => {
-                self.set_proxy_password(host, port, password).await;
-                self.reply(reply);
+                let result = self.set_proxy_password(host, port, password).await;
+                self.publish();
+                let _ = reply.send(result);
             }
             Command::AnswerPrompt(id, answer, reply) => {
                 self.answer_prompt(id, answer);
