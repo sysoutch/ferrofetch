@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use ferrofetch_shared::{
     EngineEvent, ExtractState, ExtractTarget, LinkId, LinkState, ListKind, MoveTarget, Notice, PackageId,
-    PromptAnswer, PromptKind, Selection, UserPrompt,
+    PromptAnswer, PromptKind, RemoveMode, Selection, UserPrompt,
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -29,6 +29,7 @@ use super::actor::Actor;
 use super::holds::Touch;
 use super::{Command, Internal, Msg};
 use crate::constants::{EXTRACT_PARALLEL, PROGRESS_INTERVAL_MS, UNSAFE_NAMES_SHOWN};
+use crate::transfer::sanitize_file_name;
 use crate::extract::{
     detect_archives, extract, output_name, password_candidates, safe_join, ArchiveSet, ExtractError, ExtractOutcome,
 };
@@ -49,6 +50,9 @@ pub(super) struct Extractions {
     running: Vec<Run>,
     /// Waiting for the user to give a password, by prompt id.
     asking: BTreeMap<u64, Job>,
+    /// Interrupted to let a command change the package's files; queued again once that
+    /// command is done, if the package is still complete.
+    yielded: Vec<Job>,
     next_run: u64,
 }
 
@@ -62,6 +66,28 @@ struct Job {
     /// The package was announced finished again while this job ran or waited: look once
     /// more afterwards, for archives that arrived meanwhile.
     again: bool,
+    /// First-volume names of the archives this job has finished with (unpacked or
+    /// failed): a plan made again after an interruption leaves them out.
+    tried: Vec<String>,
+    /// (archive file name, reason) for every archive that failed.
+    failures: Vec<(String, String)>,
+}
+
+impl Job {
+    fn new(package: PackageId, force: bool) -> Job {
+        Job { package, force, plan: None, again: false, tried: Vec::new(), failures: Vec::new() }
+    }
+
+    /// The current archive failed; the job goes on with the next.
+    fn fail_current(&mut self, reason: String) -> Option<String> {
+        let plan = self.plan.as_mut()?;
+        let archive = plan.archive_name();
+        plan.answer = None;
+        plan.next += 1;
+        self.tried.push(archive.clone());
+        self.failures.push((archive.clone(), reason));
+        Some(archive)
+    }
 }
 
 struct Plan {
@@ -70,10 +96,11 @@ struct Plan {
     weights: Vec<u64>,
     /// The set being worked on.
     next: usize,
+    /// The link whose file is each set's first volume: the record of an unpacked archive
+    /// goes to the package that link is in.
+    firsts: Vec<Option<LinkId>>,
     /// The user's answer to the password question about `sets[next]`.
     answer: Option<String>,
-    /// (archive file name, reason) for every archive that failed.
-    failures: Vec<(String, String)>,
 }
 
 impl Plan {
@@ -104,7 +131,7 @@ struct Run {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stop {
     /// A command waits to change the package's files; the package is held until the
-    /// job has stopped.
+    /// job has stopped, and the job goes on once the command is done.
     GiveWay,
     /// The engine shuts down.
     Shutdown,
@@ -165,7 +192,12 @@ impl Actor {
             job.again = true;
             return;
         }
-        x.queue.push_back(Job { package, force, plan: None, again: false });
+        if let Some(job) = x.yielded.iter_mut().find(|j| j.package == package) {
+            job.force |= force;
+            job.again = true;
+            return;
+        }
+        x.queue.push_back(Job::new(package, force));
         self.pump_extractions();
     }
 
@@ -176,11 +208,46 @@ impl Actor {
             return;
         }
         self.close_orphaned_questions();
+        self.resume_yielded();
         while self.extractions.running.len() < EXTRACT_PARALLEL {
             let free = self.extractions.queue.iter().position(|j| !self.package_busy(j.package));
             let Some(job) = free.and_then(|at| self.extractions.queue.remove(at)) else { break };
             self.begin_job(job);
         }
+    }
+
+    /// Jobs that gave way go back to the front of the queue once nothing touches their
+    /// package's files any more, if the package is still complete; an automatic one only
+    /// while extraction is still on for it. Otherwise they end: a package that is not
+    /// complete is looked at again when it completes.
+    fn resume_yielded(&mut self) {
+        for job in std::mem::take(&mut self.extractions.yielded) {
+            let package = job.package;
+            let Some(p) = self.model.package(package) else { continue };
+            if self.package_busy(package) || self.waits_on_package(package) {
+                self.extractions.yielded.push(job);
+                continue;
+            }
+            let wanted = job.force || (self.settings.extraction.enabled && p.auto_extract);
+            if wanted && self.package_complete(package) {
+                self.extractions.queue.push_front(job);
+            }
+        }
+    }
+
+    /// Every enabled link `Finished` or `Skipped`, at least one `Finished`, in Downloads:
+    /// what announces a package finished.
+    fn package_complete(&self, package: PackageId) -> bool {
+        let Some(p) = self.model.package(package) else { return false };
+        let mut any_finished = false;
+        for l in self.model.links_of(package).filter(|l| l.enabled) {
+            match l.state {
+                LinkState::Finished => any_finished = true,
+                LinkState::Skipped { .. } => {}
+                _ => return false,
+            }
+        }
+        p.list == ListKind::Downloads && any_finished
     }
 
     /// Whether the package's files are being moved or deleted right now.
@@ -228,19 +295,26 @@ impl Actor {
     /// unpacked unless the job is forced.
     fn plan(&self, job: &Job) -> Plan {
         let Some(p) = self.model.package(job.package) else {
-            return Plan { sets: Vec::new(), weights: Vec::new(), next: 0, answer: None, failures: Vec::new() };
+            return Plan { sets: Vec::new(), weights: Vec::new(), next: 0, firsts: Vec::new(), answer: None };
         };
         let folder = PathBuf::from(&p.save_to);
-        let finished: Vec<(PathBuf, u64)> = self
+        let finished: Vec<(PathBuf, u64, LinkId)> = self
             .model
             .links_of(job.package)
             .filter(|l| l.state == LinkState::Finished)
-            .map(|l| (folder.join(&l.name), l.size.unwrap_or(l.bytes_loaded)))
+            .map(|l| (folder.join(&l.name), l.size.unwrap_or(l.bytes_loaded), l.id))
             .collect();
-        let files: Vec<PathBuf> = finished.iter().map(|(f, _)| f.clone()).collect();
+        let files: Vec<PathBuf> = finished.iter().map(|(f, _, _)| f.clone()).collect();
         let sets: Vec<ArchiveSet> = detect_archives(&files)
             .into_iter()
-            .filter(|s| job.force || !p.extracted.contains(&file_name(&s.first)))
+            .filter(|s| {
+                let name = file_name(&s.first);
+                !job.tried.contains(&name) && (job.force || !p.extracted.contains(&name))
+            })
+            .collect();
+        let firsts = sets
+            .iter()
+            .map(|s| finished.iter().find(|(f, _, _)| *f == s.first).map(|(_, _, id)| *id))
             .collect();
         let weights = sets
             .iter()
@@ -248,12 +322,12 @@ impl Actor {
                 let bytes: u64 = s
                     .parts
                     .iter()
-                    .filter_map(|part| finished.iter().find(|(f, _)| f == part).map(|(_, size)| *size))
+                    .filter_map(|part| finished.iter().find(|(f, _, _)| f == part).map(|(_, size, _)| *size))
                     .sum();
                 bytes.max(MIN_WEIGHT)
             })
             .collect();
-        Plan { sets, weights, next: 0, answer: None, failures: Vec::new() }
+        Plan { sets, weights, next: 0, firsts, answer: None }
     }
 
     /// Unpacks the plan's current archive in a file job, or ends the job when none is left.
@@ -264,11 +338,10 @@ impl Actor {
             if self.model.package(job.package).is_none() || self.target_for(job.package, set).is_some() {
                 break;
             }
-            let archive = plan.archive_name();
             let reason = "The archive's name gives no usable folder name.".to_string();
-            plan.failures.push((archive.clone(), reason.clone()));
-            plan.next += 1;
-            self.archive_failed(job.package, &archive, &reason);
+            if let Some(archive) = job.fail_current(reason.clone()) {
+                self.archive_failed(job.package, &archive, &reason);
+            }
         }
         let Some(plan) = job.plan.as_ref() else { return };
         if plan.next >= plan.sets.len() {
@@ -352,18 +425,19 @@ impl Actor {
         let Run { mut job, stop, .. } = self.extractions.running.remove(at);
         let package = job.package;
         if let Some(stop) = stop {
-            // Its files are about to change, or the engine closes: back to idle, and
+            // Its files are about to change, or the engine closes: idle meanwhile, and
             // what was unpacked so far stays as it is. An archive that was unpacked in
             // full before the cancel arrived (its volumes may already be deleted) is
-            // still recorded, so it is not unpacked again by accident.
+            // still recorded, so it is not unpacked again.
             if report.result.is_ok() {
-                if let Some(archive) = job.plan.as_ref().map(Plan::archive_name) {
-                    self.record_unpacked(package, archive);
-                }
+                self.record_current(&mut job);
             }
             self.set_extract_state(package, ExtractState::Idle);
             if stop == Stop::GiveWay {
                 self.holds.release_package(package);
+                // The rest is planned again where the files are once the command is done.
+                job.plan = None;
+                self.extractions.yielded.push(job);
             }
             return self.schedule();
         }
@@ -375,7 +449,7 @@ impl Actor {
         let answer = plan.answer.take();
         match report.result {
             Ok(outcome) => {
-                self.record_unpacked(package, archive.clone());
+                self.record_current(&mut job);
                 if !outcome.skipped_unsafe.is_empty() {
                     let text = self.unsafe_warning(package, &archive, &outcome.skipped_unsafe);
                     self.emit(EngineEvent::Notice(Notice::Warning { text }));
@@ -385,9 +459,6 @@ impl Actor {
                 }
                 if let Some(answer) = answer.filter(|a| outcome.password_used.as_ref() == Some(a)) {
                     self.remember_password(answer).await;
-                }
-                if let Some(plan) = job.plan.as_mut() {
-                    plan.next += 1;
                 }
             }
             Err(ExtractError::NeedsPassword | ExtractError::WrongPassword) => {
@@ -402,10 +473,7 @@ impl Actor {
             Err(e) => {
                 let reason = e.to_string();
                 self.archive_failed(package, &archive, &reason);
-                if let Some(plan) = job.plan.as_mut() {
-                    plan.failures.push((archive, reason));
-                    plan.next += 1;
-                }
+                job.fail_current(reason);
             }
         }
         self.launch(job);
@@ -414,12 +482,11 @@ impl Actor {
 
     /// Every archive of the job has been tried: `Done` when all succeeded, else `Failed`.
     fn finish_job(&mut self, job: Job) {
-        let Some(plan) = job.plan.as_ref() else { return self.after_job(job) };
-        let state = match plan.failures.as_slice() {
+        let state = match job.failures.as_slice() {
             [] => ExtractState::Done,
             [(archive, reason)] => ExtractState::Failed { reason: format!("{archive}: {reason}") },
             [(archive, reason), ..] => ExtractState::Failed {
-                reason: format!("{} archives could not be unpacked; {archive}: {reason}", plan.failures.len()),
+                reason: format!("{} archives could not be unpacked; {archive}: {reason}", job.failures.len()),
             },
         };
         self.set_extract_state(job.package, state);
@@ -429,8 +496,21 @@ impl Actor {
     /// A job is over; if the package was announced again meanwhile, look once more.
     fn after_job(&mut self, job: Job) {
         if job.again && self.model.package(job.package).is_some() {
-            self.extractions.queue.push_back(Job { package: job.package, force: false, plan: None, again: false });
+            self.extractions.queue.push_back(Job::new(job.package, false));
         }
+    }
+
+    /// The current archive unpacked: recorded in the package that holds its first
+    /// volume's link now (links can move while a job runs), and done for this job.
+    fn record_current(&mut self, job: &mut Job) {
+        let Some(plan) = job.plan.as_mut() else { return };
+        let archive = plan.archive_name();
+        let owner = plan.firsts[plan.next]
+            .and_then(|l| self.model.link(l))
+            .map_or(job.package, |l| l.package_id);
+        plan.next += 1;
+        job.tried.push(archive.clone());
+        self.record_unpacked(owner, archive);
     }
 
     /// Adds `archive` (its first volume's file name) to the package's unpacked archives.
@@ -486,15 +566,15 @@ impl Actor {
     pub(super) fn answer_archive_prompt(&mut self, id: u64, answer: PromptAnswer) -> Option<PromptAnswer> {
         let Some(mut job) = self.extractions.asking.remove(&id) else { return Some(answer) };
         let package = job.package;
-        if let Some(plan) = job.plan.as_mut() {
-            match answer {
-                PromptAnswer::Password(password) => plan.answer = Some(password),
-                _ => {
-                    let archive = plan.archive_name();
-                    let reason = "A password is needed and none was given.".to_string();
-                    plan.failures.push((archive.clone(), reason.clone()));
-                    plan.answer = None;
-                    plan.next += 1;
+        match answer {
+            PromptAnswer::Password(password) => {
+                if let Some(plan) = job.plan.as_mut() {
+                    plan.answer = Some(password);
+                }
+            }
+            _ => {
+                let reason = "A password is needed and none was given.".to_string();
+                if let Some(archive) = job.fail_current(reason.clone()) {
                     self.archive_failed(package, &archive, &reason);
                 }
             }
@@ -521,55 +601,79 @@ impl Actor {
 
     // ------------------------------------------------------------ giving way
 
-    /// Before `cmd` runs (or waits): if it changes or deletes files of packages being
-    /// unpacked, their extraction is cancelled and the package held until it has
-    /// stopped, so the command waits for that; their password questions are withdrawn.
-    /// A package removed as a whole also leaves the queue.
+    /// Before `cmd` runs (or waits): if it is about to change or delete files of packages
+    /// being unpacked (removal with files, reset, a move of files to another folder or
+    /// name), their extraction is cancelled and the package held until it has stopped, so
+    /// the command waits for that; their password questions are withdrawn. Both go on
+    /// once the command is done (see `resume_yielded`). A package removed as a whole
+    /// leaves the queue. Nothing else interrupts an extraction.
     pub(super) fn yield_extractions(&mut self, cmd: &Command) {
         let m = &self.model;
-        let packages_of = |links: Vec<LinkId>| -> Vec<PackageId> {
-            let mut out: Vec<PackageId> = links.iter().filter_map(|l| m.link(*l)).map(|l| l.package_id).collect();
-            out.sort();
-            out.dedup();
-            out
-        };
-        let (packages, removed): (Vec<PackageId>, Vec<PackageId>) = match cmd {
-            Command::Remove(sel, ..) => {
+        let package_of = |l: LinkId| m.link(l).map(|l| l.package_id);
+        let folder_of = |p: PackageId| m.package(p).map(|p| p.save_to.clone());
+        let mut packages: Vec<PackageId> = Vec::new();
+        match cmd {
+            Command::Remove(sel, mode, _) => {
                 let links = m.expand(sel);
-                let mut packages = packages_of(links.clone());
-                packages.extend(m.selected_packages(&sel.packages));
-                packages.sort();
-                packages.dedup();
-                let whole = packages
+                let mut touched: Vec<PackageId> = links.iter().filter_map(|l| package_of(*l)).collect();
+                touched.extend(m.selected_packages(&sel.packages));
+                let whole: Vec<PackageId> = touched
                     .iter()
                     .copied()
                     .filter(|p| sel.packages.contains(p) || m.links_of(*p).all(|l| links.contains(&l.id)))
                     .collect();
-                (packages, whole)
+                self.extractions.queue.retain(|j| !whole.contains(&j.package));
+                if *mode == RemoveMode::WithFiles {
+                    packages = touched;
+                }
             }
-            Command::Reset(sel, _) => (packages_of(m.expand(sel)), Vec::new()),
+            Command::Reset(sel, _) => packages = m.expand(sel).into_iter().filter_map(package_of).collect(),
             Command::UpdatePackage(patch, _) => {
-                let moves = match (&patch.save_to, m.package(patch.id)) {
-                    (Some(to), Some(p)) => *to != p.save_to,
+                if patch.save_to.as_ref().is_some_and(|to| folder_of(patch.id).is_some_and(|f| f != *to)) {
+                    packages.push(patch.id);
+                }
+            }
+            Command::UpdateLink(patch, _) => {
+                let renames = match (&patch.name, m.link(patch.id)) {
+                    (Some(name), Some(l)) => sanitize_file_name(name) != l.name,
                     _ => false,
                 };
-                (if moves { vec![patch.id] } else { Vec::new() }, Vec::new())
+                if renames {
+                    packages.extend(package_of(patch.id));
+                }
             }
-            Command::UpdateLink(patch, _) if patch.name.is_some() => (packages_of(vec![patch.id]), Vec::new()),
             Command::Move(sel, MoveTarget::IntoPackage { package, .. }, _) => {
-                let mut packages = packages_of(m.expand(sel));
-                packages.push(*package);
-                (packages, Vec::new())
+                // Files move only for links whose folder differs from the target's.
+                let target_folder = folder_of(*package);
+                for l in m.expand(sel) {
+                    if let Some(source) = package_of(l).filter(|s| s != package) {
+                        if folder_of(source) != target_folder {
+                            packages.extend([source, *package]);
+                        }
+                    }
+                }
             }
-            Command::Merge(sel, ..) => (m.selected_packages(&sel.packages), Vec::new()),
+            Command::Merge(sel, ..) => {
+                // Everything moves into the first package; files only from other folders.
+                let selected = m.selected_packages(&sel.packages);
+                if let Some((&first, rest)) = selected.split_first() {
+                    for &other in rest {
+                        if folder_of(other) != folder_of(first) && m.links_of(other).next().is_some() {
+                            packages.extend([other, first]);
+                        }
+                    }
+                }
+            }
             _ => return,
-        };
+        }
+        packages.sort();
+        packages.dedup();
         for package in packages {
-            self.give_way(package, removed.contains(&package));
+            self.give_way(package);
         }
     }
 
-    fn give_way(&mut self, package: PackageId, removed: bool) {
+    fn give_way(&mut self, package: PackageId) {
         let mut hold = false;
         for run in self.extractions.running.iter_mut().filter(|r| r.job.package == package) {
             // Also one cancelled for the shutdown: a command run during the shutdown
@@ -586,12 +690,13 @@ impl Actor {
         let asked: Vec<u64> =
             self.extractions.asking.iter().filter(|(_, j)| j.package == package).map(|(id, _)| *id).collect();
         for id in asked {
-            self.extractions.asking.remove(&id);
+            if let Some(mut job) = self.extractions.asking.remove(&id) {
+                // Asked again, about the files where they are then.
+                job.plan = None;
+                self.extractions.yielded.push(job);
+            }
             self.set_extract_state(package, ExtractState::Idle);
             self.emit(EngineEvent::PromptClosed(id));
-        }
-        if removed {
-            self.extractions.queue.retain(|j| j.package != package);
         }
     }
 
@@ -599,6 +704,7 @@ impl Actor {
     /// are cancelled; their reports (read by the shutdown loop) leave the packages idle.
     pub(super) fn stop_extractions(&mut self) {
         self.extractions.queue.clear();
+        self.extractions.yielded.clear();
         for run in &mut self.extractions.running {
             // A job already giving way keeps that reason, so its hold is released.
             run.stop.get_or_insert(Stop::Shutdown);
@@ -668,8 +774,8 @@ mod tests {
             sets: vec![set; weights.len()],
             weights: weights.to_vec(),
             next,
+            firsts: vec![None; weights.len()],
             answer: None,
-            failures: Vec::new(),
         }
     }
 

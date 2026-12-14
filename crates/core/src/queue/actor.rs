@@ -283,6 +283,11 @@ impl Actor {
         }
     }
 
+    /// Whether a command waiting for file work touches `package`.
+    pub(super) fn waits_on_package(&self, package: PackageId) -> bool {
+        self.parked.iter().any(|(t, _)| t.packages.contains(&package))
+    }
+
     /// Runs the waiting commands that are free now, in the order they came.
     async fn unpark(&mut self) {
         if self.parked.is_empty() {
@@ -444,6 +449,9 @@ impl Actor {
     /// batch as the change that caused it.
     pub(super) fn publish(&mut self) {
         self.judge_affected();
+        // A command that ran without a `schedule` can have freed a package whose
+        // extraction gave way to it.
+        self.pump_extractions();
         self.publish_feed();
         if self.dirty.urgent {
             self.save_now();

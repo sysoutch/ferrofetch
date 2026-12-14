@@ -578,7 +578,8 @@ async fn dotted_output_names_are_cleaned_and_stay_inside() {
         let before = names_in(&parent);
         let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
         assert!(outcome.skipped_unsafe.is_empty(), "{names:?}: {:?}", outcome.skipped_unsafe);
-        let expected = if names.len() == 2 { body.clone() } else if names[0].ends_with(".gz") { body.clone() } else { body[..3].to_vec() };
+        // A lone first piece holds only its own three bytes.
+        let expected = if names == ["x..001"] { body[..3].to_vec() } else { body.clone() };
         assert_eq!(tree(&d.out), vec![(written.to_string(), expected)], "{names:?}");
         assert_eq!(new_names(&parent, &before), vec!["out".to_string()], "{names:?}: nothing beside the target");
     }
@@ -1547,6 +1548,14 @@ mod engine {
         assert!(!h.target("huge.bin").exists());
         no_temp_files(&h.downloads);
         assert!(!h.target("c.zip").exists(), "the reset deleted the archive");
+        // Not complete any more, so not resumed: the engine is stopped (everything had
+        // finished), the part waits to be downloaded again.
+        assert_eq!(snap.links.iter().find(|x| x.id == l[0].id).unwrap().state, LinkState::Queued);
+        // Once it has, the package unpacks again.
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        extracting_then_done(&mut rx, &p).await;
+        assert_eq!(std::fs::read(h.target("huge.bin")).unwrap(), data(EXTRACT_BLOCK * 4, 6));
     }
 
     #[tokio::test]
@@ -1575,12 +1584,82 @@ mod engine {
             auto_extract: None,
         };
         h.engine.update_package(patch).await;
-        let snap = h.engine.snapshot().await;
-        assert_eq!(state(&snap, &p), ExtractState::Idle);
         assert!(elsewhere.join("c.zip").exists(), "moved once the extraction stopped");
         assert!(!h.target("c.zip").exists());
         assert!(!h.target("huge.bin").exists());
         no_temp_files(&h.downloads);
+        // Then it picks up again, in the new folder.
+        let snap = h.until("done", |s| ended(s, &p)).await;
+        assert_eq!(state(&snap, &p), ExtractState::Done);
+        assert_eq!(std::fs::read(elsewhere.join("huge.bin")).unwrap(), data(EXTRACT_BLOCK * 4, 6));
+        assert_eq!(package(&snap, &p).extracted, vec!["c.zip".to_string()]);
+        no_temp_files(&elsewhere);
+    }
+
+    fn move_to(p: &PackageInfo, folder: &Path) -> PackagePatch {
+        PackagePatch {
+            id: p.id,
+            name: None,
+            save_to: Some(folder.display().to_string()),
+            comment: None,
+            archive_password: None,
+            auto_extract: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_forced_run_that_gave_way_resumes_forced() {
+        let mut h = harness().await;
+        let urls = vec![h.serve("c.zip", zip_bytes(&big(), None))];
+        let (p, _) = h.add("pack", &urls, None, Some(false)).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        wait_for(&mut rx, |e| matches!(e, EngineEvent::Notice(Notice::PackageFinished { .. }))).await;
+        let hold = fault::hold_after_first_block(&h.target("c.zip"));
+        h.engine.extract_now(pkgs(&[&p])).await;
+        reached(&hold).await;
+        let elsewhere = h.data.path().join("elsewhere");
+        h.engine.update_package(move_to(&p, &elsewhere)).await;
+        // Auto-extract is off for this package: only the forced run's own resumption
+        // can finish it.
+        let snap = h.until("done", |s| ended(s, &p)).await;
+        assert_eq!(state(&snap, &p), ExtractState::Done);
+        assert!(elsewhere.join("huge.bin").exists());
+    }
+
+    #[tokio::test]
+    async fn a_list_only_removal_of_an_unrelated_link_does_not_interrupt() {
+        let mut h = harness().await;
+        let hold = fault::hold_after_first_block(&h.target("c.zip"));
+        let urls = vec![h.serve("c.zip", zip_bytes(&big(), None)), h.serve("note.txt", b"note".to_vec())];
+        let (p, l) = h.add("pack", &urls, None, None).await;
+        h.engine.start().await;
+        reached(&hold).await;
+        h.engine.remove(links(&[&l[1]]), RemoveMode::ListOnly).await;
+        assert!(matches!(state(&h.engine.snapshot().await, &p), ExtractState::Extracting { .. }));
+        drop(hold);
+        let snap = h.until("done", |s| ended(s, &p)).await;
+        assert_eq!(state(&snap, &p), ExtractState::Done);
+        assert_eq!(std::fs::read(h.target("huge.bin")).unwrap(), data(EXTRACT_BLOCK * 4, 6));
+    }
+
+    #[tokio::test]
+    async fn a_package_asking_for_a_password_that_gives_way_asks_again_afterwards() {
+        let mut h = harness().await;
+        let urls = vec![h.serve("s.zip", zip_bytes(&small(), Some("secret")))];
+        let (p, _) = h.add("pack", &urls, None, None).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        let first = next_prompt(&mut rx).await;
+        let elsewhere = h.data.path().join("elsewhere");
+        h.engine.update_package(move_to(&p, &elsewhere)).await;
+        wait_for(&mut rx, |e| *e == EngineEvent::PromptClosed(first.id)).await;
+        let second = next_prompt(&mut rx).await;
+        assert!(second.id > first.id);
+        h.engine.answer_prompt(second.id, PromptAnswer::Password("secret".into())).await;
+        let snap = h.until("done", |s| ended(s, &p)).await;
+        assert_eq!(state(&snap, &p), ExtractState::Done);
+        assert_eq!(std::fs::read(elsewhere.join("inside/one.txt")).unwrap(), b"one");
     }
 
     #[tokio::test]
