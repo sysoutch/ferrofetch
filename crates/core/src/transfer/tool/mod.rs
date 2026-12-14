@@ -89,7 +89,14 @@ async fn run(
     let mut tail = VecDeque::with_capacity(TOOL_STDERR_LINES);
     let mut deadline = Instant::now() + stall;
     let mut output_open = true;
+    // The tool's exit code once it has exited. The rest of its output is still read
+    // after that: it may come after the exit, and ending what the tool left behind
+    // closes the streams a left-behind process would otherwise hold open.
+    let mut exit = None;
     let exit = loop {
+        if let (Some(code), false) = (exit, output_open) {
+            break code;
+        }
         tokio::select! {
             _ = cancel.cancelled() => {
                 child.kill_tree().await;
@@ -115,12 +122,11 @@ async fn run(
                     }
                     tail.push_back(line);
                 }
-                // Both streams closed: the tool is ending. A process it started and left
-                // running keeps the wait open until the stall ends it.
                 None => output_open = false,
             },
-            exit = child.wait(), if !output_open => {
-                break exit.map_err(|e| TransferError::Internal(format!("waiting for the tool failed: {e}")))?;
+            // Also ends whatever the tool left running.
+            code = child.wait(), if exit.is_none() => {
+                exit = Some(code.map_err(|e| TransferError::Internal(format!("waiting for the tool failed: {e}")))?);
             }
         }
     };

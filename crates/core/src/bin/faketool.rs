@@ -6,7 +6,8 @@
 //! URL paths: `/watch/<id>`, `/list/<n>`, `/evil`, `/dash`, `/live` describe videos and
 //! playlists; `/gone` fails, `/garbage` prints no JSON, `/hang` never ends.
 //! Query parameters (download): `size`, `steps`, `step_ms`, `fail=403`, `exit_at=<bytes>`,
-//! `hang=1`, `child=1`, and `log=<path>` (also for queries), which records every call.
+//! `hang=1`, `child=1` (with `beat_dir=<dir>` for where its heartbeat goes, the `-P`
+//! folder otherwise), and `log=<path>` (also for queries), which records every call.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -374,7 +375,10 @@ impl Download {
             );
         }
         if url.query.get("child").map(String::as_str) == Some("1") {
-            start_child(&self.dir);
+            // A run that succeeds removes its work folder; a heartbeat kept elsewhere
+            // still shows whether the child outlived it.
+            let beat_dir = url.query.get("beat_dir").map(PathBuf::from);
+            start_child(beat_dir.as_deref().unwrap_or(&self.dir));
         }
         if merge {
             let parts = [

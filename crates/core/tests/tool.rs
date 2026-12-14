@@ -21,6 +21,11 @@ const WAIT: Duration = Duration::from_secs(15);
 const ENDS_WITHIN: Duration = Duration::from_secs(2);
 /// After the tool was ended, its heartbeat child's file is looked at this long apart.
 const HEARTBEAT_CHECKS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(600)];
+/// A stall long enough that a run ending by it is plainly told apart from one that ends
+/// on its own.
+const LONG_STALL: Duration = Duration::from_secs(30);
+/// Generous bound for a whole short download, start to finish.
+const SHORT_RUN: Duration = Duration::from_secs(5);
 const LINK: LinkId = LinkId(1);
 const LINK_NAME: &str = "Clip a.mp4";
 
@@ -78,12 +83,14 @@ fn setup() -> Setup {
 fn url(query: &str, log: Option<&Path>) -> String {
     let mut url = format!("http://h.test/watch/a?{query}");
     if let Some(log) = log {
-        url.push_str(&format!(
-            "&log={}",
-            utf8_percent_encode(&log.to_string_lossy(), NON_ALPHANUMERIC)
-        ));
+        url.push_str(&format!("&log={}", encoded(log)));
     }
     url
+}
+
+/// `path` as a query value.
+fn encoded(path: &Path) -> String {
+    utf8_percent_encode(&path.to_string_lossy(), NON_ALPHANUMERIC).to_string()
 }
 
 #[derive(Default)]
@@ -289,6 +296,36 @@ async fn the_tools_error_is_the_failure() {
         Err(TransferError::Host("[fake] gone: Video unavailable".into()))
     );
     assert_eq!(sink.connections.lock().unwrap().last(), Some(&0));
+}
+
+#[tokio::test]
+async fn a_process_the_tool_leaves_behind_is_ended_when_it_finishes() {
+    let s = setup();
+    let sink = Arc::new(RecordingSink::default());
+    let started = Instant::now();
+    let got = run_tool(
+        &cmd(
+            &s.work,
+            &format!(
+                "{}&beat_dir={}",
+                url("size=1000&child=1", None),
+                encoded(&s.folder)
+            ),
+        ),
+        &s.target,
+        sink,
+        CancellationToken::new(),
+        LONG_STALL,
+    )
+    .await;
+    assert!(
+        started.elapsed() < SHORT_RUN,
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(got, Ok(s.target.clone()));
+    assert!(!s.work.exists());
+    assert_heartbeat_stopped(&s.folder).await;
 }
 
 #[tokio::test]

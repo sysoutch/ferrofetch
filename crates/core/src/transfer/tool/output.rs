@@ -99,6 +99,11 @@ mod tests {
         assert_eq!(final_name("Clip a.mp4", "media.mp4"), "Clip a.mp4");
         assert_eq!(final_name("Clip a.en.vtt", "media.en.vtt"), "Clip a.en.vtt");
         assert_eq!(final_name("Clip", "media.mkv"), "Clip.mkv");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_work_folder_and_final_path_stay_in_the_package_folder() {
         assert_eq!(
             final_path(Path::new("C:\\dl\\p\\..\\..\\evil.mp4"), "media.mp4"),
             None
@@ -106,6 +111,16 @@ mod tests {
         assert_eq!(
             tool_work_dir(Path::new("C:\\dl\\p\\Clip a.mp4"), LinkId(7)),
             Path::new("C:\\dl\\p\\.ferrofetch-tool-7")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_work_folder_and_final_path_stay_in_the_package_folder() {
+        assert_eq!(final_path(Path::new("/dl/p/../../evil.mp4"), "media.mp4"), None);
+        assert_eq!(
+            tool_work_dir(Path::new("/dl/p/Clip a.mp4"), LinkId(7)),
+            Path::new("/dl/p/.ferrofetch-tool-7")
         );
     }
 }

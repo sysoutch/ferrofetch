@@ -69,15 +69,19 @@ impl TreeChild {
         (stdout, stderr)
     }
 
-    /// Waits until the tool and every process it started have ended; the tool's exit
-    /// code, or `None` when it was ended by a signal.
+    /// Waits until the tool itself exits; the tool's exit code, or `None` when it was
+    /// ended by a signal. Whatever it started and left running is then ended, not waited
+    /// for: nothing would ever end it otherwise, and the link would wait on it.
     pub async fn wait(&mut self) -> std::io::Result<Option<i32>> {
-        let status = self.child.wait().await?;
-        self.ended = true;
+        // The wrappers wrap the process once (the job object or the process group around
+        // it), so one level in is the tool's own process. Its wait is cancel safe.
+        let status = self.child.inner_mut().wait().await?;
+        self.kill_tree().await;
         Ok(status.code())
     }
 
-    /// Ends the tool and every process it started, and waits for them to be gone.
+    /// Ends the tool and every process it started (the job object on Windows, the
+    /// process group on Unix), and waits for them to be gone.
     pub async fn kill_tree(&mut self) {
         if self.ended {
             return;
