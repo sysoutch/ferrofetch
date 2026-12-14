@@ -118,6 +118,7 @@ fn IntakeControls() -> impl IntoView {
             <button
                 type="button"
                 class="tool"
+                disabled=move || !settings.editable()
                 aria-pressed=move || pressed(watching())
                 aria-label=move || t(Key::ClipboardWatch)
                 title=move || t(Key::ClipboardWatch)
@@ -174,6 +175,7 @@ fn SpeedLimitToggle() -> impl IntoView {
         <button
             type="button"
             class="tool tool-labelled tool-limit"
+            disabled=move || !settings.editable()
             aria-pressed=move || pressed(on())
             title=move || t(Key::SpeedLimit)
             on:click=move |_| {
@@ -204,6 +206,7 @@ fn ThemeToggle() -> impl IntoView {
         <button
             type="button"
             class="tool"
+            disabled=move || !settings.editable()
             aria-label=label
             title=label
             on:click=move |_| {

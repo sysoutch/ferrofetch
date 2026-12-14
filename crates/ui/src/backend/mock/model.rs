@@ -8,7 +8,7 @@ use ferrofetch_shared::{
     AddLinksRequest, AppInfo, Availability, EngineEvent, ExtractState, LinkId, LinkInfo, LinkPatch,
     LinkState, ListKind, LoginHost, MoveTarget, Notice, PackageId, PackageInfo, PackagePatch,
     Priority, ProgressTick, PromptAnswer, PromptKind, RemoveMode, RunState, Selection, Settings,
-    Snapshot, UserPrompt,
+    Snapshot, UserPrompt, SETTINGS_CHANGED_MEANWHILE,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -184,7 +184,15 @@ impl Model {
                 })
             }
             "update_settings" => {
-                self.settings = arg(args, "s")?;
+                // The engine's rule: only a save based on the current revision is taken;
+                // the login list stays the engine's own.
+                let mut new: Settings = arg(args, "s")?;
+                if new.revision != self.settings.revision {
+                    return Err(SETTINGS_CHANGED_MEANWHILE.into());
+                }
+                new.login_hosts = self.settings.login_hosts.clone();
+                new.revision = self.settings.revision + 1;
+                self.settings = new;
                 done(vec![EngineEvent::SettingsChanged(self.settings.clone())])
             }
             "set_login" => {
@@ -197,11 +205,13 @@ impl Model {
                     host,
                     username: user,
                 });
+                self.settings.revision += 1;
                 done(vec![EngineEvent::SettingsChanged(self.settings.clone())])
             }
             "remove_login" => {
                 let host: String = arg(args, "host")?;
                 self.settings.login_hosts.retain(|h| h.host != host);
+                self.settings.revision += 1;
                 done(vec![EngineEvent::SettingsChanged(self.settings.clone())])
             }
             "answer_prompt" => self.answer_prompt(arg(args, "id")?, arg(args, "answer")?),
@@ -331,6 +341,15 @@ impl Model {
             }
         }
         events
+    }
+
+    /// A change the engine makes itself (as when it learns an archive password): the
+    /// revision goes up. Returns its `SettingsChanged` event for the caller to send.
+    pub fn learn_password(&mut self) -> EngineEvent {
+        let learned = format!("learned-{}", self.settings.extraction.passwords.len() + 1);
+        self.settings.extraction.passwords.push(learned);
+        self.settings.revision += 1;
+        EngineEvent::SettingsChanged(self.settings.clone())
     }
 
     pub fn open_prompt(&mut self, kind: &str) -> Vec<EngineEvent> {

@@ -92,6 +92,8 @@ fn mock_settings() -> Settings {
     let mut settings = Settings::default();
     settings.general.download_dir = MOCK_DOWNLOAD_DIR.into();
     settings.general.speed_limit_bps = Some(2 * MIB);
+    // As after the engine's first start, which fills in the download folder.
+    settings.revision = 1;
     settings
 }
 

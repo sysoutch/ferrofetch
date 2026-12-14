@@ -90,6 +90,7 @@ pub fn text(key: Key) -> &'static str {
         Key::NoticeAllFinished => "Alle Downloads fertig",
         Key::NoticeWarning => "Nicht ausgeführt",
         Key::ActionFailed => "Aktion fehlgeschlagen",
+        Key::SettingsNotSaved => "Ihre Änderung wurde nicht gespeichert: Die Einstellungen änderten sich laufend. Bitte erneut versuchen.",
         Key::Dismiss => "Ausblenden",
         Key::MoreNotifications => "Weitere Benachrichtigungen warten",
         Key::StartupWarningsTitle => "Beim Start konnte nicht alles geladen werden",

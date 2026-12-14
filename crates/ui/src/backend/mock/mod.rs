@@ -9,7 +9,10 @@
 //! - `__ferrofetchMock.promptSilently(kind)` asks without the `Prompt` event (a missed
 //!   event), `__ferrofetchMock.forgetPrompts()` withdraws every question without
 //!   `PromptClosed`; `__ferrofetchMock.resync()` then plays the shell's resync;
-//! - `__ferrofetchMock.failNextSnapshot()` makes the next `snapshot` fail once.
+//! - `__ferrofetchMock.failNextSnapshot()` makes the next `snapshot` fail once;
+//! - `__ferrofetchMock.changeSettingsLater(ms)` changes the settings as the engine would
+//!   (a learned password, revision + 1) at once but reports it only after `ms`, so a
+//!   save made meanwhile is refused as stale and must be built again.
 //!
 //! URL parameters: `?links=N` generates N links; `?fail_snapshot=1` makes the first
 //! snapshot fail (the start-up error screen).
@@ -187,6 +190,17 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
         &triggers,
         "resync",
         Closure::new(move |_: JsValue| i.resync()),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "changeSettingsLater",
+        Closure::new(move |ms: JsValue| {
+            let event = i.model.borrow_mut().learn_password();
+            let delay = Duration::from_millis(ms.as_f64().unwrap_or_default() as u64);
+            let late = Rc::clone(&i);
+            set_timeout(move || late.emit(vec![event]), delay);
+        }),
     );
     let i = Rc::clone(inner);
     add_trigger(

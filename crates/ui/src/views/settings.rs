@@ -13,6 +13,9 @@ pub fn SettingsView() -> impl IntoView {
     let theme = Signal::derive(move || settings.current.with(|s| s.appearance.theme));
     let language = Signal::derive(move || settings.current.with(|s| s.appearance.language));
     let density = Signal::derive(move || settings.current.with(|s| s.appearance.density));
+    // Shown only once the lists are loaded, but a settings control never edits before
+    // the engine's settings are known.
+    let editable = Signal::derive(move || settings.editable());
     view! {
         <section class="settings-page" aria-labelledby="settings-appearance">
             <h2 id="settings-appearance" class="section-title">
@@ -28,6 +31,7 @@ pub fn SettingsView() -> impl IntoView {
                 ]
                 current=theme
                 choose=Callback::new(move |value| settings.change(move |s| s.appearance.theme = value))
+                editable=editable
             />
             <Choice
                 name="language"
@@ -35,6 +39,7 @@ pub fn SettingsView() -> impl IntoView {
                 options=vec![(Language::En, Key::LanguageEnglish), (Language::De, Key::LanguageGerman)]
                 current=language
                 choose=Callback::new(move |value| settings.change(move |s| s.appearance.language = value))
+                editable=editable
             />
             <Choice
                 name="density"
@@ -45,6 +50,7 @@ pub fn SettingsView() -> impl IntoView {
                 ]
                 current=density
                 choose=Callback::new(move |value| settings.change(move |s| s.appearance.density = value))
+                editable=editable
             />
         </section>
     }
@@ -58,6 +64,7 @@ fn Choice<T>(
     options: Vec<(T, Key)>,
     current: Signal<T>,
     choose: Callback<T>,
+    editable: Signal<bool>,
 ) -> impl IntoView
 where
     T: Copy + PartialEq + Send + Sync + 'static,
@@ -73,6 +80,7 @@ where
                             <label class="segment">
                                 <input
                                     type="radio"
+                                    disabled=move || !editable.get()
                                     name=name
                                     prop:checked=move || current.get() == value
                                     on:change=move |_| choose.run(value)
