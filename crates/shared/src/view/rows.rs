@@ -256,21 +256,48 @@ impl RollupBuilder {
 /// host, URL or comment, or in its package's name or comment (a package that matches
 /// shows all its links). An empty or blank needle finds everything.
 pub fn matches_search(link: &LinkInfo, pkg: &PackageInfo, needle: &str) -> bool {
+    link_matches(link, needle) || package_matches(pkg, needle)
+}
+
+/// Whether `needle` is in the link's own text (name, host, URL, comment), case
+/// ignored. A blank needle finds everything.
+pub fn link_matches(link: &LinkInfo, needle: &str) -> bool {
+    contains_any(&[&link.name, &link.host, &link.url, &link.comment], needle)
+}
+
+/// Whether `needle` is in the package's own name or comment.
+fn package_matches(pkg: &PackageInfo, needle: &str) -> bool {
+    contains_any(&[&pkg.name, &pkg.comment], needle)
+}
+
+/// Case-insensitive; a blank needle is in everything.
+fn contains_any(fields: &[&String], needle: &str) -> bool {
     let needle = needle.trim();
     if needle.is_empty() {
         return true;
     }
     let needle = needle.to_lowercase();
-    [
-        &link.name,
-        &link.host,
-        &link.url,
-        &link.comment,
-        &pkg.name,
-        &pkg.comment,
-    ]
-    .iter()
-    .any(|field| field.to_lowercase().contains(&needle))
+    fields.iter().any(|f| f.to_lowercase().contains(&needle))
+}
+
+/// The links of `pkg` the search `needle` shows, in the package's order, or `None`
+/// when it shows them all (no search, or the package's own name or comment matches).
+/// `link_matches(id)` says whether one link's own text matches.
+pub fn shown_links(
+    pkg: &PackageInfo,
+    needle: &str,
+    link_matches: &dyn Fn(LinkId) -> bool,
+) -> Option<Vec<LinkId>> {
+    if needle.trim().is_empty() || package_matches(pkg, needle) {
+        return None;
+    }
+    let shown: Vec<LinkId> = pkg
+        .links
+        .iter()
+        .copied()
+        .filter(|l| link_matches(*l))
+        .collect();
+    (shown.len() != pkg.links.len()).then_some(shown)
 }
 
 #[cfg(test)]
@@ -603,6 +630,44 @@ pub(crate) mod tests {
             RollupBuilder::new().finish(&pkg),
             reference_rollup(&pkg, &[])
         );
+    }
+
+    #[test]
+    fn shown_links_of_a_package() {
+        let mut pkg = package(1, &[1, 2, 3]);
+        let links: HashMap<LinkId, LinkInfo> = [1, 2, 3]
+            .map(|i| (LinkId(i), link(i, 1)))
+            .into_iter()
+            .collect();
+        let by_text = |needle: &'static str| {
+            let links = &links;
+            move |id: LinkId| links.get(&id).is_some_and(|l| link_matches(l, needle))
+        };
+        // No search: everything is shown.
+        assert_eq!(shown_links(&pkg, "  ", &by_text("  ")), None);
+        // Some links match: just those, in the package's order.
+        pkg.links = vec![LinkId(3), LinkId(1), LinkId(2)];
+        let some = |id: LinkId| id != LinkId(2);
+        assert_eq!(
+            shown_links(&pkg, "file", &some),
+            Some(vec![LinkId(3), LinkId(1)])
+        );
+        // Every link matches: the package is shown whole.
+        assert_eq!(shown_links(&pkg, "file", &by_text("FILE")), None);
+        // The package's own name matches: whole, whatever its links say.
+        pkg.name = "Holiday photos".into();
+        assert_eq!(shown_links(&pkg, "holiday", &|_| false), None);
+        pkg.comment = "for grandma".into();
+        assert_eq!(shown_links(&pkg, "GRANDMA", &|_| false), None);
+        // Nothing matches (the package would not be shown at all).
+        assert_eq!(shown_links(&pkg, "ubuntu", &|_| false), Some(vec![]));
+        // link_matches looks at the link's own fields only.
+        let mut l = link(9, 1);
+        l.comment = "Zebra".into();
+        assert!(link_matches(&l, "zebra"));
+        assert!(link_matches(&l, "host9.example"));
+        assert!(!link_matches(&l, "package"));
+        assert!(link_matches(&l, ""));
     }
 
     #[test]
