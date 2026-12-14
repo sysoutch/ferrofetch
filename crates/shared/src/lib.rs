@@ -7,6 +7,7 @@ mod package;
 mod requests;
 mod rules;
 mod settings;
+pub mod view;
 
 pub use events::*;
 pub use ids::*;
