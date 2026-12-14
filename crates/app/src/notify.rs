@@ -2,9 +2,9 @@
 //! `notification_for` decides (tested); `show` hands the result to the notification
 //! plugin.
 
-use ferrofetch_shared::{Language, Notice, TraySettings};
+use ferrofetch_shared::{EngineEvent, Language, Notice, TraySettings, EVENT_ENGINE};
 use tauri::plugin::PermissionState;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::power::PowerAction;
@@ -23,6 +23,19 @@ pub fn on_notice(app: &AppHandle, notice: &Notice) {
 pub fn warn_countdown(app: &AppHandle, action: PowerAction, seconds: u32) {
     let language = app.state::<AppState>().settings().appearance.language;
     show(app, countdown_warning(action, seconds, language));
+}
+
+/// The when-finished Sleep or Shutdown cannot be run on this machine: said in the window
+/// (as a warning, like the engine's own) and as a notification, since the window may be
+/// in the tray. The app keeps running.
+pub fn warn_action_refused(app: &AppHandle, action: PowerAction, reason: &str) {
+    let language = app.state::<AppState>().settings().appearance.language;
+    let toast = action_refused(action, reason, language);
+    let text = format!("{}. {}", toast.title, toast.body);
+    if let Err(e) = app.emit(EVENT_ENGINE, EngineEvent::Notice(Notice::Warning { text })) {
+        eprintln!("A warning could not be sent to the window: {e}");
+    }
+    show(app, toast);
 }
 
 /// Hands `toast` to the system. The plugin's permission flow as its documentation asks:
@@ -73,6 +86,25 @@ pub fn countdown_warning(action: PowerAction, seconds: u32, language: Language) 
         (Language::De, PowerAction::Shutdown) => format!(
             "Der Computer wird in {seconds} Sekunden heruntergefahren. Öffnen Sie Ferrofetch, um abzubrechen."
         ),
+    };
+    Toast {
+        title: all_finished_title(language),
+        body,
+    }
+}
+
+/// What is said when the when-finished action is refused: what did not happen, and the
+/// reason as the shell found it.
+pub fn action_refused(action: PowerAction, reason: &str, language: Language) -> Toast {
+    let body = match (language, action) {
+        (Language::En, PowerAction::Sleep) => format!("The computer was not put to sleep. {reason}"),
+        (Language::En, PowerAction::Shutdown) => format!("The computer was not shut down. {reason}"),
+        (Language::De, PowerAction::Sleep) => {
+            format!("Der Computer wurde nicht in den Ruhezustand versetzt. {reason}")
+        }
+        (Language::De, PowerAction::Shutdown) => {
+            format!("Der Computer wurde nicht heruntergefahren. {reason}")
+        }
     };
     Toast {
         title: all_finished_title(language),
@@ -174,6 +206,33 @@ mod tests {
         };
         assert_eq!(notification_for(&failed(), &tray, Language::En), None);
         assert!(notification_for(&finished(), &tray, Language::En).is_some());
+    }
+
+    #[test]
+    fn a_refused_action_says_what_did_not_happen_and_why() {
+        let why = "The program for this was not found (/usr/bin/systemctl).";
+        assert_eq!(
+            action_refused(PowerAction::Sleep, why, Language::En),
+            Toast {
+                title: "All downloads are finished",
+                body: format!("The computer was not put to sleep. {why}")
+            }
+        );
+        assert_eq!(
+            action_refused(PowerAction::Shutdown, why, Language::En).body,
+            format!("The computer was not shut down. {why}")
+        );
+        assert_eq!(
+            action_refused(PowerAction::Sleep, why, Language::De),
+            Toast {
+                title: "Alle Downloads sind fertig",
+                body: format!("Der Computer wurde nicht in den Ruhezustand versetzt. {why}")
+            }
+        );
+        assert_eq!(
+            action_refused(PowerAction::Shutdown, why, Language::De).body,
+            format!("Der Computer wurde nicht heruntergefahren. {why}")
+        );
     }
 
     #[test]

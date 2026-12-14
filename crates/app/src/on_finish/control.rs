@@ -111,15 +111,37 @@ pub fn cancel(app: &AppHandle) {
     emit(app, Countdown::NONE);
 }
 
-fn start_countdown(app: &AppHandle, control: &OnFinishControl, action: PowerAction) {
+/// Registers a countdown for `action` and hands back its id and its cancel signal.
+/// Refused, with the reason, when this machine cannot run the action (its program is
+/// not there): then nothing is registered and nothing counts down. Asking first matters
+/// because the action itself only runs after the engine is shut down, when a failure
+/// could no longer be shown and the app would simply be gone.
+fn begin_countdown(
+    control: &OnFinishControl,
+    action: PowerAction,
+) -> Result<(u64, watch::Receiver<bool>), String> {
     control.stop_counting(None);
+    control.executor.check(action)?;
     let id = control.next_id.fetch_add(1, Ordering::Relaxed);
-    let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let (cancel_tx, cancel_rx) = watch::channel(false);
     *lock(&control.counting) = Some(Counting {
         id,
         action,
         cancel: cancel_tx,
     });
+    Ok((id, cancel_rx))
+}
+
+fn start_countdown(app: &AppHandle, control: &OnFinishControl, action: PowerAction) {
+    let (id, mut cancel_rx) = match begin_countdown(control, action) {
+        Ok(started) => started,
+        Err(reason) => {
+            // The app keeps running; the user learns why nothing happens.
+            emit(app, Countdown::NONE);
+            notify::warn_action_refused(app, action, &reason);
+            return;
+        }
+    };
     // A warning the user must not miss: the window comes up on top (from the tray, a
     // minimized button or behind other windows) without taking the keyboard from what
     // the user types in, the taskbar asks urgently, and a desktop notification says it
@@ -208,6 +230,33 @@ mod tests {
         let job = countdown_then(PowerAction::Sleep, 60, &mut rx, recorder.clone(), |_| {}).await;
         assert!(job.is_none());
         assert!(recorder.ran.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_action_this_machine_cannot_run_is_refused_before_anything_counts_down() {
+        let refusing = RecordingPower {
+            refusal: Some("The program for this was not found (/usr/bin/systemctl).".into()),
+            ..RecordingPower::default()
+        };
+        let recorder = Arc::new(refusing);
+        let control = OnFinishControl::with_executor(recorder.clone());
+        let refused = begin_countdown(&control, PowerAction::Sleep).unwrap_err();
+        assert!(refused.contains("systemctl"), "{refused}");
+        assert_eq!(control.counting_action(), None, "no countdown was started");
+        assert!(recorder.ran.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_action_this_machine_can_run_starts_its_countdown() {
+        let control = OnFinishControl::with_executor(Arc::new(RecordingPower::default()));
+        let (id, cancel) = begin_countdown(&control, PowerAction::Shutdown).unwrap();
+        assert_eq!(control.counting_action(), Some(PowerAction::Shutdown));
+        assert!(!*cancel.borrow());
+        // A second one replaces the first, which is told to stop.
+        let (next, _) = begin_countdown(&control, PowerAction::Sleep).unwrap();
+        assert_ne!(next, id);
+        assert!(*cancel.borrow());
+        assert_eq!(control.counting_action(), Some(PowerAction::Sleep));
     }
 
     #[test]
