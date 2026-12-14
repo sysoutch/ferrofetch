@@ -6,7 +6,7 @@ use ferrofetch_shared::RunState;
 use leptos::prelude::*;
 
 use crate::components::speed_graph::SpeedGraph;
-use crate::i18n::{t, Key};
+use crate::i18n::{self, t, Key};
 use crate::state::stores;
 
 /// Shown where a figure has no meaning right now (nothing moves).
@@ -31,7 +31,7 @@ pub fn StatusBar() -> impl IntoView {
         RunState::StoppingAfterCurrent => "stopping",
     };
     let speed = move || {
-        let text = format::speed(totals.get().speed_bps);
+        let text = format::speed(totals.get().speed_bps, i18n::language());
         if text.is_empty() {
             NO_VALUE.to_string()
         } else {
@@ -43,7 +43,7 @@ pub fn StatusBar() -> impl IntoView {
         if totals.running == 0 {
             NO_VALUE.to_string()
         } else {
-            format::eta(totals.eta_secs)
+            format::eta(totals.eta_secs, i18n::language())
         }
     };
 
@@ -60,7 +60,7 @@ pub fn StatusBar() -> impl IntoView {
             </div>
             <Stat label=Key::StatusRunning value=Signal::derive(move || totals.get().running.to_string())/>
             <Stat label=Key::StatusQueued value=Signal::derive(move || totals.get().queued.to_string())/>
-            <Stat label=Key::StatusLeft value=Signal::derive(move || format::bytes(totals.get().bytes_left))/>
+            <Stat label=Key::StatusLeft value=Signal::derive(move || format::bytes(totals.get().bytes_left, i18n::language()))/>
             <Stat label=Key::StatusEta value=Signal::derive(eta)/>
         </footer>
     }

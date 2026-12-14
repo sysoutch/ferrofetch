@@ -8,7 +8,7 @@ use leptos::prelude::*;
 use crate::backend;
 use crate::components::icon::{Icon, IconName};
 use crate::components::mark::Mark;
-use crate::i18n::{t, Key};
+use crate::i18n::{self, t, Key};
 use crate::state::{perform, stores};
 
 /// `aria-pressed` wants the words, not a boolean attribute.
@@ -159,7 +159,7 @@ fn SpeedLimitToggle() -> impl IntoView {
         settings
             .current
             .with(|s| s.general.speed_limit_bps)
-            .map(format::speed)
+            .map(|bps| format::speed(bps, i18n::language()))
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| t(Key::SpeedLimitNotSet).to_string())
     };

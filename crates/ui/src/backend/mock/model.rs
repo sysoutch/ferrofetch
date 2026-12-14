@@ -243,6 +243,7 @@ impl Model {
             run_state: self.run_state,
             settings: self.settings.clone(),
             warnings: self.warnings.clone(),
+            prompts: self.prompts.clone(),
         }
     }
 
