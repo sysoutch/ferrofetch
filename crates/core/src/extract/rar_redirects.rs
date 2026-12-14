@@ -29,6 +29,47 @@ pub(super) struct Listed {
     pub redirect: bool,
 }
 
+/// What the extraction pass does with one header it reads.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Step {
+    /// The rest of the entry before it, continued from the previous volume. Extract mode
+    /// shows it after an entry that spans volumes was skipped; list mode never does. It
+    /// is skipped, never extracted.
+    Continuation,
+    /// The next entry of the listing.
+    Entry { redirect: bool },
+}
+
+/// Pairs the headers of the extraction pass with the entries of the listing pass.
+pub(super) struct Pairing<'a> {
+    listed: &'a [Listed],
+    next: usize,
+}
+
+impl<'a> Pairing<'a> {
+    pub fn new(listed: &'a [Listed]) -> Pairing<'a> {
+        Pairing { listed, next: 0 }
+    }
+
+    /// The verdict for the header `name`; `continuation` is its split-before flag. Fails
+    /// closed: a header the listing does not describe at this point (another name, past
+    /// its end, or a continuation of anything but the entry just paired) ends the
+    /// extraction as damaged, so a verdict is never applied to the wrong entry.
+    pub fn step(&mut self, name: &str, continuation: bool) -> Result<Step, ExtractError> {
+        let mismatch = || ExtractError::Corrupt("the archive lists different entries when read again".into());
+        if continuation {
+            let previous = self.next.checked_sub(1).and_then(|i| self.listed.get(i));
+            return match previous {
+                Some(entry) if entry.name == name => Ok(Step::Continuation),
+                _ => Err(mismatch()),
+            };
+        }
+        let entry = self.listed.get(self.next).filter(|e| e.name == name).ok_or_else(mismatch)?;
+        self.next += 1;
+        Ok(Step::Entry { redirect: entry.redirect })
+    }
+}
+
 fn is_redirect(redir_type: u32) -> bool {
     redir_type != NO_REDIRECTION
 }
@@ -146,6 +187,62 @@ mod tests {
         assert_eq!(plain, vec![Listed { name: "VERSION".into(), redirect: false }]);
         let crypted = redirections(&fixture("unrar-crate-crypted.rar"), Some("unrar")).unwrap();
         assert_eq!(crypted, vec![Listed { name: ".gitignore".into(), redirect: false }]);
+    }
+
+    fn listing(entries: &[(&str, bool)]) -> Vec<Listed> {
+        entries.iter().map(|(n, r)| Listed { name: n.to_string(), redirect: *r }).collect()
+    }
+
+    fn corrupt(r: Result<Step, ExtractError>) -> bool {
+        matches!(r, Err(ExtractError::Corrupt(_)))
+    }
+
+    #[test]
+    fn a_skipped_entry_that_continues_in_the_next_volume_is_followed_by_its_continuation() {
+        let listed = listing(&[("big.bin", false), ("after.txt", false)]);
+        let mut p = Pairing::new(&listed);
+        assert_eq!(p.step("big.bin", false), Ok(Step::Entry { redirect: false }));
+        assert_eq!(p.step("big.bin", true), Ok(Step::Continuation));
+        assert_eq!(p.step("after.txt", false), Ok(Step::Entry { redirect: false }));
+    }
+
+    #[test]
+    fn several_continuations_in_a_row_belong_to_one_entry() {
+        let listed = listing(&[("huge.bin", true), ("x.txt", false)]);
+        let mut p = Pairing::new(&listed);
+        assert_eq!(p.step("huge.bin", false), Ok(Step::Entry { redirect: true }));
+        for _ in 0..3 {
+            assert_eq!(p.step("huge.bin", true), Ok(Step::Continuation));
+        }
+        assert_eq!(p.step("x.txt", false), Ok(Step::Entry { redirect: false }));
+    }
+
+    #[test]
+    fn a_continuation_of_another_name_fails_closed() {
+        let listed = listing(&[("a.bin", false), ("b.bin", false)]);
+        let mut p = Pairing::new(&listed);
+        p.step("a.bin", false).unwrap();
+        assert!(corrupt(p.step("b.bin", true)));
+        // Nor can a continuation come first.
+        let mut p = Pairing::new(&listed);
+        assert!(corrupt(p.step("a.bin", true)));
+    }
+
+    #[test]
+    fn a_listing_that_ends_early_fails_closed() {
+        let listed = listing(&[("a.bin", false)]);
+        let mut p = Pairing::new(&listed);
+        p.step("a.bin", false).unwrap();
+        assert!(corrupt(p.step("b.bin", false)));
+    }
+
+    #[test]
+    fn a_different_name_fails_closed() {
+        let listed = listing(&[("a.bin", false), ("b.bin", true)]);
+        let mut p = Pairing::new(&listed);
+        p.step("a.bin", false).unwrap();
+        // The extraction pass sees another entry where the listing had the redirection.
+        assert!(corrupt(p.step("c.bin", false)));
     }
 
     #[test]

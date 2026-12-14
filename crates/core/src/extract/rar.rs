@@ -17,7 +17,7 @@ use unrar::error::{Code, UnrarError, When};
 use unrar::Archive;
 
 use super::passwords::Probe;
-use super::rar_redirects::redirections;
+use super::rar_redirects::{redirections, Pairing, Step};
 use super::runner::{Runner, Target};
 use super::safe_path::plain_file;
 use super::{ArchiveSet, ExtractError};
@@ -98,7 +98,7 @@ pub(super) fn unpack(set: &ArchiveSet, password: Option<&str>, out: &mut Runner)
     }
     out.set_total(total);
     let listed = redirections(&set.first, password)?;
-    let mut index = 0usize;
+    let mut pairing = Pairing::new(&listed);
     let mut cursor = archive(&set.first, password)
         .open_for_processing()
         .map_err(|e| map_error(&e, false, with_password))?;
@@ -112,11 +112,16 @@ pub(super) fn unpack(set: &ArchiveSet, password: Option<&str>, out: &mut Runner)
         let (size, encrypted) = (entry.unpacked_size, entry.is_encrypted());
         let skip = |e: UnrarError| map_error(&e, encrypted, with_password);
         // The listing pass must describe this very entry, or its verdict is worthless.
-        let Some(seen) = listed.get(index).filter(|l| l.name == name) else {
-            return Err(ExtractError::Corrupt("the archive lists different entries when read again".into()));
+        let redirect = match pairing.step(&name, entry.is_split_before())? {
+            // What is left of an entry skipped in the previous volume: never extracted,
+            // and its size was counted with the entry.
+            Step::Continuation => {
+                cursor = header.skip().map_err(skip)?;
+                continue;
+            }
+            Step::Entry { redirect } => redirect,
         };
-        index += 1;
-        if seen.redirect {
+        if redirect {
             out.refuse(&name);
             cursor = header.skip().map_err(skip)?;
             out.advance(size);
