@@ -14,6 +14,9 @@ use leptos::prelude::*;
 pub enum Key {
     AppName,
     Loading,
+    LoadFailedTitle,
+    LoadFailedHint,
+    Retry,
 
     // Toolbar
     ToolbarLabel,

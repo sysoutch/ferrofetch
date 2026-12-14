@@ -4,6 +4,7 @@ pub mod add_links_dialog;
 pub mod empty_state;
 pub mod icon;
 pub mod list_summary;
+pub mod load_failed;
 pub mod mark;
 pub mod modal;
 pub mod prompt_bodies;

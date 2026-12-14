@@ -11,12 +11,11 @@ pub mod run;
 pub mod settings;
 pub mod totals;
 
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
-
+use ferrofetch_shared::view::snapshot_loads::SnapshotLoads;
 use ferrofetch_shared::EngineEvent;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use std::cell::{Cell, RefCell};
 
 use crate::backend;
 
@@ -38,8 +37,8 @@ pub struct Stores {
     pub prompts: PromptStore,
     pub notices: NoticeStore,
     pub totals: TotalsStore,
-    /// False until the first snapshot has arrived.
-    pub loaded: RwSignal<bool>,
+    /// Whether the first snapshot has arrived, or failed.
+    pub load: RwSignal<LoadState>,
 }
 
 thread_local! {
@@ -59,7 +58,7 @@ pub fn init() -> Stores {
         prompts: PromptStore::new(),
         notices: NoticeStore::new(),
         totals,
-        loaded: RwSignal::new(false),
+        load: RwSignal::new(LoadState::Loading),
     };
     STORES.with(|cell| cell.set(Some(stores)));
     stores.totals.start_idle_sampler();
@@ -72,52 +71,74 @@ pub fn stores() -> Stores {
         .expect("state::init runs before anything reads the stores")
 }
 
-/// Events that arrive while a snapshot loads. They are applied after it, so nothing
-/// that happened between the snapshot being taken and arriving is lost; applying an
-/// event the snapshot already contains is harmless (upserts and removals repeat
-/// cleanly, prompts are not added twice).
-type Pending = Rc<RefCell<Option<Vec<EngineEvent>>>>;
+thread_local! {
+    /// One snapshot load at a time, and the events held while it runs
+    /// (`ferrofetch_shared::view::snapshot_loads`, tested there).
+    static LOADS: RefCell<SnapshotLoads<EngineEvent>> = RefCell::new(SnapshotLoads::new());
+}
 
-/// Subscribes to the engine first, then loads the snapshot; reloads it on resync.
+fn with_loads<T>(f: impl FnOnce(&mut SnapshotLoads<EngineEvent>) -> T) -> T {
+    LOADS.with(|loads| f(&mut loads.borrow_mut()))
+}
+
+/// Whether the lists are there yet.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LoadState {
+    /// The first snapshot is on its way.
+    Loading,
+    Ready,
+    /// The first snapshot could not be loaded; the reason, as the shell gave it.
+    Failed(String),
+}
+
+/// Subscribes to the engine first, then loads the snapshot; loads it again on resync.
 pub fn connect() {
     let backend = backend::backend();
-    let pending: Pending = Rc::new(RefCell::new(Some(Vec::new())));
-
-    let buffer = Rc::clone(&pending);
-    backend.on_event(Box::new(move |event| {
-        let held = match buffer.borrow_mut().as_mut() {
-            Some(waiting) => {
-                waiting.push(event);
-                None
-            }
-            None => Some(event),
-        };
-        if let Some(event) = held {
+    backend.on_event(Box::new(|event| {
+        if let Some(event) = with_loads(|loads| loads.event(event)) {
             apply::apply(event);
         }
     }));
-
-    let for_resync = Rc::clone(&pending);
-    backend.on_resync(Box::new(move || load_snapshot(Rc::clone(&for_resync))));
-
-    load_snapshot(pending);
+    backend.on_resync(Box::new(request_load));
+    request_load();
 }
 
-fn load_snapshot(pending: Pending) {
-    pending.borrow_mut().get_or_insert_with(Vec::new);
+/// The Retry button of the failed-start screen.
+pub fn retry_load() {
+    stores().load.set(LoadState::Loading);
+    request_load();
+}
+
+fn request_load() {
+    if with_loads(|loads| loads.request()) {
+        run_load();
+    }
+}
+
+fn run_load() {
     spawn_local(async move {
+        let load = stores().load;
         match backend::snapshot().await {
             Ok(snapshot) => {
                 apply::snapshot(snapshot);
-                stores().loaded.set(true);
+                if load.get_untracked() != LoadState::Ready {
+                    load.set(LoadState::Ready);
+                }
+            }
+            // Before the first snapshot there is nothing to show: say so in its place.
+            // Later the old lists stay and the failure is a notice.
+            Err(error) if load.get_untracked() != LoadState::Ready => {
+                load.set(LoadState::Failed(error))
             }
             Err(error) => notices::action_failed(error),
         }
-        // Applied outside the borrow: applying never touches the buffer, but a handler
-        // must not find it borrowed either.
-        let held = pending.borrow_mut().take().unwrap_or_default();
-        for event in held {
+        // Applied outside the borrow; applying never touches the load bookkeeping.
+        let after = with_loads(|loads| loads.ended());
+        for event in after.events {
             apply::apply(event);
+        }
+        if after.load_again {
+            run_load();
         }
     });
 }

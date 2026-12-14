@@ -4,13 +4,20 @@
 //! so the whole interface can be clicked through without the desktop app.
 //!
 //! Debug triggers, from the browser console:
-//! `__ferrofetchMock.prompt("file_exists" | "archive_password" | "plugin")`,
-//! `__ferrofetchMock.notice("finished" | "failed" | "all" | "warning")`.
+//! - `__ferrofetchMock.prompt("file_exists" | "archive_password" | "plugin")` asks;
+//! - `__ferrofetchMock.notice("finished" | "failed" | "all" | "warning")` notifies;
+//! - `__ferrofetchMock.promptSilently(kind)` asks without the `Prompt` event (a missed
+//!   event), `__ferrofetchMock.forgetPrompts()` withdraws every question without
+//!   `PromptClosed`; `__ferrofetchMock.resync()` then plays the shell's resync;
+//! - `__ferrofetchMock.failNextSnapshot()` makes the next `snapshot` fail once.
+//!
+//! URL parameters: `?links=N` generates N links; `?fail_snapshot=1` makes the first
+//! snapshot fail (the start-up error screen).
 
 mod fixtures;
 mod model;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -27,6 +34,10 @@ use model::Model;
 const TICK: Duration = Duration::from_millis(250);
 /// URL parameter that replaces the fixture with a generated list of this many links.
 const LINKS_PARAM: &str = "links";
+/// URL parameter that makes the first snapshot fail.
+const FAIL_SNAPSHOT_PARAM: &str = "fail_snapshot";
+/// Why a failed snapshot failed, as the shell would word it.
+const SNAPSHOT_FAILURE: &str = "The download engine is not running (mock failure).";
 /// Name of the console object holding the debug triggers.
 const DEBUG_GLOBAL: &str = "__ferrofetchMock";
 
@@ -35,10 +46,25 @@ type Listener = Box<dyn Fn(EngineEvent)>;
 struct Inner {
     model: RefCell<Model>,
     listeners: RefCell<Vec<Listener>>,
+    resync_listeners: RefCell<Vec<Box<dyn Fn()>>>,
+    /// The next `snapshot` call fails.
+    fail_snapshot: Cell<bool>,
 }
 
 impl Inner {
     /// Events reach the page after the command's answer, as they do from the shell.
+    fn resync(self: &Rc<Self>) {
+        let inner = Rc::clone(self);
+        set_timeout(
+            move || {
+                for listener in inner.resync_listeners.borrow().iter() {
+                    listener();
+                }
+            },
+            Duration::ZERO,
+        );
+    }
+
     fn emit(self: &Rc<Self>, events: Vec<EngineEvent>) {
         if events.is_empty() {
             return;
@@ -70,6 +96,8 @@ pub fn create() -> Rc<dyn Backend> {
     let inner = Rc::new(Inner {
         model: RefCell::new(model),
         listeners: RefCell::new(Vec::new()),
+        resync_listeners: RefCell::new(Vec::new()),
+        fail_snapshot: Cell::new(url_param(FAIL_SNAPSHOT_PARAM).is_some()),
     });
 
     let ticker = Rc::clone(&inner);
@@ -89,6 +117,9 @@ pub fn create() -> Rc<dyn Backend> {
 impl Backend for MockBackend {
     async fn call(&self, cmd: &'static str, args: Value) -> Result<Value, String> {
         check_command(cmd);
+        if cmd == "snapshot" && self.inner.fail_snapshot.replace(false) {
+            return Err(SNAPSHOT_FAILURE.into());
+        }
         let (result, events) = self.inner.model.borrow_mut().handle(cmd, &args)?;
         self.inner.emit(events);
         Ok(result)
@@ -97,12 +128,27 @@ impl Backend for MockBackend {
     fn on_event(&self, f: Box<dyn Fn(EngineEvent)>) {
         self.inner.listeners.borrow_mut().push(f);
     }
+
+    fn on_resync(&self, f: Box<dyn Fn()>) {
+        self.inner.resync_listeners.borrow_mut().push(f);
+    }
 }
 
 fn requested_link_count() -> Option<usize> {
+    url_param(LINKS_PARAM)?.parse().ok()
+}
+
+fn url_param(name: &str) -> Option<String> {
     let search = web_sys::window()?.location().search().ok()?;
-    let params = web_sys::UrlSearchParams::new_with_str(&search).ok()?;
-    params.get(LINKS_PARAM)?.parse().ok()
+    web_sys::UrlSearchParams::new_with_str(&search)
+        .ok()?
+        .get(name)
+}
+
+/// Puts `f` on the debug object as `name`; the page owns it from then on.
+fn add_trigger(triggers: &js_sys::Object, name: &str, f: Closure<dyn Fn(JsValue)>) {
+    let _ = js_sys::Reflect::set(triggers, &name.into(), f.as_ref());
+    f.forget();
 }
 
 fn install_debug_triggers(inner: &Rc<Inner>) {
@@ -110,22 +156,49 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
         return;
     };
     let triggers = js_sys::Object::new();
+    let kind_of = |value: JsValue| value.as_string().unwrap_or_default();
 
-    let for_prompt = Rc::clone(inner);
-    let prompt = Closure::<dyn Fn(String)>::new(move |kind: String| {
-        let events = for_prompt.model.borrow_mut().open_prompt(&kind);
-        for_prompt.emit(events);
-    });
-    let for_notice = Rc::clone(inner);
-    let notice = Closure::<dyn Fn(String)>::new(move |kind: String| {
-        let events = model::debug_notice(&kind);
-        for_notice.emit(events);
-    });
-
-    let _ = js_sys::Reflect::set(&triggers, &"prompt".into(), prompt.as_ref());
-    let _ = js_sys::Reflect::set(&triggers, &"notice".into(), notice.as_ref());
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "prompt",
+        Closure::new(move |kind: JsValue| {
+            let events = i.model.borrow_mut().open_prompt(&kind_of(kind));
+            i.emit(events);
+        }),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "promptSilently",
+        Closure::new(move |kind: JsValue| {
+            // The question exists, but its event is lost on the way.
+            let _ = i.model.borrow_mut().open_prompt(&kind_of(kind));
+        }),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "forgetPrompts",
+        Closure::new(move |_: JsValue| i.model.borrow_mut().prompts.clear()),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "resync",
+        Closure::new(move |_: JsValue| i.resync()),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "failNextSnapshot",
+        Closure::new(move |_: JsValue| i.fail_snapshot.set(true)),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "notice",
+        Closure::new(move |kind: JsValue| i.emit(model::debug_notice(&kind_of(kind)))),
+    );
     let _ = js_sys::Reflect::set(&window, &DEBUG_GLOBAL.into(), &triggers);
-    // Owned by the page from here on, like the mock itself.
-    prompt.forget();
-    notice.forget();
 }

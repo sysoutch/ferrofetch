@@ -6,6 +6,9 @@ pub fn text(key: Key) -> &'static str {
     match key {
         Key::AppName => "Ferrofetch",
         Key::Loading => "Loading your lists…",
+        Key::LoadFailedTitle => "Your lists could not be loaded",
+        Key::LoadFailedHint => "The download engine did not answer. Try again; if it keeps failing, restart Ferrofetch.",
+        Key::Retry => "Try again",
 
         Key::ToolbarLabel => "Toolbar",
         Key::RunGroupLabel => "Run downloads",

@@ -1,8 +1,9 @@
 //! Short messages for the toast host, and the warnings found at start.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
 
+use ferrofetch_shared::view::startup_warnings::StartupWarnings;
 use ferrofetch_shared::Notice;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -33,12 +34,14 @@ pub struct Toast {
 pub struct NoticeStore {
     /// Every toast not yet dismissed; the host shows the first few and queues the rest.
     pub toasts: RwSignal<Vec<Toast>>,
-    /// `Snapshot.warnings`, shown in a banner until dismissed.
+    /// The lines of `Snapshot.warnings` the banner shows: those not dismissed.
     pub startup_warnings: RwSignal<Vec<String>>,
 }
 
 thread_local! {
     static NEXT_TOAST: Cell<u64> = const { Cell::new(0) };
+    /// Which startup warnings the user dismissed; every snapshot reports them again.
+    static DISMISSED: RefCell<StartupWarnings> = RefCell::new(StartupWarnings::new());
 }
 
 impl NoticeStore {
@@ -63,6 +66,21 @@ impl NoticeStore {
                 sticky,
             })
         });
+    }
+
+    /// A snapshot's warnings: only lines not dismissed before are shown.
+    pub fn startup_warnings_reported(&self, reported: &[String]) {
+        let shown = DISMISSED.with(|d| d.borrow().shown(reported));
+        if self.startup_warnings.with_untracked(|w| *w != shown) {
+            self.startup_warnings.set(shown);
+        }
+    }
+
+    /// The user closed the banner.
+    pub fn dismiss_startup_warnings(&self) {
+        let lines = self.startup_warnings.get_untracked();
+        DISMISSED.with(|d| d.borrow_mut().dismiss(&lines));
+        self.startup_warnings.set(Vec::new());
     }
 
     pub fn dismiss(&self, id: u64) {

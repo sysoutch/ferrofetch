@@ -35,7 +35,7 @@ pub fn WarningsBanner() -> impl IntoView {
                     class="icon-button"
                     aria-label=move || t(Key::Dismiss)
                     title=move || t(Key::Dismiss)
-                    on:click=move |_| warnings.set(Vec::new())
+                    on:click=move |_| stores().notices.dismiss_startup_warnings()
                 >
                     <Icon name=IconName::Close/>
                 </button>

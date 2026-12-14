@@ -29,7 +29,8 @@ pub fn snapshot(snapshot: Snapshot) {
     s.lists.replace_all(snapshot.packages, snapshot.links);
     s.run.state.set(snapshot.run_state);
     settings_changed(snapshot.settings);
-    s.notices.startup_warnings.set(snapshot.warnings);
+    s.notices.startup_warnings_reported(&snapshot.warnings);
+    s.prompts.replace(snapshot.prompts);
     s.totals.recompute(&s.lists, true);
 }
 

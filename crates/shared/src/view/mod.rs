@@ -2,5 +2,8 @@
 //! (the UI crate itself only builds for wasm).
 
 pub mod format;
+pub mod open_prompts;
 pub mod run_controls;
 pub mod settings_sync;
+pub mod snapshot_loads;
+pub mod startup_warnings;

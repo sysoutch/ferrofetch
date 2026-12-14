@@ -33,13 +33,24 @@ pub fn PromptHost() -> impl IntoView {
         };
         busy.set(true);
         spawn_local(async move {
-            if let Err(error) = backend::answer_prompt(prompt.id, answer).await {
-                busy.set(false);
-                notices::action_failed(error);
+            match backend::answer_prompt(prompt.id, answer).await {
+                // Accepted: close it here at once. The engine's `PromptClosed` that
+                // usually follows is then a no-op, and if the engine no longer knew the
+                // question (it sends nothing then) the window is not left locked.
+                Ok(()) => stores().prompts.close(prompt.id),
+                Err(error) => {
+                    busy.set(false);
+                    notices::action_failed(error);
+                }
             }
         });
     });
-    let cancel = Callback::new(move |_| answer.run(PromptAnswer::Cancel));
+    // Escape is the Cancel answer, and like the buttons it waits while one is sent.
+    let cancel = Callback::new(move |_| {
+        if !busy.get_untracked() {
+            answer.run(PromptAnswer::Cancel);
+        }
+    });
 
     view! {
         <Modal
