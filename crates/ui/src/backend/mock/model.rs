@@ -274,13 +274,6 @@ impl Model {
                 Value::from("C:\\Users\\Public\\Downloads\\Picked"),
                 Vec::new(),
             )),
-            "read_text_file" => {
-                let _: String = arg(args, "path")?;
-                Ok((
-                    Value::from("https://files.example.net/from-a-file.zip"),
-                    Vec::new(),
-                ))
-            }
             other => Err(format!("The mock does not answer `{other}`.")),
         }
     }

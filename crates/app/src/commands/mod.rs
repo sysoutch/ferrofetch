@@ -7,8 +7,6 @@ mod prompts;
 mod settings;
 mod system;
 
-pub use system::MAX_LINK_FILE_BYTES;
-
 /// Lists the commands once and expands to both the names (`REGISTERED`) and the Tauri
 /// invoke handler, so a command cannot be in one and not the other.
 macro_rules! command_table {
@@ -56,7 +54,6 @@ command_table! {
     system::open_folder,
     system::open_file,
     system::pick_folder,
-    system::read_text_file,
 }
 
 #[cfg(test)]
@@ -72,13 +69,7 @@ mod tests {
     const NOT_COMMANDS: &[&str] = &["open", "subscribe", "shutdown", "abort_for_tests"];
 
     /// What the shell offers beyond the engine.
-    const SHELL_COMMANDS: &[&str] = &[
-        "app_info",
-        "open_file",
-        "open_folder",
-        "pick_folder",
-        "read_text_file",
-    ];
+    const SHELL_COMMANDS: &[&str] = &["app_info", "open_file", "open_folder", "pick_folder"];
 
     fn engine_methods() -> Vec<String> {
         ENGINE_SOURCE

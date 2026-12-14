@@ -170,7 +170,3 @@ pub async fn open_file(link: LinkId) -> Result<(), String> {
 pub async fn pick_folder() -> Result<Option<String>, String> {
     invoke("pick_folder", Value::Null).await
 }
-
-pub async fn read_text_file(path: String) -> Result<String, String> {
-    invoke("read_text_file", json!({ "path": path })).await
-}

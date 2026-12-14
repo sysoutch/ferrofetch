@@ -131,7 +131,6 @@ pub const COMMAND_NAMES: &[&str] = &[
     "open_file",
     "open_folder",
     "pick_folder",
-    "read_text_file",
     "recheck",
     "remove",
     "remove_login",

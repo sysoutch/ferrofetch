@@ -1,5 +1,5 @@
 //! Commands that touch the machine rather than the engine: open a folder or a finished
-//! file, pick a folder, read a dropped link list, report version and data folder. The
+//! file, pick a folder, report version and data folder. The
 //! web view never gets a file or program permission of its own; every path it names is
 //! checked here first.
 
@@ -8,13 +8,9 @@ use std::path::{Component, Path, PathBuf};
 use ferrofetch_shared::{AppInfo, LinkId, LinkState, Snapshot};
 use tauri::{AppHandle, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
-use tokio::io::AsyncReadExt;
 use tokio::sync::oneshot;
 
 use crate::state::AppState;
-
-/// The largest link list `read_text_file` reads; anything bigger is not a list of links.
-pub const MAX_LINK_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 #[tauri::command]
 pub fn app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
@@ -76,12 +72,6 @@ pub async fn pick_folder(app: AppHandle, window: WebviewWindow) -> Result<Option
     Ok(Some(folder.display().to_string()))
 }
 
-/// Text of a dropped file (links, one per line or any text holding links).
-#[tauri::command]
-pub async fn read_text_file(path: String) -> Result<String, String> {
-    read_link_file(Path::new(&path)).await
-}
-
 /// The default-program launch can take a moment on Windows, so it runs off the async
 /// threads.
 async fn launch(path: PathBuf) -> Result<(), String> {
@@ -117,34 +107,6 @@ fn finished_file_path(snapshot: &Snapshot, id: LinkId) -> Result<PathBuf, String
         return Err(format!("The file name is not usable: {}", link.name));
     }
     Ok(Path::new(&package.save_to).join(&link.name))
-}
-
-async fn read_link_file(path: &Path) -> Result<String, String> {
-    let describe = |e: std::io::Error| format!("{}: {e}", path.display());
-    let meta = tokio::fs::metadata(path).await.map_err(describe)?;
-    if !meta.is_file() {
-        return Err(format!("Not a file: {}", path.display()));
-    }
-    if meta.len() > MAX_LINK_FILE_BYTES {
-        return Err(format!(
-            "The file is too large for a list of links: {}",
-            path.display()
-        ));
-    }
-    // The size can change after the check; the cap holds on what is actually read.
-    let mut bytes = Vec::new();
-    let file = tokio::fs::File::open(path).await.map_err(describe)?;
-    file.take(MAX_LINK_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(describe)?;
-    if bytes.len() as u64 > MAX_LINK_FILE_BYTES {
-        return Err(format!(
-            "The file is too large for a list of links: {}",
-            path.display()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 #[cfg(test)]
@@ -230,27 +192,5 @@ mod tests {
         for id in [1, 2, 3, 4, 6, 99] {
             assert!(finished_file_path(&s, LinkId(id)).is_err(), "link {id}");
         }
-    }
-
-    #[tokio::test]
-    async fn text_files_are_read_lossy_and_big_or_missing_ones_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let small = dir.path().join("list.txt");
-        std::fs::write(&small, b"http://a.test/x\xff").unwrap();
-        assert_eq!(
-            read_link_file(&small).await.unwrap(),
-            "http://a.test/x\u{fffd}"
-        );
-
-        let big = dir.path().join("big.bin");
-        std::fs::write(&big, vec![b'a'; MAX_LINK_FILE_BYTES as usize + 1]).unwrap();
-        assert!(read_link_file(&big).await.is_err());
-
-        let exact = dir.path().join("exact.txt");
-        std::fs::write(&exact, vec![b'a'; MAX_LINK_FILE_BYTES as usize]).unwrap();
-        assert!(read_link_file(&exact).await.is_ok());
-
-        assert!(read_link_file(dir.path()).await.is_err());
-        assert!(read_link_file(&dir.path().join("none.txt")).await.is_err());
     }
 }
