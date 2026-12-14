@@ -59,6 +59,8 @@ textarea {
     outline-offset: var(--focus-offset);
 }
 
+/* Read by screen readers, not shown. The 1px values are the technique itself (a box
+   too small to see but not removed from the accessibility tree), not a design size. */
 .visually-hidden {
     position: absolute;
     width: 1px;
