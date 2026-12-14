@@ -12,6 +12,7 @@ use ferrofetch_shared::{
 use url::Url;
 
 use super::actor::{unix_now, Actor};
+use super::confirm::Arrival;
 use super::grouper::{insert_in_order, Grouper};
 use crate::constants::NO_LINKS_FOUND;
 use crate::error::EngineError;
@@ -60,6 +61,9 @@ pub(super) struct GrabberState {
     /// The package each new link was first put in. Its check then regroups it only if
     /// it is still there: a link the user moved meanwhile stays where they put it.
     placed: HashMap<LinkId, PackageId>,
+    /// The paste each link of this session came from, so auto add can keep a paste's
+    /// links together and in order in Downloads.
+    pub paste_of: HashMap<LinkId, u64>,
     next_gen: u64,
     next_intake: u64,
 }
@@ -71,6 +75,7 @@ impl GrabberState {
             pending: HashMap::new(),
             intakes: HashMap::new(),
             placed: HashMap::new(),
+            paste_of: HashMap::new(),
             next_gen: 0,
             next_intake: 0,
         }
@@ -189,6 +194,7 @@ impl Actor {
             let link = grabber_link(id, &url, now, supported);
             let package = self.place_new(link, &intake, &mut grouper);
             self.grabber.placed.insert(id, package);
+            self.grabber.paste_of.insert(id, paste);
             if supported {
                 let gen = self.grabber.begin(id, Some(paste));
                 checks.push((id, gen, url));
@@ -425,7 +431,7 @@ impl Actor {
     pub(super) fn after_grabber_change(&mut self, auto_add: Vec<LinkId>) {
         let start = self.grabber.finished();
         if !auto_add.is_empty() {
-            self.move_to_downloads(auto_add);
+            self.move_to_downloads(auto_add, Arrival::AutoAdd);
         }
         if start.is_empty() {
             self.schedule();
@@ -436,7 +442,7 @@ impl Actor {
             .filter(|p| self.model.package(**p).is_some_and(|p| p.list == ListKind::Grabber))
             .flat_map(|p| self.model.links_of(*p).map(|l| l.id).collect::<Vec<_>>())
             .collect();
-        self.move_to_downloads(links);
+        self.move_to_downloads(links, Arrival::Confirmed);
         self.start();
     }
 }

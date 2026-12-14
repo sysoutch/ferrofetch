@@ -7,7 +7,16 @@ use ferrofetch_shared::{ExtractState, LinkId, LinkState, ListKind, PackageId, Pa
 
 use super::actor::{unix_now, Actor};
 use super::grabber::movable;
-use super::grouper::{insert_in_order, Grouper};
+use super::grouper::{insert_for_paste, Grouper};
+
+/// How links arrive in Downloads, which decides where in a package they go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Arrival {
+    /// The user confirmed them (or a paste's auto start did): after everything there.
+    Confirmed,
+    /// Moved one by one as their checks end: in their paste's order.
+    AutoAdd,
+}
 
 impl Actor {
     /// Moves the selected Grabber links (a selected package: all its links; nothing
@@ -20,14 +29,14 @@ impl Actor {
         } else {
             self.model.expand(&sel)
         };
-        self.move_to_downloads(links);
+        self.move_to_downloads(links, Arrival::Confirmed);
         self.schedule();
     }
 
     /// Package by package, in Grabber order: the movable ones of `links` join the
     /// Downloads package of the same name and folder, or their whole package moves when
     /// all of it goes, or a copy of it is made for them. What stays keeps its package.
-    pub(super) fn move_to_downloads(&mut self, links: Vec<LinkId>) {
+    pub(super) fn move_to_downloads(&mut self, links: Vec<LinkId>, arrival: Arrival) {
         let moving: HashSet<LinkId> = links
             .into_iter()
             .filter(|id| {
@@ -49,11 +58,11 @@ impl Actor {
             }
             let whole = going.len() == p.links.len();
             match downloads.find(&p.name, &p.save_to) {
-                Some(target) => self.join_downloads(going, from, target, &mut downloads),
+                Some(target) => self.join_downloads(going, from, target, arrival, &mut downloads),
                 None if whole => self.move_package_to_downloads(from, &mut downloads),
                 None => {
                     let target = self.copy_to_downloads(from, &mut downloads);
-                    self.join_downloads(going, from, target, &mut downloads);
+                    self.join_downloads(going, from, target, arrival, &mut downloads);
                 }
             }
         }
@@ -95,9 +104,18 @@ impl Actor {
         id
     }
 
-    /// Moves `links` of Grabber package `from` into Downloads package `target`, after
-    /// its links and under names unique there; `from` goes once empty.
-    fn join_downloads(&mut self, links: Vec<LinkId>, from: PackageId, target: PackageId, downloads: &mut Grouper) {
+    /// Moves `links` of Grabber package `from` into Downloads package `target` under
+    /// names unique there: a confirm appends them after everything already there, in
+    /// their Grabber order; auto add keeps each paste together and in paste order (see
+    /// `insert_for_paste`). `from` goes once empty.
+    fn join_downloads(
+        &mut self,
+        links: Vec<LinkId>,
+        from: PackageId,
+        target: PackageId,
+        arrival: Arrival,
+        downloads: &mut Grouper,
+    ) {
         let mut finished_arrived = false;
         let gone: HashSet<LinkId> = links.iter().copied().collect();
         for id in links {
@@ -108,8 +126,15 @@ impl Actor {
                 link.name = name;
                 finished_arrived |= link.enabled && link.state == LinkState::Finished;
             }
+            let paste_of = &self.grabber.paste_of;
             if let Some(p) = self.model.package_mut(target) {
-                insert_in_order(&mut p.links, id);
+                match arrival {
+                    Arrival::Confirmed => p.links.push(id),
+                    Arrival::AutoAdd => {
+                        let paste = paste_of.get(&id).copied();
+                        insert_for_paste(&mut p.links, id, paste, |l| paste_of.get(&l).copied());
+                    }
+                }
             }
             self.touch_link(id);
         }

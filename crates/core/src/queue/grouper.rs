@@ -126,6 +126,25 @@ pub(super) fn insert_in_order(links: &mut Vec<LinkId>, id: LinkId) {
     links.insert(at, id);
 }
 
+/// Where auto add puts link `id` of paste `paste` in a Downloads package: among the
+/// links at the end that came from the same paste, in id (paste) order, and after every
+/// link that did not. Checks of one paste finish in any order; this keeps the paste's
+/// order without moving it in front of links that were there before.
+pub(super) fn insert_for_paste(
+    links: &mut Vec<LinkId>,
+    id: LinkId,
+    paste: Option<u64>,
+    paste_of: impl Fn(LinkId) -> Option<u64>,
+) {
+    let mut at = links.len();
+    if paste.is_some() {
+        while at > 0 && links[at - 1] > id && paste_of(links[at - 1]) == paste {
+            at -= 1;
+        }
+    }
+    links.insert(at, id);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,6 +186,29 @@ mod tests {
         assert_eq!(names[N - 1], format!("download ({N})"));
         let distinct: HashSet<&String> = names.iter().collect();
         assert_eq!(distinct.len(), N);
+    }
+
+    #[test]
+    fn auto_add_keeps_a_paste_together_and_after_others() {
+        let ids = |v: &[u64]| v.iter().map(|i| LinkId(*i)).collect::<Vec<_>>();
+        // Links 10..=19 are paste 1, 20.. paste 2; 1..=9 came before this session.
+        let paste_of = |l: LinkId| match l.0 {
+            10..=19 => Some(1),
+            20.. => Some(2),
+            _ => None,
+        };
+        // Paste 1 arrives out of order after older links the user sorted.
+        let mut links = ids(&[9, 2, 12, 13]);
+        insert_for_paste(&mut links, LinkId(11), Some(1), paste_of);
+        assert_eq!(links, ids(&[9, 2, 11, 12, 13]));
+        // A late link of paste 1 goes after paste 2's links already there.
+        let mut links = ids(&[10, 20, 21]);
+        insert_for_paste(&mut links, LinkId(11), Some(1), paste_of);
+        assert_eq!(links, ids(&[10, 20, 21, 11]));
+        // Without a known paste: at the end.
+        let mut links = ids(&[10, 20]);
+        insert_for_paste(&mut links, LinkId(3), None, paste_of);
+        assert_eq!(links, ids(&[10, 20, 3]));
     }
 
     #[test]

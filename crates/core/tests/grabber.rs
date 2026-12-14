@@ -496,6 +496,93 @@ async fn confirm_moves_to_downloads_and_merges_same_package() {
     assert_eq!(names(&snap, downloads[1]), ["c.bin"]);
 }
 
+/// A Grabber or Downloads package "p" in `folder` holding `links`, as stored lists.
+fn stored_p(id: u64, list: ListKind, folder: &str, links: &[u64]) -> PackageInfo {
+    PackageInfo {
+        id: PackageId(id),
+        list,
+        name: "p".into(),
+        save_to: folder.into(),
+        comment: String::new(),
+        priority: Priority::Default,
+        archive_password: None,
+        auto_extract: false,
+        extract_state: ExtractState::Idle,
+        links: links.iter().map(|l| LinkId(*l)).collect(),
+        added_at: 0,
+        finish_announced: false,
+    }
+}
+
+fn stored_l(id: u64, package: u64) -> LinkInfo {
+    LinkInfo {
+        id: LinkId(id),
+        package_id: PackageId(package),
+        url: format!("http://127.0.0.1:9/{id}.bin"),
+        ..info(&format!("{id}.bin"), "127.0.0.1", Some(1))
+    }
+}
+
+/// Opens an engine on these stored lists (each list's packages in the order given).
+async fn engine_on(data: &TempDir, packages: Vec<PackageInfo>, links: Vec<LinkInfo>) -> Engine {
+    {
+        let store = Store::open(&data.path().join("engine")).unwrap();
+        let upsert_packages = packages.into_iter().enumerate().map(|(i, p)| (p, i as i64)).collect();
+        store.save_batch(&ChangeSet { upsert_links: links, upsert_packages, ..ChangeSet::default() }).unwrap();
+    }
+    Engine::open(config(data.path(), Registry::with_builtin())).await.unwrap()
+}
+
+fn order(snap: &Snapshot, package: u64) -> Vec<u64> {
+    snap.packages.iter().find(|p| p.id == PackageId(package)).unwrap().links.iter().map(|l| l.0).collect()
+}
+
+#[tokio::test]
+async fn confirm_appends_after_everything_in_the_downloads_package() {
+    for (there, arriving, expected) in [(vec![5], vec![3], vec![5, 3]), (vec![9, 2, 5, 7], vec![6], vec![9, 2, 5, 7, 6])] {
+        let data = TempDir::new().unwrap();
+        let folder = data.path().join("dl").display().to_string();
+        let links: Vec<LinkInfo> = there
+            .iter()
+            .map(|id| stored_l(*id, 1))
+            .chain(arriving.iter().map(|id| stored_l(*id, 2)))
+            .collect();
+        let engine = engine_on(
+            &data,
+            vec![stored_p(1, ListKind::Downloads, &folder, &there), stored_p(2, ListKind::Grabber, &folder, &arriving)],
+            links,
+        )
+        .await;
+        engine.confirm(Selection::default()).await.unwrap();
+        assert_eq!(order(&engine.snapshot().await, 1), expected);
+        engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn auto_add_keeps_paste_order_and_pastes_apart() {
+    let (mut h, gate) = gated().await;
+    h.settings(|s| {
+        s.grabber.auto_add = true;
+        s.grabber.check_per_host = 8;
+    })
+    .await;
+    let url = |p: &str| format!("https://{GATE_HOST}/{p}");
+    // a's check is held back, so b and c reach Downloads first.
+    h.add_as("p", &[&url("wait/a.bin"), &url("now/b.bin"), &url("now/c.bin")]).await;
+    h.until("b and c moved", |s| s.links.iter().filter(|l| list_of(s, l) == ListKind::Downloads).count() == 2).await;
+    gate.open.add_permits(1);
+    let snap = h.until("a moved", |s| in_list(s, ListKind::Downloads).len() == 3).await;
+    assert_eq!(in_list(&snap, ListKind::Downloads), ["a.bin", "b.bin", "c.bin"]);
+    // A second paste, again out of order, lands after the whole first one.
+    h.add_as("p", &[&url("wait/e.bin"), &url("now/f.bin")]).await;
+    h.until("f moved", |s| in_list(s, ListKind::Downloads).len() == 4).await;
+    gate.open.add_permits(1);
+    let snap = h.until("e moved", |s| in_list(s, ListKind::Downloads).len() == 5).await;
+    assert_eq!(in_list(&snap, ListKind::Downloads), ["a.bin", "b.bin", "c.bin", "e.bin", "f.bin"]);
+    assert_eq!(packages(&snap, ListKind::Downloads).len(), 1);
+}
+
 #[tokio::test]
 async fn auto_add_skips_the_grabber() {
     let mut h = harness().await;
