@@ -214,5 +214,21 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
         "notice",
         Closure::new(move |kind: JsValue| i.emit(model::debug_notice(&kind_of(kind)))),
     );
+    // `settingsStats()`: what the mock's settings look like, to check saves from the console.
+    let i = Rc::clone(inner);
+    let stats = Closure::<dyn Fn() -> JsValue>::new(move || {
+        let model = i.model.borrow();
+        let text = serde_json::json!({
+            "revision": model.settings.revision,
+            "refusedSaves": model.refused_saves,
+            "learnedPasswords": model.settings.extraction.passwords.len(),
+            "theme": model.settings.appearance.theme,
+            "clipboardWatch": model.settings.grabber.clipboard_watch,
+        })
+        .to_string();
+        js_sys::JSON::parse(&text).unwrap_or(JsValue::NULL)
+    });
+    let _ = js_sys::Reflect::set(&triggers, &"settingsStats".into(), stats.as_ref());
+    stats.forget();
     let _ = js_sys::Reflect::set(&window, &DEBUG_GLOBAL.into(), &triggers);
 }

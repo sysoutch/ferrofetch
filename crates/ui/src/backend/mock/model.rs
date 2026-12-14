@@ -38,6 +38,8 @@ pub struct Model {
     pub prompts: Vec<UserPrompt>,
     pub next_id: u64,
     pub rng: u64,
+    /// Saves refused as based on an older revision, for the debug triggers.
+    pub refused_saves: u32,
 }
 
 type Outcome = Result<(Value, Vec<EngineEvent>), String>;
@@ -188,6 +190,7 @@ impl Model {
                 // the login list stays the engine's own.
                 let mut new: Settings = arg(args, "s")?;
                 if new.revision != self.settings.revision {
+                    self.refused_saves += 1;
                     return Err(SETTINGS_CHANGED_MEANWHILE.into());
                 }
                 new.login_hosts = self.settings.login_hosts.clone();

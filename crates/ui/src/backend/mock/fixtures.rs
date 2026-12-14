@@ -163,6 +163,7 @@ impl Builder {
             prompts: Vec::new(),
             next_id: self.next_id,
             rng: RNG_SEED,
+            refused_saves: 0,
         }
     }
 }
