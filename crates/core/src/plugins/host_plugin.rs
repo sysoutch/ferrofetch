@@ -85,7 +85,10 @@ pub trait HostPlugin: Send + Sync {
     /// Name, size and availability, without downloading the file.
     async fn check(&self, cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError>;
     /// What to download right now. `answer` is the user's reply to this link's last
-    /// `Ask`, given to the run that follows it.
+    /// `Ask`. It is given to every call for the link from then on (after a `Wait`, a
+    /// failed download, a stop and start) until the link is finished, failed or skipped,
+    /// stopped by hand, reset or removed. Returning `Ask` again (the answer was wrong)
+    /// shows a new question, and its answer replaces the old one.
     async fn resolve(
         &self,
         cx: &PluginContext,

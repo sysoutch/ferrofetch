@@ -70,7 +70,10 @@ impl Actor {
                     self.host_answer.insert(link, text);
                     self.set_state(link, LinkState::Queued);
                 }
-                (PromptAbout::Host, _) => self.set_state(link, LinkState::Stopped),
+                (PromptAbout::Host, _) => {
+                    self.host_answer.remove(&link);
+                    self.set_state(link, LinkState::Stopped);
+                }
             }
         }
         self.emit(EngineEvent::PromptClosed(id));

@@ -2410,16 +2410,26 @@ async fn waiting_counts_down_then_downloads() {
     let plugin = ScriptPlugin::new(HostRules::default());
     let mut h = plugin_harness(&plugin).await;
     h.settings(|s| s.general.max_downloads = 1).await;
-    plugin.script("/s/w.bin", vec![Step::Answer(Resolved::Wait { seconds: 2 })]);
+    plugin.script("/s/w.bin", vec![Step::Answer(Resolved::Wait { seconds: 3 })]);
     let w = h.file("/s/w.bin", 5_000, 1, None);
     let other = h.file("/other.bin", 5_000, 2, None);
     let (_, l) = h.add("p", &[w, other]).await;
     let mut rx = h.engine.subscribe();
     h.engine.start().await;
     let seen = states_until(&mut rx, l[0].id, |s| *s == LinkState::Finished).await;
-    let wait_2 = seen.iter().position(|s| *s == LinkState::Waiting { seconds_left: 2 });
-    let wait_1 = seen.iter().position(|s| *s == LinkState::Waiting { seconds_left: 1 });
-    assert!(wait_2.is_some() && wait_1 > wait_2, "counts down 2, 1: {seen:?}");
+    // The 1 s countdown ticks at a phase of its own (and Windows timers are coarse), so
+    // which whole seconds get shown varies; what holds is: 3 first, then falling, with
+    // at least one tick shown before the wait is over.
+    let shown: Vec<u32> = seen
+        .iter()
+        .filter_map(|s| match s {
+            LinkState::Waiting { seconds_left } => Some(*seconds_left),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(shown[0], 3, "{seen:?}");
+    assert!(shown.len() >= 2, "{seen:?}");
+    assert!(shown.windows(2).all(|w| w[0] > w[1]), "{seen:?}");
     assert_eq!(seen.last(), Some(&LinkState::Finished));
     assert_eq!(seen[seen.len() - 2], LinkState::Downloading, "{seen:?}");
     // The waiting link held no slot: with one slot, the other link ran during the wait.
@@ -2721,4 +2731,115 @@ async fn host_rule_not_resumable_gives_one_connection() {
     assert_eq!(connections_used(rules, true).await, 1);
     // The plain link on the same server is not under the scripted plugin's rules.
     assert!(connections_used(HostRules::default(), false).await > 1);
+}
+
+// ---------------------------------------------------------------- a host answer belongs to the link
+
+fn ask(text: &str) -> Step {
+    Step::Answer(Resolved::Ask { text: text.into() })
+}
+
+/// Starts the engine, waits for the plugin's question and answers it with `answer`.
+async fn answer_first_prompt(rx: &mut Receiver<EngineEvent>, h: &Harness, answer: &str) -> u64 {
+    let prompt = wait_for(rx, |e| plugin_prompt(e).is_some()).await;
+    let (id, _) = plugin_prompt(&prompt).unwrap();
+    h.engine.answer_prompt(id, PromptAnswer::Text(answer.into())).await;
+    id
+}
+
+fn some(s: &str) -> Option<String> {
+    Some(s.to_string())
+}
+
+#[tokio::test]
+async fn answer_is_kept_through_a_host_wait() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    plugin.script("/s/a.bin", vec![ask("Password?"), Step::Answer(Resolved::Wait { seconds: 1 })]);
+    let u = h.file("/s/a.bin", 3_000, 1, None);
+    h.add("p", &[u]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    answer_first_prompt(&mut rx, &h, "pw").await;
+    h.until("finished", all_finished).await;
+    assert_eq!(plugin.calls("/s/a.bin"), [None, some("pw"), some("pw")]);
+}
+
+#[tokio::test]
+async fn answer_is_kept_through_a_retryable_download_error() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    plugin.script("/s/a.bin", vec![ask("Password?")]);
+    let b = Behaviour { fail_first: 1, ..Behaviour::default() };
+    let u = h.server.add_file("/s/a.bin", pattern_bytes(3_000, 2), b);
+    h.add("p", &[u]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    answer_first_prompt(&mut rx, &h, "pw").await;
+    h.until("finished", all_finished).await;
+    assert_eq!(h.server.hits("/s/a.bin"), 2, "the first GET got a 503, the retry the file");
+    assert_eq!(plugin.calls("/s/a.bin"), [None, some("pw"), some("pw")]);
+}
+
+#[tokio::test]
+async fn answer_is_kept_through_a_global_stop() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    plugin.script("/s/a.bin", vec![ask("Password?"), Step::Hang]);
+    let u = h.file("/s/a.bin", 3_000, 3, None);
+    h.add("p", &[u]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    answer_first_prompt(&mut rx, &h, "pw").await;
+    h.until("resolving with the answer", |_| plugin.calls("/s/a.bin").len() == 2).await;
+    h.engine.stop().await;
+    h.engine.start().await;
+    // The stop's own `Stopped` comes first; the run after the restart ends with the next.
+    let (mut prompts, mut restarted) = (0, false);
+    wait_for(&mut rx, |e| {
+        prompts += usize::from(plugin_prompt(e).is_some());
+        restarted |= *e == EngineEvent::RunStateChanged(RunState::Running);
+        restarted && *e == EngineEvent::RunStateChanged(RunState::Stopped)
+    })
+    .await;
+    assert!(all_finished(&h.engine.snapshot().await));
+    assert_eq!(prompts, 0, "no second question");
+    assert_eq!(plugin.calls("/s/a.bin"), [None, some("pw"), some("pw")]);
+}
+
+#[tokio::test]
+async fn asking_again_replaces_the_answer() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    let wait = Step::Answer(Resolved::Wait { seconds: 1 });
+    plugin.script("/s/a.bin", vec![ask("Password?"), ask("Wrong, again?"), wait]);
+    let u = h.file("/s/a.bin", 3_000, 4, None);
+    h.add("p", &[u]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let first = answer_first_prompt(&mut rx, &h, "wrong").await;
+    let prompt = wait_for(&mut rx, |e| plugin_prompt(e).is_some()).await;
+    let (second, text) = plugin_prompt(&prompt).unwrap();
+    assert_ne!(second, first);
+    assert_eq!(text, "Wrong, again?");
+    h.engine.answer_prompt(second, PromptAnswer::Text("right".into())).await;
+    h.until("finished", all_finished).await;
+    assert_eq!(plugin.calls("/s/a.bin"), [None, some("wrong"), some("right"), some("right")]);
+}
+
+#[tokio::test]
+async fn finished_then_reset_asks_from_scratch() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    plugin.script("/s/a.bin", vec![ask("Password?")]);
+    let u = h.file("/s/a.bin", 3_000, 5, None);
+    let (_, l) = h.add("p", &[u]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    answer_first_prompt(&mut rx, &h, "pw").await;
+    h.until("finished", |s| all_finished(s) && s.run_state == RunState::Stopped).await;
+    h.engine.reset(links(&[&l[0]])).await;
+    h.engine.start().await;
+    h.until("finished again", |s| all_finished(s) && s.run_state == RunState::Stopped).await;
+    assert_eq!(plugin.calls("/s/a.bin"), [None, some("pw"), None]);
 }

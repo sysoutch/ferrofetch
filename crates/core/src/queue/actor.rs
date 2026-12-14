@@ -110,7 +110,11 @@ pub(crate) struct Actor {
     pub(super) retry_attempt: HashMap<LinkId, u32>,
     /// A "file exists" answer waiting for the link's next run.
     pub(super) exists_answer: HashMap<LinkId, ExistsChoice>,
-    /// The user's answer to a host plugin's question, waiting for the link's next run.
+    /// The user's answer to a host plugin's question. It belongs to the link, not to one
+    /// run: every resolve gets it until the link is finished, failed or skipped (`settle`),
+    /// stopped by hand, reset or removed, or the plugin asks again and the new answer
+    /// replaces it. A global stop or a file move keeps it, so an interruption never
+    /// makes the user answer twice.
     pub(super) host_answer: HashMap<LinkId, String>,
     /// Packages whose completeness the command or report being handled may have
     /// changed, in the order they were named. Judged once each when it is done (see
@@ -570,7 +574,8 @@ impl Actor {
             .remove(&id)
             .unwrap_or_else(|| ExistsChoice::from_policy(self.settings.general.file_exists));
         let attempt = self.retry_attempt.remove(&id).unwrap_or(0);
-        let answer = self.host_answer.remove(&id);
+        // Kept, not taken: every resolve of the link gets it (see `host_answer`).
+        let answer = self.host_answer.get(&id).cloned();
         self.waiting.remove(&id);
         self.next_run += 1;
         let run = self.next_run;
@@ -703,6 +708,8 @@ impl Actor {
     pub(super) fn settle(&mut self, id: LinkId, state: LinkState) {
         let finished = state == LinkState::Finished;
         let done = finished || matches!(state, LinkState::Skipped { .. });
+        // Every state that comes through here is an end state.
+        self.host_answer.remove(&id);
         self.set_state(id, state);
         let Some((package, enabled)) = self.model.link(id).map(|l| (l.package_id, l.enabled)) else {
             return;
