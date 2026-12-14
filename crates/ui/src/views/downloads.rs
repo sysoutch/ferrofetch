@@ -207,7 +207,14 @@ fn ask_remove(
     sel: Selection,
     with_files: bool,
 ) {
-    if sel.packages.is_empty() && sel.links.is_empty() {
+    // Exactly what the dialog counts is sent: the links as they are now. A link added
+    // to a package while the dialog is open stays, and so does its package (the
+    // engine drops a package only when it is left without links).
+    let sel = Selection {
+        packages: Vec::new(),
+        links: links_in(&sel).iter().map(|l| l.id).collect(),
+    };
+    if sel.links.is_empty() {
         return;
     }
     let (packages, links) = removal_counts(&sel);
@@ -240,6 +247,11 @@ fn ask_remove(
 /// are reset at once.
 fn reset_or_ask(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>, sel: Selection) {
     let links = links_in(&sel);
+    // The links counted now are the links reset, whatever arrives meanwhile.
+    let sel = Selection {
+        packages: Vec::new(),
+        links: links.iter().map(|l| l.id).collect(),
+    };
     let with_data = links
         .iter()
         .filter(|l| l.state == LinkState::Finished || l.bytes_loaded > 0)
