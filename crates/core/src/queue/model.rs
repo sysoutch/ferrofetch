@@ -106,6 +106,12 @@ impl Model {
         Some(link)
     }
 
+    /// Takes the link out of the model only; the caller takes it out of its package's
+    /// order (in one pass for many links, where `remove_link` would scan per link).
+    pub fn take_link(&mut self, id: LinkId) -> Option<LinkInfo> {
+        self.links.remove(&id)
+    }
+
     /// Takes the package and all its links out.
     pub fn remove_package(&mut self, id: PackageId) -> Option<(PackageInfo, Vec<LinkInfo>)> {
         let p = self.packages.remove(&id)?;

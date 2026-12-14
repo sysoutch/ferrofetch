@@ -53,14 +53,18 @@ pub fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     if !taken(name) {
         return name.to_string();
     }
-    let (stem, extension) = split_extension(name);
     (FIRST_COPY_NUMBER..)
-        .map(|n| match extension {
-            Some(ext) => format!("{stem} ({n}).{ext}"),
-            None => format!("{stem} ({n})"),
-        })
+        .map(|n| numbered_name(name, n))
         .find(|candidate| !taken(candidate))
         .expect("an unbounded range always yields a free name")
+}
+
+/// `name` as its `n`-th copy: `a (n).zip`.
+pub fn numbered_name(name: &str, n: u32) -> String {
+    match split_extension(name) {
+        (stem, Some(ext)) => format!("{stem} ({n}).{ext}"),
+        (stem, None) => format!("{stem} ({n})"),
+    }
 }
 
 /// `(stem, Some(ext))` for a name with an extension; a leading dot alone is not one.

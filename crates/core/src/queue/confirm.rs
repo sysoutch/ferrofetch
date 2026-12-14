@@ -99,6 +99,7 @@ impl Actor {
     /// its links and under names unique there; `from` goes once empty.
     fn join_downloads(&mut self, links: Vec<LinkId>, from: PackageId, target: PackageId, downloads: &mut Grouper) {
         let mut finished_arrived = false;
+        let gone: HashSet<LinkId> = links.iter().copied().collect();
         for id in links {
             let Some(name) = self.model.link(id).map(|l| l.name.clone()) else { continue };
             let name = downloads.take_name(&self.model, target, &name);
@@ -107,13 +108,14 @@ impl Actor {
                 link.name = name;
                 finished_arrived |= link.enabled && link.state == LinkState::Finished;
             }
-            if let Some(p) = self.model.package_mut(from) {
-                p.links.retain(|l| *l != id);
-            }
             if let Some(p) = self.model.package_mut(target) {
                 insert_in_order(&mut p.links, id);
             }
             self.touch_link(id);
+        }
+        // One pass, not one per link: a confirm can move thousands.
+        if let Some(p) = self.model.package_mut(from) {
+            p.links.retain(|l| !gone.contains(l));
         }
         if finished_arrived {
             self.unannounce(target);

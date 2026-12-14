@@ -931,7 +931,12 @@ impl HostPlugin for Instant {
         Ok(Vec::new())
     }
     async fn check(&self, _cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError> {
-        let name = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or_default().to_string();
+        // `download?id=N` is named `file-N.bin` by the "server", as hosters do.
+        let id = url.query_pairs().find(|(k, _)| k == "id").map(|(_, v)| v.into_owned());
+        let name = match id {
+            Some(id) => format!("file-{id}.bin"),
+            None => url.path_segments().and_then(|mut s| s.next_back()).unwrap_or_default().to_string(),
+        };
         Ok(CheckResult { name, size: Some(1), availability: Availability::Online, resumable: Some(true), checksum: None })
     }
     async fn resolve(&self, _cx: &PluginContext, url: &Url, _answer: Option<String>) -> Result<Resolved, PluginError> {
@@ -974,6 +979,55 @@ async fn a_huge_paste_reaches_the_list_in_a_few_batches() {
     h.engine.add_links(request(&text)).await.unwrap();
     assert_eq!(h.engine.snapshot().await.links.len(), LINKS);
     let _ = &mut h.rx;
+}
+
+#[tokio::test]
+async fn a_huge_paste_of_one_url_name_is_named_and_regrouped_quickly() {
+    const LINKS: usize = 10_000;
+    let mut h = harness_with(Registry::with(vec![Arc::new(Instant)])).await;
+    h.settings(|s| s.grabber.check_parallel = 16).await;
+    let text: String = (0..LINKS).map(|i| format!("https://{INSTANT_HOST}/download?id={i}\n")).collect();
+    // Generous: only a hang (quadratic naming or regrouping) misses it.
+    let guard = Duration::from_secs(120);
+    tokio::time::timeout(guard, h.engine.add_links(request(&text))).await.expect("the paste took too long").unwrap();
+    let snap = h.engine.snapshot().await;
+    assert_eq!(snap.links.len(), LINKS);
+    let names: std::collections::HashSet<&str> = snap.links.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(names.len(), LINKS, "every link has its own name");
+    assert!(names.contains("download") && names.contains(format!("download ({LINKS})").as_str()));
+    // After the checks every link has the server's name and leaves the shared package.
+    let mut rx = h.engine.subscribe();
+    let snap = tokio::time::timeout(
+        guard,
+        until_on_for(&h.engine, &mut rx, guard, |s| s.links.iter().all(|l| l.state != LinkState::Checking)),
+    )
+    .await
+    .expect("the checks took too long");
+    assert_eq!(snap.links.len(), LINKS);
+    assert_eq!(packages(&snap, ListKind::Grabber).len(), LINKS);
+    assert!(snap.links.iter().all(|l| l.name.starts_with("file-")));
+    let _ = &mut h.rx;
+}
+
+/// `until_on` with its own deadline, for waits longer than `WAIT`.
+async fn until_on_for(
+    engine: &Engine,
+    rx: &mut Receiver<EngineEvent>,
+    limit: Duration,
+    f: impl Fn(&Snapshot) -> bool,
+) -> Snapshot {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let snap = engine.snapshot().await;
+        if f(&snap) {
+            return snap;
+        }
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(_)) | Ok(Err(RecvError::Lagged(_))) => {}
+            Ok(Err(RecvError::Closed)) => panic!("event stream closed"),
+            Err(_) => panic!("timed out"),
+        }
+    }
 }
 
 // ---------------------------------------------------------------- changes while checking

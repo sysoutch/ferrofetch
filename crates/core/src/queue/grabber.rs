@@ -202,6 +202,7 @@ impl Actor {
             let placed = self.grabber.placed.remove(&id);
             self.finish_link(id, Some(paste), placed, &mut grouper, &mut auto_add);
         }
+        self.settle_leavers(&mut grouper);
         self.spawn_checks(checks);
         // Unsupported links are never auto added; the list stays empty.
         debug_assert!(auto_add.is_empty());
@@ -279,6 +280,7 @@ impl Actor {
                 self.grabber.finish_one(paste);
             }
         }
+        self.settle_leavers(&mut grouper);
         self.after_grabber_change(auto_add);
     }
 
@@ -385,16 +387,22 @@ impl Actor {
         self.touch_package(target);
     }
 
-    /// Takes `id` out of the order of `package` (it stays in the model); an emptied
-    /// package is removed.
+    /// `id` leaves the order of `package` once this change ends (`settle_leavers`).
     fn leave_package(&mut self, id: LinkId, package: PackageId, grouper: &mut Grouper) {
-        let Some(p) = self.model.package_mut(package) else { return };
-        p.links.retain(|l| *l != id);
-        if p.links.is_empty() {
-            grouper.forget_package(package);
-            self.drop_package(package);
-        } else {
-            self.touch_package(package);
+        grouper.leave(package, id);
+        self.touch_package(package);
+    }
+
+    /// Takes the links that left packages during this change out of their order, one
+    /// pass per package; a package left empty is removed.
+    pub(super) fn settle_leavers(&mut self, grouper: &mut Grouper) {
+        for (package, gone) in grouper.leavers() {
+            let Some(p) = self.model.package_mut(package) else { continue };
+            p.links.retain(|l| !gone.contains(l));
+            if p.links.is_empty() {
+                grouper.forget_package(package);
+                self.drop_package(package);
+            }
         }
     }
 
@@ -405,7 +413,7 @@ impl Actor {
         grouper.release_name(&self.model, package, &name);
         self.grabber.cancel(id);
         self.leave_package(id, package, grouper);
-        self.model.remove_link(id);
+        self.model.take_link(id);
         self.forget_link(id);
     }
 

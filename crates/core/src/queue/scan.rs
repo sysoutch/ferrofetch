@@ -36,6 +36,7 @@ impl Actor {
                 self.take_in(urls, intake);
                 let mut grouper = Grouper::new(&self.model, ListKind::Grabber);
                 self.drop_grabber_link(id, &mut grouper);
+                self.settle_leavers(&mut grouper);
                 None
             }
             Ok(urls) if urls.is_empty() => Some(format!("No file links were found on {}.", link.url)),

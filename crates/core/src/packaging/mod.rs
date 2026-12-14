@@ -11,7 +11,7 @@ mod placeholders;
 
 pub use filter::is_filtered;
 pub use grabber::{place, Overrides, Placement};
-pub use grouping::{package_name_for, same_package, unique_name};
+pub use grouping::{numbered_name, package_name_for, same_package, unique_name};
 pub use matching::matches;
 pub use packagizer::apply_packagizer;
 pub use placeholders::{expand_placeholders, LocalDate, Placeholders};
