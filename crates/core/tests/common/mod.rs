@@ -50,9 +50,20 @@ pub async fn harness() -> Harness {
 }
 
 pub async fn harness_with_secrets(secrets: Arc<dyn SecretStore>) -> Harness {
+    harness_full(secrets, Registry::with_builtin()).await
+}
+
+/// Like `harness`, with `registry`'s plugins instead of the built-in ones.
+pub async fn harness_with_registry(registry: Registry) -> Harness {
+    harness_full(Arc::new(MemorySecrets::default()), registry).await
+}
+
+pub async fn harness_full(secrets: Arc<dyn SecretStore>, registry: Registry) -> Harness {
     let data = TempDir::new().unwrap();
     let downloads = data.path().join("downloads");
-    let engine = Engine::open(config(&data.path().join("engine"), &downloads, secrets.clone())).await.unwrap();
+    let mut cfg = config(&data.path().join("engine"), &downloads, secrets.clone());
+    cfg.registry = Arc::new(registry);
+    let engine = Engine::open(cfg).await.unwrap();
     let rx = engine.subscribe();
     let h = Harness { engine, rx, server: TestServer::start().await, secrets, data, downloads };
     h.settings(|s| {

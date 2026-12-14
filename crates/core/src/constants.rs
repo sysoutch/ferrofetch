@@ -165,3 +165,11 @@ pub const TOOL_STDERR_LINES: usize = 20;
 
 /// Longest failure reason taken from the tool's own words, as shown in the link row.
 pub const MAX_TOOL_MESSAGE_CHARS: usize = 300;
+
+/// Least speed a tool download is given when the speed limit is shared among the
+/// downloads, so a tiny limit over many slots never asks the tool for (almost) nothing.
+pub const TOOL_MIN_RATE_BPS: u64 = 1024;
+
+/// Reason shown on a video part link that no plugin takes any more.
+pub const VIDEO_SITES_OFF_REASON: &str =
+    "Video sites are switched off, or this host is no longer on the list (Settings, Video sites)";

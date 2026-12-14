@@ -10,7 +10,7 @@ use url::Url;
 use super::host_plugin::{
     CheckResult, DownloadTarget, HostPlugin, HostRules, PluginContext, PluginError, Resolved,
 };
-use crate::links::{normalize_for_dedupe, strip_url_credentials};
+use crate::links::{media_part, normalize_for_dedupe, strip_url_credentials};
 use crate::transfer::{checksum_from_headers, checksum_from_url, file_name_from_response};
 use ferrofetch_shared::Availability;
 
@@ -68,7 +68,9 @@ impl HostPlugin for DirectHttp {
     }
 
     fn handles(&self, url: &Url) -> bool {
-        matches!(url.scheme(), "http" | "https")
+        // A video part link stands for something only the video tool can fetch; fetched
+        // as a file it would save the page.
+        matches!(url.scheme(), "http" | "https") && media_part(url).is_none()
     }
 
     fn rules(&self, _host: &str) -> HostRules {
@@ -266,6 +268,15 @@ mod tests {
         }
         // The query does not count: the path names the file.
         assert!(!has_file_extension(&Url::parse("http://h/get.php?f=a.zip").unwrap()));
+    }
+
+    #[test]
+    fn part_links_are_not_files() {
+        let page = Url::parse("https://v.test/watch?v=1").unwrap();
+        assert!(DirectHttp.handles(&page));
+        assert!(!DirectHttp.handles(&Url::parse("https://v.test/watch?v=1#ferrofetch-part=video").unwrap()));
+        // Any other fragment is the page's own.
+        assert!(DirectHttp.handles(&Url::parse("https://v.test/a.zip#top").unwrap()));
     }
 
     #[test]

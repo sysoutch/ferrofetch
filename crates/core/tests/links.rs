@@ -44,7 +44,7 @@ fn url(s: &str) -> Url {
 }
 
 fn cx() -> PluginContext {
-    PluginContext { client: reqwest::Client::new(), basic_auth: None }
+    PluginContext { client: reqwest::Client::new(), basic_auth: None, download: None }
 }
 
 // ---------------------------------------------------------------- finding links
@@ -290,7 +290,7 @@ async fn check_other_errors_are_unknown_not_failures() {
     assert_eq!(got.availability, Availability::Unknown);
     assert_eq!(got.name, "secret.zip");
     // With the login it is online.
-    let with_login = PluginContext { client: reqwest::Client::new(), basic_auth: Some(("u".into(), "p".into())) };
+    let with_login = PluginContext { client: reqwest::Client::new(), basic_auth: Some(("u".into(), "p".into())), download: None };
     let got = DirectHttp.check(&with_login, &url(&u)).await.unwrap();
     assert_eq!((got.availability, got.size), (Availability::Online, Some(100)));
     // Nothing listens on the port.

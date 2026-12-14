@@ -6,7 +6,9 @@
 //! file only for a link that finished it; a `.part` and its state unless another link
 //! is downloading to that file) and a file job
 //! moves them off the runtime. If any file cannot move, the change is not applied,
-//! moved files go back, and the user is told what and why.
+//! moved files go back, and the user is told what and why. A video tool's work folder
+//! does not move: once the files are in place, the one in the old folder is removed and
+//! the tool starts over in the new one.
 
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -19,6 +21,7 @@ use tokio::sync::watch;
 use super::actor::{Actor, Intent};
 use super::{Internal, Reply};
 use crate::constants::COPY_BLOCK;
+use crate::transfer::tool::tool_work_dir;
 use crate::transfer::{part_path_for, state_path_for};
 
 /// One link's old and new location.
@@ -109,6 +112,7 @@ impl Actor {
                 finished: self.model.owns_finished_file(r.link),
                 // A partial file another link is downloading there stays with that link.
                 partial: !foreign.contains(&r.from),
+                stale_work: stale_work(r),
             })
             .collect();
         let cancel = self.file_cancel.clone();
@@ -155,6 +159,16 @@ struct FileMove {
     finished: bool,
     /// A `.part` (and its state) at `from` is the link's own.
     partial: bool,
+    /// The link's tool work folder at the old place, when the move takes the link to
+    /// another folder: removed once the files are in place.
+    stale_work: Option<PathBuf>,
+}
+
+/// The tool work folder `r` leaves behind: the old one, unless the link stays in the
+/// same folder (only its name changes), where the tool's partial files still serve.
+fn stale_work(r: &Relocation) -> Option<PathBuf> {
+    let (old, new) = (tool_work_dir(&r.from, r.link), tool_work_dir(&r.to, r.link));
+    (old != new).then_some(old)
 }
 
 /// How a file reached its new place.
@@ -170,7 +184,31 @@ enum Moved {
 type Mover<'a> = &'a dyn Fn(&Path, &Path, &AtomicBool) -> io::Result<Moved>;
 
 fn move_all(moves: &[FileMove], cancel: &AtomicBool) -> MoveResult {
-    move_all_with(moves, cancel, &move_file)
+    let note = move_all_with(moves, cancel, &move_file)?;
+    Ok(join_notes(note, remove_stale_work(moves)))
+}
+
+/// Removes the tool work folders the moved links left behind (a missing one is fine);
+/// a note naming those that could not be removed. Partial files only: losing them costs
+/// a fresh start of the tool, never a finished file.
+fn remove_stale_work(moves: &[FileMove]) -> Option<String> {
+    let mut note = String::new();
+    for dir in moves.iter().filter_map(|m| m.stale_work.as_ref()) {
+        match fs::remove_dir_all(dir) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                note.push_str(&format!("The old work folder {} could not be deleted ({e}). ", dir.display()));
+            }
+            _ => {}
+        }
+    }
+    (!note.is_empty()).then(|| note.trim_end().to_string())
+}
+
+fn join_notes(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b),
+    }
 }
 
 /// Moves the files that exist: the finished file of a finished link, and the link's own
@@ -328,7 +366,26 @@ mod tests {
     use super::*;
 
     fn plan(from: &Path, to: &Path, finished: bool) -> Vec<FileMove> {
-        vec![FileMove { from: from.to_path_buf(), to: to.to_path_buf(), finished, partial: true }]
+        let r = Relocation { link: LinkId(7), from: from.to_path_buf(), to: to.to_path_buf() };
+        vec![FileMove { from: from.to_path_buf(), to: to.to_path_buf(), finished, partial: true, stale_work: stale_work(&r) }]
+    }
+
+    #[test]
+    fn the_old_work_folder_goes_only_when_the_folder_changes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let go = AtomicBool::new(false);
+        let a = dir.path().join("a.mp4");
+        let work = tool_work_dir(&a, LinkId(7));
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("media.mp4.part"), "part").unwrap();
+        // Renamed in the same folder: the tool's partial files still serve.
+        move_all(&plan(&a, &dir.path().join("b.mp4"), false), &go).unwrap();
+        assert!(work.join("media.mp4.part").exists());
+        // Moved to another folder: the old work folder is removed, a missing one is fine.
+        let far = dir.path().join("far").join("a.mp4");
+        assert_eq!(move_all(&plan(&a, &far, false), &go), Ok(None));
+        assert!(!work.exists());
+        assert_eq!(move_all(&plan(&a, &far, false), &go), Ok(None));
     }
 
     #[test]

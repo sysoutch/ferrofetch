@@ -4,7 +4,7 @@ mod bucket;
 
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tokio::sync::Notify;
+use tokio::sync::{watch, Notify};
 use tokio::time::Instant;
 
 use crate::constants::PAUSE_TRICKLE_BPS;
@@ -35,6 +35,9 @@ pub struct Limiter {
     changed: Notify,
     /// The bucket works on offsets from here, which keeps it independent of the real clock.
     origin: Instant,
+    /// Whether pause is on, for transfers that cannot trickle (an external tool must be
+    /// ended while paused, and started again after).
+    paused: watch::Sender<bool>,
 }
 
 impl Limiter {
@@ -43,6 +46,7 @@ impl Limiter {
             state: Mutex::new(State { limit: None, paused: false, bucket: None }),
             changed: Notify::new(),
             origin: Instant::now(),
+            paused: watch::Sender::new(false),
         })
     }
 
@@ -59,6 +63,13 @@ impl Limiter {
         let mut state = self.lock();
         state.paused = paused;
         self.apply_rate(&mut state);
+        // Only a real change wakes the watchers, so a repeated call restarts nothing.
+        self.paused.send_if_modified(|now| std::mem::replace(now, paused) != paused);
+    }
+
+    /// True while paused; changes when `set_paused` changes it.
+    pub fn pause_watch(&self) -> watch::Receiver<bool> {
+        self.paused.subscribe()
     }
 
     /// Waits until `n` bytes may be used. Never waits while unlimited.
@@ -115,6 +126,22 @@ mod tests {
 
     use super::*;
     use crate::constants::READ_BLOCK;
+
+    #[test]
+    fn the_pause_watch_follows_pause_and_only_its_changes() {
+        let limiter = Limiter::unlimited();
+        let mut watch = limiter.pause_watch();
+        assert!(!*watch.borrow_and_update());
+        limiter.set_paused(true);
+        assert!(watch.has_changed().unwrap());
+        assert!(*watch.borrow_and_update());
+        limiter.set_paused(true);
+        assert!(!watch.has_changed().unwrap(), "the same state again is no change");
+        limiter.set_limit(Some(1000));
+        assert!(!watch.has_changed().unwrap(), "a limit is not a pause");
+        limiter.set_paused(false);
+        assert!(!*watch.borrow_and_update());
+    }
 
     /// Virtual time: no wall-clock margins, so the assertions are exact.
     #[tokio::test(start_paused = true)]

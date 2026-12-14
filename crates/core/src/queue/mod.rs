@@ -66,7 +66,9 @@ pub(crate) enum Command {
     UpdateLink(LinkPatch, Reply),
     Merge(Selection, String, Reply),
     Split(Vec<LinkId>, String, Reply),
-    UpdateSettings(Settings, Reply<Result<(), EngineError>>),
+    // Boxed: the settings are by far the largest payload, and every message is as big
+    // as its largest kind.
+    UpdateSettings(Box<Settings>, Reply<Result<(), EngineError>>),
     SetLogin { host: String, user: String, password: String, reply: Reply<Result<(), EngineError>> },
     RemoveLogin(String, Reply<Result<(), EngineError>>),
     SetProxyPassword { host: String, port: u16, password: Option<String>, reply: Reply<Result<(), EngineError>> },

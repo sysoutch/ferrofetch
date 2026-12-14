@@ -90,6 +90,7 @@ async fn run_checks(items: Vec<(LinkId, u64, Url)>, tools: Tools) {
             let cx = PluginContext {
                 client: client.clone(),
                 basic_auth: url.host_str().and_then(|h| logins.get(h)).cloned(),
+                download: None,
             };
             let (checker, registry) = (tools.checker.clone(), tools.registry.clone());
             async move {
@@ -132,7 +133,7 @@ async fn scan(tools: &Tools, url: &Url) -> Result<Vec<Url>, String> {
     let host = url.host_str().unwrap_or_default().to_string();
     let logins = logins_for(tools, HashSet::from([host.clone()])).await;
     let client = tools.clients.pick().await.map_err(str::to_string)?;
-    let cx = PluginContext { client, basic_auth: logins.get(&host).cloned() };
+    let cx = PluginContext { client, basic_auth: logins.get(&host).cloned(), download: None };
     match AssertUnwindSafe(plugin.crawl(&cx, url)).catch_unwind().await {
         Ok(Ok(found)) => Ok(found),
         Ok(Err(e)) => Err(e.to_string()),

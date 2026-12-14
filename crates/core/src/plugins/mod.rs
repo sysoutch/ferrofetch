@@ -9,5 +9,6 @@ mod registry;
 pub use direct_http::{DirectHttp, FILE_EXTENSIONS, MAX_PAGE_BYTES, MAX_PAGE_SECS};
 pub use host_plugin::{
     CheckResult, DownloadTarget, HostPlugin, HostRules, PluginContext, PluginError, Resolved,
+    ToolJob, ToolSlot,
 };
 pub use registry::Registry;

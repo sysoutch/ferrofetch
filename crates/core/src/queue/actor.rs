@@ -31,7 +31,7 @@ use super::transfer::{self, ExistsChoice, Job};
 use super::{Clients, Command, Internal, Model, Msg, Outcome, Persist, Reply};
 use crate::constants::{
     COUNTDOWN_INTERVAL_MS, PROGRESS_INTERVAL_MS, SHUTDOWN_SAVE_RETRIES, SHUTDOWN_SAVE_RETRY_PAUSE_MS,
-    STORE_FLUSH_MS,
+    STORE_FLUSH_MS, TOOL_MIN_RATE_BPS, TOOL_WORK_PREFIX,
 };
 use crate::events::{EventBus, Feed};
 use crate::links::strip_url_credentials;
@@ -146,6 +146,9 @@ pub(crate) struct Actor {
     pub(super) next_prompt: u64,
     next_run: u64,
     pub(super) limiter: Arc<Limiter>,
+    /// The speed a tool download may use (`tool_rate`), watched by the running ones:
+    /// a tool takes its limit only when started, so a change restarts it.
+    tool_rate: watch::Sender<Option<u64>>,
     pub(super) clients: Arc<Clients>,
     bus: EventBus,
     feed: Feed,
@@ -200,6 +203,7 @@ impl Actor {
             next_prompt: FIRST_PROMPT_ID,
             next_run: 0,
             limiter: parts.limiter,
+            tool_rate: watch::Sender::new(None),
             clients: parts.clients,
             bus: parts.bus,
             feed: Feed::default(),
@@ -376,7 +380,7 @@ impl Actor {
             Command::Merge(sel, name, reply) => self.merge_packages(sel, name, reply),
             Command::Split(links, name, reply) => self.split_to_new_package(links, name, reply),
             Command::UpdateSettings(s, reply) => {
-                let result = self.update_settings(s).await;
+                let result = self.update_settings(*s).await;
                 self.publish();
                 let _ = reply.send(result);
             }
@@ -603,6 +607,9 @@ impl Actor {
         let g = &self.settings.general;
         let limit = g.speed_limit_bps.filter(|bps| g.speed_limit_enabled && *bps > 0);
         self.limiter.set_limit(limit);
+        // Only a real change reaches the running tools: each one restarts to take it.
+        let rate = tool_rate(limit, g.max_downloads);
+        self.tool_rate.send_if_modified(|now| std::mem::replace(now, rate) != rate);
     }
 
     fn retry_policy(&self) -> RetryPolicy {
@@ -719,6 +726,7 @@ impl Actor {
             registry: self.registry.clone(),
             answer,
             limiter: self.limiter.clone(),
+            tool_rate: self.tool_rate.subscribe(),
             cancel: cancel.clone(),
             progress: live.clone(),
             report: self.me.clone(),
@@ -1160,6 +1168,13 @@ fn ticker(ms: u64) -> tokio::time::Interval {
     t
 }
 
+/// A tool download's share of the speed limit: the limit split evenly over the download
+/// slots (a tool cannot share one budget with the others, so each gets its part), never
+/// below `TOOL_MIN_RATE_BPS`. `None` without a limit.
+pub(super) fn tool_rate(limit_bps: Option<u64>, max_downloads: u32) -> Option<u64> {
+    limit_bps.map(|limit| (limit / u64::from(max_downloads.max(1))).max(TOOL_MIN_RATE_BPS))
+}
+
 fn whole_seconds(d: Duration) -> u32 {
     u32::try_from(d.as_millis().div_ceil(1000)).unwrap_or(u32::MAX)
 }
@@ -1170,14 +1185,55 @@ pub(super) fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Deletes each file; a file that is not there is fine. Returns the failures.
+/// Deletes each file, and each tool work folder (named `TOOL_WORK_PREFIX<id>`) with
+/// everything in it; one that is not there is fine. Returns the failures.
 fn delete_files(files: Vec<(LinkId, PathBuf)>) -> Vec<(LinkId, String)> {
     files
         .into_iter()
-        .filter_map(|(id, path)| match std::fs::remove_file(&path) {
-            Ok(()) => None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => Some((id, format!("Could not delete {}: {e}", path.display()))),
+        .filter_map(|(id, path)| {
+            let removed = if is_tool_work_dir(&path) {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            match removed {
+                Ok(()) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => Some((id, format!("Could not delete {}: {e}", path.display()))),
+            }
         })
         .collect()
+}
+
+/// Whether `path` names a tool work folder. Only those are removed with their contents:
+/// a file the list names is never taken for a folder to empty.
+pub(super) fn is_tool_work_dir(path: &std::path::Path) -> bool {
+    path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(TOOL_WORK_PREFIX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tool_rate_is_an_equal_share() {
+        assert_eq!(tool_rate(None, 3), None);
+        assert_eq!(tool_rate(Some(300_000), 3), Some(100_000));
+        assert_eq!(tool_rate(Some(2000), 20), Some(TOOL_MIN_RATE_BPS));
+        assert_eq!(tool_rate(Some(5000), 0), Some(5000));
+    }
+
+    #[test]
+    fn work_folders_are_removed_whole_and_missing_ones_are_fine() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let work = dir.path().join(format!("{TOOL_WORK_PREFIX}7"));
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        std::fs::write(work.join("media.mp4.part"), b"x").unwrap();
+        let file = dir.path().join("a.bin.part");
+        std::fs::write(&file, b"x").unwrap();
+        let gone = dir.path().join(format!("{TOOL_WORK_PREFIX}8"));
+        let failed = delete_files(vec![(LinkId(7), work.clone()), (LinkId(7), file.clone()), (LinkId(8), gone)]);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(!work.exists() && !file.exists());
+    }
 }

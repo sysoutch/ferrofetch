@@ -256,7 +256,7 @@ impl Engine {
     /// `SETTINGS_CHANGED_MEANWHILE`. `login_hosts` is never taken from `s`: only
     /// `set_login` and `remove_login` change that list.
     pub async fn update_settings(&self, s: Settings) -> Result<()> {
-        self.ask(|r| Command::UpdateSettings(s, r))
+        self.ask(|r| Command::UpdateSettings(Box::new(s), r))
             .await
             .unwrap_or_else(|| Err(EngineError("The engine has shut down.".into())))
     }

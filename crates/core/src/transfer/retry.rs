@@ -102,6 +102,20 @@ impl ProgressSink for AttemptSink {
             self.inner.add(fresh);
         }
     }
+    /// The attempt's whole count: like `add`, only what goes beyond the most any attempt
+    /// reached is passed on, so a count reported as a figure is never lost or doubled.
+    fn set_loaded(&self, bytes: u64) {
+        let fresh = {
+            let mut c = self.counts.lock().unwrap();
+            c.0 = bytes;
+            let fresh = c.0.saturating_sub(c.1);
+            c.1 = c.1.max(c.0);
+            fresh
+        };
+        if fresh > 0 {
+            self.inner.add(fresh);
+        }
+    }
     fn set_total(&self, total: Option<u64>) {
         self.inner.set_total(total);
     }
@@ -196,5 +210,19 @@ mod tests {
         sink.add(100); // second attempt reports the resumed 100 up front ...
         sink.add(50); // ... and then 50 new bytes
         assert_eq!(*total.0.lock().unwrap(), 150);
+    }
+
+    #[test]
+    fn a_count_set_as_a_figure_is_passed_on() {
+        let total = Arc::new(Total::default());
+        let sink = AttemptSink { inner: total.clone(), counts: Mutex::new((0, 0)) };
+        sink.set_loaded(100);
+        sink.set_loaded(250);
+        assert_eq!(*total.0.lock().unwrap(), 250);
+        // A resumed attempt reports the bytes on disk again: nothing counts twice.
+        sink.next_attempt();
+        sink.set_loaded(250);
+        sink.set_loaded(300);
+        assert_eq!(*total.0.lock().unwrap(), 300);
     }
 }

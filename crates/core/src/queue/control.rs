@@ -8,6 +8,7 @@ use ferrofetch_shared::{LinkId, LinkState, ListKind, RemoveMode, RunState, Selec
 
 use super::actor::{Actor, Intent};
 use super::Reply;
+use crate::transfer::tool::tool_work_dir;
 use crate::transfer::{part_path_for, state_path_for};
 
 impl Actor {
@@ -150,8 +151,9 @@ impl Actor {
         self.model.partial_targets(&acted_on, |id| self.running.contains_key(&id))
     }
 
-    /// Back to `Queued` from scratch: the transfer is cancelled and `.part`, its state and
-    /// (for a finished link) the file are deleted before the link may run again.
+    /// Back to `Queued` from scratch: the transfer is cancelled and `.part`, its state, the
+    /// tool's work folder and (for a finished link) the file are deleted before the link
+    /// may run again.
     pub(super) fn reset(&mut self, sel: Selection, reply: Reply) {
         let ids = self.model.expand(&sel);
         let foreign = self.foreign_partials(&ids);
@@ -172,6 +174,9 @@ impl Actor {
                 delete.push((id, part_path_for(&target)));
                 delete.push((id, state_path_for(&target)));
             }
+            // The tool's partial files are the link's alone (the folder is named after
+            // it): starting from scratch means without them.
+            delete.push((id, tool_work_dir(&target, id)));
             if finished {
                 delete.push((id, target));
             }
@@ -204,9 +209,10 @@ impl Actor {
         self.schedule();
     }
 
-    /// Takes the selected links (and whole selected packages) out of the lists. With
-    /// `WithFiles`, once their transfers have ended, `.part`, its state and finished files
-    /// are deleted. A package left without links goes too. Answers when all that is done.
+    /// Takes the selected links (and whole selected packages) out of the lists. Once
+    /// their transfers have ended, the tool's work folders are deleted, and with
+    /// `WithFiles` also `.part`, its state and finished files. A package left without
+    /// links goes too. Answers when all that is done.
     pub(super) fn remove(&mut self, sel: Selection, mode: RemoveMode, reply: Reply) {
         let ids = self.model.expand(&sel);
         let foreign = match mode {
@@ -226,6 +232,9 @@ impl Actor {
             if self.cancel_run(id, Intent::Discard) {
                 running.push(id);
             }
+            // Whatever the mode, the tool's partial files go: nothing else would ever
+            // use or remove them once the link is gone.
+            delete.push((id, tool_work_dir(&target, id)));
             if mode == RemoveMode::WithFiles {
                 if !foreign.contains(&target) {
                     delete.push((id, part_path_for(&target)));

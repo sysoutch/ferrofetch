@@ -2,6 +2,8 @@
 //! and what it answers. Everything that crosses it is plain serialisable data, so a
 //! plugin could later live outside this binary (a script, a separate process).
 
+use std::path::PathBuf;
+
 use async_trait::async_trait;
 use ferrofetch_shared::{Availability, Checksum};
 use serde::{Deserialize, Serialize};
@@ -39,6 +41,17 @@ pub struct DownloadTarget {
     pub cookies: Vec<(String, String)>,
 }
 
+/// An external program (the video tool) that downloads the link itself. The engine runs
+/// it as the link's transfer: no shell, the arguments exactly as given, in `dir`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ToolJob {
+    /// A full path; a bare name is refused, as it would be looked up on the search path.
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// Must be the work folder the engine gave (`ToolSlot::dir`), or nothing is started.
+    pub dir: PathBuf,
+}
+
 /// A plugin's answer to "how is this link downloaded now?".
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
@@ -48,6 +61,8 @@ pub enum Resolved {
     Wait { seconds: u32 },
     /// The host needs something only the user can give (a password, a choice).
     Ask { text: String },
+    /// Run this program to download the link.
+    Tool(ToolJob),
 }
 
 /// Why a plugin could not answer. `Display` is shown to the user as is.
@@ -62,6 +77,16 @@ pub enum PluginError {
     Failed(String),
 }
 
+/// What the engine gives a download that a tool runs: the folder the tool must work in
+/// and its share of the speed limit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolSlot {
+    /// The link's own work folder, beside its target (see `tool_work_dir`).
+    pub dir: PathBuf,
+    /// Bytes per second the tool may use; `None` while no speed limit is on.
+    pub rate_limit_bps: Option<u64>,
+}
+
 /// What the engine lends a plugin for one call.
 #[derive(Clone)]
 pub struct PluginContext {
@@ -69,6 +94,8 @@ pub struct PluginContext {
     pub client: reqwest::Client,
     /// The stored login for the link's host, if the user saved one.
     pub basic_auth: Option<(String, String)>,
+    /// Set only in `resolve`: where a tool would run for this link, and how fast.
+    pub download: Option<ToolSlot>,
 }
 
 /// Code that knows how one kind of link is checked, crawled and downloaded.
