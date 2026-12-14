@@ -250,7 +250,7 @@ impl Model {
                     self.refused_saves += 1;
                     self.settings.revision += 1;
                     self.events_after_error
-                        .push(EngineEvent::SettingsChanged(self.settings.clone()));
+                        .push(EngineEvent::SettingsChanged(Box::new(self.settings.clone())));
                     return Err(SETTINGS_CHANGED_MEANWHILE.into());
                 }
                 if new.revision != self.settings.revision {
@@ -269,7 +269,7 @@ impl Model {
                     &new.connection.proxies,
                 );
                 self.settings = new;
-                let mut events = vec![EngineEvent::SettingsChanged(self.settings.clone())];
+                let mut events = vec![EngineEvent::SettingsChanged(Box::new(self.settings.clone()))];
                 for address in stale {
                     let address = address.to_string();
                     if std::mem::take(&mut self.fail_next_secret) {
@@ -307,7 +307,7 @@ impl Model {
                     }),
                 }
                 self.settings.revision += 1;
-                done(vec![EngineEvent::SettingsChanged(self.settings.clone())])
+                done(vec![EngineEvent::SettingsChanged(Box::new(self.settings.clone()))])
             }
             "remove_login" => {
                 let host = login_host(&arg::<String>(args, "host")?);
@@ -316,7 +316,7 @@ impl Model {
                     .login_hosts
                     .retain(|h| login_host(&h.host) != host);
                 self.settings.revision += 1;
-                done(vec![EngineEvent::SettingsChanged(self.settings.clone())])
+                done(vec![EngineEvent::SettingsChanged(Box::new(self.settings.clone()))])
             }
             "set_proxy_password" => {
                 // As the engine: the address is the trimmed host and the port; `null`
@@ -529,7 +529,7 @@ impl Model {
         let learned = format!("learned-{}", self.settings.extraction.passwords.len() + 1);
         self.settings.extraction.passwords.push(learned);
         self.settings.revision += 1;
-        EngineEvent::SettingsChanged(self.settings.clone())
+        EngineEvent::SettingsChanged(Box::new(self.settings.clone()))
     }
 
     pub fn open_prompt(&mut self, kind: &str) -> Vec<EngineEvent> {

@@ -223,7 +223,7 @@ mod tests {
         changed.general.on_finish = OnFinish::Nothing;
         assert_eq!(
             watch.on_event(
-                &EngineEvent::SettingsChanged(changed.clone()),
+                &EngineEvent::SettingsChanged(changed.clone().into()),
                 OnFinish::Nothing,
                 counting
             ),
@@ -233,7 +233,7 @@ mod tests {
         changed.general.on_finish = OnFinish::Shutdown;
         assert_eq!(
             watch.on_event(
-                &EngineEvent::SettingsChanged(changed),
+                &EngineEvent::SettingsChanged(changed.into()),
                 OnFinish::Shutdown,
                 counting
             ),

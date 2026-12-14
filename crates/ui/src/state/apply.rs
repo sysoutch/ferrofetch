@@ -16,7 +16,7 @@ pub fn apply(event: EngineEvent) {
         EngineEvent::Reordered { list, packages } => reordered(list, packages),
         EngineEvent::Progress(ticks) => progress(&ticks),
         EngineEvent::RunStateChanged(state) => run_state_changed(state),
-        EngineEvent::SettingsChanged(settings) => settings_changed(settings),
+        EngineEvent::SettingsChanged(settings) => settings_changed(*settings),
         EngineEvent::Prompt(prompt) => prompt_opened(prompt),
         EngineEvent::PromptClosed(id) => prompt_closed(id),
         EngineEvent::Notice(notice) => notice_received(notice),

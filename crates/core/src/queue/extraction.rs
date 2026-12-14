@@ -630,7 +630,7 @@ impl Actor {
         settings.revision += 1;
         self.settings = Arc::new(settings);
         self.save_settings_file().await;
-        self.emit(EngineEvent::SettingsChanged((*self.settings).clone()));
+        self.emit(EngineEvent::SettingsChanged(Box::new((*self.settings).clone())));
     }
 
     // ------------------------------------------------------------ giving way

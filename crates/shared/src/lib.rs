@@ -143,7 +143,7 @@ mod tests {
                 connections: 2,
             }]),
             EngineEvent::RunStateChanged(RunState::StoppingAfterCurrent),
-            EngineEvent::SettingsChanged(settings),
+            EngineEvent::SettingsChanged(settings.into()),
             EngineEvent::Prompt(UserPrompt {
                 id: 5,
                 kind: PromptKind::FileExists {
@@ -174,6 +174,25 @@ mod tests {
             let back: EngineEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(back, event, "round trip through {json}");
         }
+    }
+
+    /// The page and the shell read `settings_changed` as the settings object itself under
+    /// `value`; how the variant holds it in memory must not show on the wire.
+    #[test]
+    fn settings_changed_carries_the_plain_settings_object() {
+        let mut settings = Settings::default();
+        settings.general.max_downloads = 7;
+        let json = serde_json::to_value(EngineEvent::SettingsChanged(settings.clone().into()))
+            .unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "type": "settings_changed",
+                "value": serde_json::to_value(&settings).unwrap(),
+            })
+        );
+        let back: EngineEvent = serde_json::from_value(json).unwrap();
+        assert!(matches!(back, EngineEvent::SettingsChanged(s) if *s == settings));
     }
 
     #[test]

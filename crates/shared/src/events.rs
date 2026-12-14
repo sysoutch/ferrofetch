@@ -100,7 +100,9 @@ pub enum EngineEvent {
     },
     Progress(Vec<ProgressTick>),
     RunStateChanged(RunState),
-    SettingsChanged(Settings),
+    /// Boxed only to keep every event small in memory; on the wire it is the plain
+    /// settings object (serde treats the box as transparent).
+    SettingsChanged(Box<Settings>),
     Prompt(UserPrompt),
     PromptClosed(u64),
     Notice(Notice),

@@ -888,7 +888,7 @@ async fn remove_with_files_deletes_part_and_finished_file() {
 /// question, and none that has been answered.
 #[tokio::test]
 async fn snapshot_carries_open_prompts_until_they_are_answered() {
-    let mut h = harness().await;
+    let h = harness().await;
     std::fs::create_dir_all(&h.downloads).unwrap();
     for n in ["a.bin", "b.bin"] {
         std::fs::write(h.target(n), b"already here").unwrap();

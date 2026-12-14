@@ -58,7 +58,7 @@ impl Actor {
             }
         }
         self.apply_speed_limit();
-        self.emit(EngineEvent::SettingsChanged((*self.settings).clone()));
+        self.emit(EngineEvent::SettingsChanged(Box::new((*self.settings).clone())));
         // Raised limits start more transfers now; lowered ones let running ones finish.
         self.schedule();
         Ok(())
@@ -123,7 +123,7 @@ impl Actor {
                 settings.revision = self.settings.revision + 1;
                 self.settings = Arc::new(settings);
                 self.save_settings_file().await;
-                self.emit(EngineEvent::SettingsChanged((*self.settings).clone()));
+                self.emit(EngineEvent::SettingsChanged(Box::new((*self.settings).clone())));
                 Ok(())
             }
             // The store's error names the entry (the host), never the password.
