@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-pub use detect::{archive_stem, detect_archives};
+pub use detect::{archive_stem, detect_archives, output_name};
 pub use passwords::password_candidates;
 pub use safe_path::safe_join;
 

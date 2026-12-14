@@ -543,6 +543,47 @@ async fn extracts_xz() {
     single_file("notes.txt.xz", ArchiveKind::Xz, xz).await;
 }
 
+/// Names in `dir` that are not in `before`.
+fn new_names(dir: &Path, before: &[String]) -> Vec<String> {
+    names_in(dir).into_iter().filter(|n| !before.contains(n)).collect()
+}
+
+/// A single compressed file or a split set whose output name would be `..` or end in a
+/// dot is written under the cleaned name inside the target, never beside it.
+#[tokio::test]
+async fn dotted_output_names_are_cleaned_and_stay_inside() {
+    let body = b"dotted".to_vec();
+    for (names, written) in [
+        (vec!["...gz"], "download"),
+        (vec!["x..gz"], "x"),
+        (vec!["...001", "...002"], "download"),
+        (vec!["x..001"], "x"),
+    ] {
+        let d = dirs();
+        let set = if names[0].ends_with(".gz") {
+            write_archive(&d.archives, names[0], &gz(&body))
+        } else {
+            let paths: Vec<PathBuf> = names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    let p = d.archives.join(n);
+                    std::fs::write(&p, &body[i * 3..(i * 3 + 3).min(body.len())]).unwrap();
+                    p
+                })
+                .collect();
+            the_set(&paths)
+        };
+        let parent = d.out.parent().unwrap().to_path_buf();
+        let before = names_in(&parent);
+        let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+        assert!(outcome.skipped_unsafe.is_empty(), "{names:?}: {:?}", outcome.skipped_unsafe);
+        let expected = if names.len() == 2 { body.clone() } else if names[0].ends_with(".gz") { body.clone() } else { body[..3].to_vec() };
+        assert_eq!(tree(&d.out), vec![(written.to_string(), expected)], "{names:?}");
+        assert_eq!(new_names(&parent, &before), vec!["out".to_string()], "{names:?}: nothing beside the target");
+    }
+}
+
 #[tokio::test]
 async fn split_files_are_joined() {
     let d = dirs();
@@ -1276,6 +1317,34 @@ mod engine {
         assert_eq!(std::fs::read(h.target("Movie.Pack/VERSION")).unwrap(), b"unrar-0.4.0");
         assert_eq!(std::fs::read(h.target("b/inside/one.txt")).unwrap(), b"one");
         assert!(!h.target("inside").exists() && !h.target("VERSION").exists());
+    }
+
+    /// Archives whose name without extensions is `..` or ends in a dot: each subfolder is
+    /// the cleaned name inside the package folder, and nothing appears beside it.
+    #[tokio::test]
+    async fn subfolder_names_from_dotted_archive_names_stay_inside() {
+        let mut h = harness().await;
+        h.settings(|s| s.extraction.target = ExtractTarget::SubfolderPerArchive).await;
+        let one = |n: &str| vec![(format!("{n}.txt"), n.as_bytes().to_vec())];
+        let urls = vec![
+            h.serve("...zip", zip_bytes(&one("z"), None)),
+            h.serve("...7z.001", sevenz_bytes(&one("s"), None)),
+            h.serve("...tar.gz", gz(&tar_bytes(&one("t")))),
+            h.serve("x..zip", zip_bytes(&one("x"), None)),
+        ];
+        let (p, links) = h.add("pack", &urls, None, None).await;
+        let names: Vec<String> = links.iter().map(|l| l.name.clone()).collect();
+        assert_eq!(names, ["...zip", "...7z.001", "...tar.gz", "x..zip"], "the downloaded names keep their dots");
+        let parent = h.downloads.parent().unwrap().to_path_buf();
+        let before = names_in(&parent);
+        h.engine.start().await;
+        let snap = h.until("ended", |s| ended(s, &p)).await;
+        assert_eq!(state(&snap, &p), ExtractState::Done);
+        let added: Vec<String> = new_names(&parent, &before);
+        assert!(added.iter().all(|n| n == "downloads"), "nothing beside the package folder: {added:?}");
+        for (file, folder) in [("z.txt", "download"), ("s.txt", "download"), ("t.txt", "download"), ("x.txt", "x")] {
+            assert!(h.target(folder).join(file).exists(), "{folder}/{file}");
+        }
     }
 
     #[tokio::test]

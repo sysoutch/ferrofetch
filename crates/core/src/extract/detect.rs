@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::{ArchiveKind, ArchiveSet};
+use crate::transfer::sanitize_file_name;
 
 /// `.partN.rar`: the multi-volume RAR naming of RAR 3 and later.
 const RAR_PART_PREFIX: &str = "part";
@@ -138,6 +139,13 @@ fn complete(family: Family, volumes: BTreeMap<u32, PathBuf>) -> Option<ArchiveSe
 pub fn archive_stem(set: &ArchiveSet) -> String {
     let name = set.first.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     parse(&name).map(|v| v.stem).unwrap_or(name)
+}
+
+/// `archive_stem` made safe as one file or folder name (`..` and a trailing dot cannot
+/// survive): the name a single compressed file or a joined split file is written as, and
+/// the folder an archive unpacks into when each archive gets its own.
+pub fn output_name(set: &ArchiveSet) -> String {
+    sanitize_file_name(&archive_stem(set))
 }
 
 /// Reads one file name; `None` for anything that is not an archive or a volume of one.

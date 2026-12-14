@@ -3,7 +3,7 @@
 
 use std::io::Read;
 
-use super::detect::archive_stem;
+use super::detect::output_name;
 use super::runner::{corrupt, Counted, Runner};
 use super::split::Volumes;
 use super::{ArchiveKind, ArchiveSet, ExtractError};
@@ -44,5 +44,5 @@ pub(super) fn unpack(set: &ArchiveSet, out: &mut Runner) -> Result<(), ExtractEr
         _ => Layer::Xz,
     };
     let mut reader = open(set, layer, out)?;
-    out.entry(&archive_stem(set), &mut reader, corrupt)
+    out.entry(&output_name(set), &mut reader, corrupt)
 }

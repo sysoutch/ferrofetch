@@ -30,7 +30,7 @@ use super::holds::Touch;
 use super::{Command, Internal, Msg};
 use crate::constants::{EXTRACT_PARALLEL, PROGRESS_INTERVAL_MS, UNSAFE_NAMES_SHOWN};
 use crate::extract::{
-    archive_stem, detect_archives, extract, password_candidates, ArchiveSet, ExtractError, ExtractOutcome,
+    detect_archives, extract, output_name, password_candidates, safe_join, ArchiveSet, ExtractError, ExtractOutcome,
 };
 
 /// Percent of a package's extraction at its start.
@@ -257,7 +257,19 @@ impl Actor {
     }
 
     /// Unpacks the plan's current archive in a file job, or ends the job when none is left.
-    fn launch(&mut self, job: Job) {
+    fn launch(&mut self, mut job: Job) {
+        // Archives whose folder cannot be made fail at once; the next one is tried.
+        while let Some(plan) = job.plan.as_mut() {
+            let Some(set) = plan.sets.get(plan.next) else { break };
+            if self.model.package(job.package).is_none() || self.target_for(job.package, set).is_some() {
+                break;
+            }
+            let archive = plan.archive_name();
+            let reason = "The archive's name gives no usable folder name.".to_string();
+            plan.failures.push((archive.clone(), reason.clone()));
+            plan.next += 1;
+            self.archive_failed(job.package, &archive, &reason);
+        }
         let Some(plan) = job.plan.as_ref() else { return };
         if plan.next >= plan.sets.len() {
             return self.finish_job(job);
@@ -265,11 +277,7 @@ impl Actor {
         let Some(p) = self.model.package(job.package) else { return };
         let set = plan.sets[plan.next].clone();
         let x = &self.settings.extraction;
-        let folder = PathBuf::from(&p.save_to);
-        let target = match x.target {
-            ExtractTarget::SameFolder => folder,
-            ExtractTarget::SubfolderPerArchive => folder.join(archive_stem(&set)),
-        };
+        let Some(target) = self.target_for(job.package, &set) else { return };
         let passwords = match &plan.answer {
             Some(answer) => vec![answer.clone()],
             None => password_candidates(p.archive_password.as_deref(), &x.passwords),
@@ -309,6 +317,17 @@ impl Actor {
             shown,
             shown_at: Instant::now(),
         });
+    }
+
+    /// The folder `set` unpacks into: the package folder, or with one folder per archive
+    /// the archive's cleaned name joined by `safe_join`, so it is always inside the
+    /// package folder. `None` when no such folder name can be made.
+    fn target_for(&self, package: PackageId, set: &ArchiveSet) -> Option<PathBuf> {
+        let folder = PathBuf::from(&self.model.package(package)?.save_to);
+        match self.settings.extraction.target {
+            ExtractTarget::SameFolder => Some(folder),
+            ExtractTarget::SubfolderPerArchive => safe_join(&folder, &output_name(set)),
+        }
     }
 
     /// Shows the package's overall percent: only when the whole number changed and not

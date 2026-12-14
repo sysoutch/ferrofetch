@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
 
-use super::detect::archive_stem;
+use super::detect::output_name;
 use super::runner::{corrupt, Runner};
 use super::{ArchiveSet, ExtractError};
 
@@ -77,7 +77,7 @@ impl Seek for Volumes {
 pub(super) fn unpack(set: &ArchiveSet, out: &mut Runner) -> Result<(), ExtractError> {
     let mut volumes = Volumes::open(&set.parts)?;
     out.set_total(volumes.len());
-    out.entry(&archive_stem(set), &mut volumes, corrupt)
+    out.entry(&output_name(set), &mut volumes, corrupt)
 }
 
 #[cfg(test)]
