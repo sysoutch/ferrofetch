@@ -16,6 +16,7 @@ use crate::backend;
 use crate::i18n::Key;
 
 use super::notices::{self, ToastKind};
+use super::proxy_ids::ProxyIds;
 use super::{stores, LoadState};
 
 thread_local! {
@@ -38,6 +39,8 @@ pub struct SettingsStore {
     pub confirmed: RwSignal<Settings>,
     /// No edit is waiting or on its way: `confirmed` is what the user last changed.
     pub settled: RwSignal<bool>,
+    /// Which proxy ids were ever in use, fed from every settings this store publishes.
+    proxy_ids: ProxyIds,
 }
 
 impl SettingsStore {
@@ -46,7 +49,19 @@ impl SettingsStore {
             current: RwSignal::new(Settings::default()),
             confirmed: RwSignal::new(Settings::default()),
             settled: RwSignal::new(true),
+            proxy_ids: ProxyIds::new(),
         }
+    }
+
+    /// An id for a new proxy entry: one that no entry has, shown or confirmed, and that
+    /// none had earlier in this session.
+    pub fn new_proxy_id(&self) -> u64 {
+        self.confirmed.with_untracked(|confirmed| {
+            self.current.with_untracked(|shown| {
+                self.proxy_ids
+                    .next(&[&shown.connection.proxies, &confirmed.connection.proxies])
+            })
+        })
     }
 
     /// Whether settings controls may be used: only once the lists (and with them the
@@ -114,6 +129,7 @@ impl SettingsStore {
         }
         let confirmed = with_sync(|sync| sync.reported().cloned());
         if let Some(confirmed) = confirmed {
+            self.proxy_ids.saw(&confirmed.connection.proxies);
             if self.confirmed.with_untracked(|s| *s != confirmed) {
                 self.confirmed.set(confirmed);
             }
@@ -121,6 +137,7 @@ impl SettingsStore {
         let Some(local) = with_sync(|sync| sync.local()) else {
             return;
         };
+        self.proxy_ids.saw(&local.connection.proxies);
         if self.current.with_untracked(|s| *s != local) {
             self.current.set(local);
         }

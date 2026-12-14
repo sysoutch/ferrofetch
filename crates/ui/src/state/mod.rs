@@ -8,6 +8,7 @@ pub mod lists;
 pub mod notices;
 pub mod prefs;
 pub mod prompts;
+mod proxy_ids;
 pub mod recent_folders;
 pub mod run;
 pub mod settings;

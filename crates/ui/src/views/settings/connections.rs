@@ -21,8 +21,8 @@ use ferrofetch_shared::view::amounts::parse_whole;
 use ferrofetch_shared::view::list_edit::move_item;
 use ferrofetch_shared::view::proxy_secret::{proxy_secret_gate, SecretGate};
 use ferrofetch_shared::{
-    check_proxy_host, check_proxy_port, default_user_agent, edit_proxy, next_proxy_id,
-    proxy_address, stale_proxy_passwords, ProxyAddress, ProxyEntry, ProxyKind,
+    check_proxy_host, check_proxy_port, default_user_agent, edit_proxy, proxy_address,
+    stale_proxy_passwords, ProxyAddress, ProxyEntry, ProxyKind,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -163,25 +163,10 @@ fn ProxyList() -> impl IntoView {
     });
     let drag = DragState::new(LIST_ID, move_to);
     let confirm = RwSignal::new(None::<ConfirmRequest>);
-    // The largest id this page has seen or handed out: an id is never used twice in a
-    // session, so a new entry cannot take the place of one whose removal is dropped.
-    let highest_seen = StoredValue::new(0u64);
-    Effect::new(move |_| {
-        let highest = proxies
-            .with(|l| l.iter().map(|p| p.id).max())
-            .max(confirmed.with(|l| l.iter().map(|p| p.id).max()))
-            .unwrap_or(0);
-        if highest > highest_seen.get_value() {
-            highest_seen.set_value(highest);
-        }
-    });
     let add = move |_| {
-        let id = confirmed.with_untracked(|confirmed| {
-            proxies.with_untracked(|local| {
-                next_proxy_id(&[local, confirmed], highest_seen.get_value())
-            })
-        });
-        highest_seen.set_value(highest_seen.get_value().max(id));
+        // From the store, which remembers the ids of the whole session: an id is never
+        // used twice, so a new entry cannot take the place of one whose removal is dropped.
+        let id = settings.new_proxy_id();
         // Off until it has a host: an entry without one cannot be used.
         settings.change(move |s| {
             if s.connection.proxies.iter().all(|p| p.id != id) {
