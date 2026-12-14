@@ -5,14 +5,16 @@
 <h1 align="center">Ferrofetch</h1>
 
 <p align="center">
-  A download manager for Windows, written in Rust with Tauri 2 and Leptos.
+  A download manager written in Rust with Tauri 2 and Leptos. Tested on Windows; built
+  for Linux and macOS too.
 </p>
 
 ![The Downloads tab with one package opened, dark theme](docs/screenshots/downloads-dark.png)
 
-> **Status: early development (0.1.0).** The engine and the app work, but nothing has
-> been released yet and there are no plugins for specific hosting sites. Expect rough
-> edges.
+> **Status: early development (0.1.0).** A preview is published on the
+> [releases page](https://github.com/sysoutch/ferrofetch/releases). Windows is the tested
+> platform. The installers for Linux and macOS are built automatically and nobody has run
+> them yet. There are no plugins for specific hosting sites. Expect rough edges.
 
 ## What it does
 
@@ -29,12 +31,20 @@
 - **Rules**: packagizer and filter rules decide where files go and which links are
   ignored.
 - **Settings** for connections, proxies, logins, extraction and appearance. Passwords
-  are kept in the Windows Credential Manager, not in the settings file.
+  are kept in your system's password store (the Credential Manager on Windows, the
+  keychain on macOS, the secret service on Linux), not in the settings file.
 - **English and German**, light and dark theme, comfortable and compact density.
 - **In the background**: a tray icon with start, pause, stop and the speed limit,
-  optional clipboard watching, Windows notifications when a package finishes or fails,
+  optional clipboard watching, system notifications when a package finishes or fails,
   and an action when all downloads are finished (quit, sleep or shut down, with a
   countdown you can cancel).
+
+Some of this has only been checked by automated tests and in the demo build of the
+interface, not seen working in the real app during the end-to-end run: the tray menu,
+clipboard watching, notifications appearing on screen, the when-finished countdown, and
+drag and drop. The sleep and shutdown commands themselves have never been executed in
+any test. The details are in
+[docs/testing/2026-12-e2e.md](docs/testing/2026-12-e2e.md) under "Not covered".
 
 Not there yet: plugins for hosting sites, FTP and streams, and builds that have been
 tried on Linux or macOS (they are compiled, but nobody has run them).
@@ -77,10 +87,18 @@ browser. The demo data exists only in such a development build (or one built wit
 ## Running the tests
 
 ```powershell
-cargo test --workspace --exclude ferrofetch-ui
+cargo test --workspace
+```
+
+That is the command the build workflow runs, on Windows. The lints are run by hand:
+
+```powershell
 cargo clippy --workspace --exclude ferrofetch-ui -- -D warnings
 cargo clippy -p ferrofetch-ui --target wasm32-unknown-unknown -- -D warnings
+cargo clippy -p ferrofetch-ui --target wasm32-unknown-unknown --release -- -D warnings
 ```
+
+(The last one checks the interface as it is built for the app, without the demo data.)
 
 The engine's tests run against `crates/testserver`, a local HTTP server that can refuse
 ranges, throttle, drop connections and ask for a login. It also runs on its own for
@@ -112,6 +130,7 @@ seen, with screenshots and numbers, and what was not covered, is in
 | `crates/ui` | The interface, a Leptos app compiled to WebAssembly |
 | `crates/testserver` | A local HTTP server used by the tests |
 | `docs` | The design, the implementation plan and the end-to-end test results |
+| `scripts` | Helpers for maintainers (the crate list in `THIRD-PARTY.md`) |
 
 ## Licence
 
@@ -124,7 +143,9 @@ at your option.
 
 RAR archives are unpacked with the UnRAR library by Alexander L. Roshal, which has its
 own licence: it may be used freely to unpack RAR archives, but not to build a RAR
-compatible archiver. See [THIRD-PARTY.md](THIRD-PARTY.md).
+compatible archiver. [THIRD-PARTY.md](THIRD-PARTY.md) has that licence in full and lists
+every third-party crate and compiled-in library with its licence. The installers put
+it, with both licence texts, next to the program; Settings > About says where.
 
 Ferrofetch is an independent project. It is not affiliated with, endorsed by, or
 derived from the code of any other download manager.
