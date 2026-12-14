@@ -197,6 +197,8 @@ pub fn text(key: Key) -> &'static str {
         Key::GrabberStartShown => "Angezeigte starten",
         Key::GrabberClearShown => "Angezeigte entfernen…",
         Key::DropNotText => "Keine Textdatei, daher wurden keine Links gelesen",
+        Key::DropWhileDialog => "Schließen Sie zuerst den offenen Dialog, dann erneut ablegen",
+        Key::DropNothingUsable => "Im Abgelegten war nichts als Links lesbar",
         Key::GrabberAddAllHint => "Verschiebt alle angezeigten ladbaren Links zu den Downloads",
         Key::GrabberStartAllHint => "Verschiebt alle angezeigten ladbaren Links zu den Downloads und startet sie",
         Key::QuickFiltersLabel => "Schnellfilter",

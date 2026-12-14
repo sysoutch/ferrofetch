@@ -7,10 +7,17 @@
 //! the page's own `drop` event carries the text or the files. A file is read with its
 //! own `text()`, and only when it is text: a `text/` type, or no type and a plain-text
 //! extension; anything else gives a short notice and opens nothing.
+//!
+//! No drag over the window and no drop on it is left to the browser's default, which
+//! would open a dropped file or link in place of the app, with one exception: text
+//! dropped onto a field one can type into is that field's (`takes_dropped_text`). A
+//! drop that cannot be used is refused with a short notice. The shell refuses any
+//! navigation away from the app as a second line (`crates/app/src/navigation.rs`).
 
 use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::components::tree_table::is_text_field;
@@ -18,8 +25,8 @@ use crate::i18n::{t, Key};
 use crate::state::notices::ToastKind;
 use crate::state::stores;
 
-/// The largest dropped file read as a list of links: the shell's own limit
-/// (`MAX_LINK_FILE_BYTES`), so a drop in a browser behaves as in the window.
+/// The largest dropped file read as a list of links; a real list is far smaller, and a
+/// bigger file is refused rather than read into the page.
 const MAX_LINK_FILE_BYTES: f64 = 5.0 * 1024.0 * 1024.0;
 /// Data kinds a drop of links may carry.
 const TEXT_TYPE: &str = "text/plain";
@@ -29,6 +36,8 @@ const FILES_TYPE: &str = "Files";
 const TEXT_MIME_PREFIX: &str = "text/";
 /// Extensions of a file without a type that is still read as text (lists of links).
 const TEXT_EXTENSIONS: &[&str] = &["txt", "lst", "urls", "csv"];
+/// `<input>` types one types text into; a dropped text belongs to them.
+const TYPEABLE_INPUTS: &[&str] = &["text", "search", "url", "email", "tel", "password"];
 
 /// Puts `text` into the Add Links dialog and opens it: after what it holds, if open.
 pub fn receive(text: String) {
@@ -56,9 +65,49 @@ fn open_dialog() -> Option<web_sys::Element> {
         .flatten()
 }
 
-/// Whether a dialog other than Add Links is open: a drop then waits for it to close.
+/// Whether a dialog other than Add Links is open: a drop is then refused with a notice
+/// (the user closes it and drops again).
 fn other_dialog_open() -> bool {
     open_dialog().is_some_and(|d| !d.class_list().contains("add-links"))
+}
+
+/// Whether a drop of text onto `target` keeps its normal meaning: inserting the text
+/// into a field the user can type into. That is:
+/// - a `textarea` that is neither read-only nor disabled;
+/// - an `input` of a text-like type (`TYPEABLE_INPUTS`) that is neither read-only nor
+///   disabled;
+/// - editable content.
+///
+/// Anything else (a checkbox, a button, a `select`, a read-only field, the list) does
+/// not take dropped text: the window handles the drop.
+fn takes_dropped_text(target: Option<web_sys::EventTarget>) -> bool {
+    let Some(element) = target.and_then(|t| t.dyn_into::<web_sys::HtmlElement>().ok()) else {
+        return false;
+    };
+    if let Some(area) = element.dyn_ref::<web_sys::HtmlTextAreaElement>() {
+        return !area.read_only() && !area.disabled();
+    }
+    if let Some(input) = element.dyn_ref::<web_sys::HtmlInputElement>() {
+        let kind = input.type_().to_ascii_lowercase();
+        return TYPEABLE_INPUTS.contains(&kind.as_str()) && !input.read_only() && !input.disabled();
+    }
+    element.is_content_editable()
+}
+
+/// Whether a drag carries files (known while dragging; the files themselves only on
+/// drop).
+fn carries_files(event: &web_sys::DragEvent) -> bool {
+    event.data_transfer().is_some_and(|d| {
+        d.types()
+            .iter()
+            .any(|t| t.as_string().is_some_and(|t| t == FILES_TYPE))
+    })
+}
+
+fn refuse(why: Key) {
+    stores()
+        .notices
+        .push(ToastKind::Warning, why, Vec::new(), false);
 }
 
 /// Whether a drag carries something this window takes: files or text.
@@ -133,18 +182,20 @@ pub fn LinkIntake() -> impl IntoView {
         receive(text);
     });
 
-    // Dropping text or files on the window.
+    // Dropping text or files on the window. Every drag over it and every drop on it
+    // is the window's, except text going into a field one can type into.
     let over = window_event_listener(ev::dragover, move |e: web_sys::DragEvent| {
-        if !carries_links(&e) {
+        if !carries_files(&e) && takes_dropped_text(e.target()) {
             return;
         }
-        // Without this the browser would open a dropped file in place of the app.
+        // Without this the browser would open a dropped file or link in place of the app.
         e.prevent_default();
         if let Some(data) = e.data_transfer() {
             data.set_drop_effect("copy");
         }
-        if !hovering.get_untracked() {
-            hovering.set(true);
+        let usable = carries_links(&e) && !other_dialog_open();
+        if hovering.get_untracked() != usable {
+            hovering.set(usable);
         }
     });
     let leave = window_event_listener(ev::dragleave, move |e: web_sys::DragEvent| {
@@ -155,33 +206,33 @@ pub fn LinkIntake() -> impl IntoView {
     });
     let drop = window_event_listener(ev::drop, move |e: web_sys::DragEvent| {
         hovering.set(false);
-        let Some(data) = e.data_transfer() else {
-            return;
-        };
-        let files: Vec<web_sys::File> = data
-            .files()
+        let files: Vec<web_sys::File> = e
+            .data_transfer()
+            .and_then(|d| d.files())
             .map(|list| (0..list.length()).filter_map(|i| list.get(i)).collect())
             .unwrap_or_default();
+        if files.is_empty() && takes_dropped_text(e.target()) {
+            return;
+        }
+        e.prevent_default();
+        if other_dialog_open() {
+            refuse(Key::DropWhileDialog);
+            return;
+        }
         if !files.is_empty() {
-            // A file is never opened in place of the app.
-            e.prevent_default();
-            if !other_dialog_open() {
-                files.into_iter().for_each(read_dropped_file);
-            }
+            files.into_iter().for_each(read_dropped_file);
             return;
         }
-        // Text dropped into a text field is the field's (the dialog's text area).
-        if is_text_field(e.target()) || other_dialog_open() {
-            return;
-        }
-        let text = data
-            .get_data(TEXT_TYPE)
-            .ok()
-            .filter(|t| !t.trim().is_empty())
-            .or_else(|| data.get_data(URI_LIST_TYPE).ok());
-        if let Some(text) = text {
-            e.prevent_default();
-            receive(text);
+        let text = e.data_transfer().and_then(|data| {
+            data.get_data(TEXT_TYPE)
+                .ok()
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| data.get_data(URI_LIST_TYPE).ok())
+                .filter(|t| !t.trim().is_empty())
+        });
+        match text {
+            Some(text) => receive(text),
+            None => refuse(Key::DropNothingUsable),
         }
     });
     on_cleanup(move || {

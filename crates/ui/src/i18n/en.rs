@@ -197,6 +197,8 @@ pub fn text(key: Key) -> &'static str {
         Key::GrabberStartShown => "Start shown",
         Key::GrabberClearShown => "Clear shown…",
         Key::DropNotText => "Not a text file, so no links were read from it",
+        Key::DropWhileDialog => "Close the open dialog first, then drop again",
+        Key::DropNothingUsable => "Nothing in the drop could be read as links",
         Key::GrabberAddAllHint => "Moves every link shown that can be downloaded to Downloads",
         Key::GrabberStartAllHint => "Moves every link shown that can be downloaded to Downloads and starts the downloads",
         Key::QuickFiltersLabel => "Quick filters",

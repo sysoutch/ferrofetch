@@ -215,6 +215,8 @@ pub enum Key {
     GrabberStartShown,
     GrabberClearShown,
     DropNotText,
+    DropWhileDialog,
+    DropNothingUsable,
     GrabberAddAllHint,
     GrabberStartAllHint,
     QuickFiltersLabel,

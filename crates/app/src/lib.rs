@@ -4,6 +4,7 @@
 pub mod cli;
 pub mod commands;
 pub mod events;
+pub mod navigation;
 pub mod shutdown;
 pub mod state;
 
@@ -33,6 +34,13 @@ const EXIT_START_FAILED: i32 = 1;
 const START_FAILED_TITLE: &str = "Ferrofetch cannot start";
 
 pub fn run() {
+    let context = tauri::generate_context!();
+    // The dev server is one of the window's own pages only in a development build.
+    let dev_url = if cfg!(dev) {
+        context.config().build.dev_url.clone()
+    } else {
+        None
+    };
     let built = tauri::Builder::default()
         // Managed before any plugin can call back, so a second launch finds it even while
         // this one is still starting; its links wait inside `started_engine`.
@@ -52,6 +60,8 @@ pub fn run() {
             });
         }))
         .plugin(tauri_plugin_dialog::init())
+        // The window never leaves the app's own pages (a dropped link, a script).
+        .plugin(navigation::guard(dev_url))
         .setup(|app| {
             let data_dir = data_dir(std::env::var_os(DATA_DIR_ENV), app.path().app_data_dir())?;
             app.state::<AppState>().set_data_dir(data_dir.clone());
@@ -70,7 +80,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(commands::handler())
-        .build(tauri::generate_context!());
+        .build(context);
 
     match built {
         Ok(app) => app.run(on_run_event),
