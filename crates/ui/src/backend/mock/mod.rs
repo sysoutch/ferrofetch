@@ -142,7 +142,10 @@ impl Backend for MockBackend {
         if cmd == "snapshot" && self.inner.fail_snapshot.replace(false) {
             return Err(SNAPSHOT_FAILURE.into());
         }
-        let (result, events) = self.inner.model.borrow_mut().handle(cmd, &args)?;
+        let outcome = self.inner.model.borrow_mut().handle(cmd, &args);
+        let late = std::mem::take(&mut self.inner.model.borrow_mut().events_after_error);
+        self.inner.emit(late);
+        let (result, events) = outcome?;
         self.inner.emit(events);
         Ok(result)
     }

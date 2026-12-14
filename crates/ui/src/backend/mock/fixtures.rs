@@ -173,6 +173,7 @@ impl Builder {
             fail_next_secret: false,
             fail_next_save: false,
             refuse_saves: 0,
+            events_after_error: Vec::new(),
         }
     }
 }

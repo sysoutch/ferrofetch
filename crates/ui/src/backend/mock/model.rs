@@ -65,6 +65,8 @@ pub struct Model {
     /// This many next saves are refused as stale (as if the engine kept changing its
     /// settings), so the page gives up on them. For the debug trigger.
     pub refuse_saves: u32,
+    /// Events to send even though the command failed (a refusal's newer settings).
+    pub events_after_error: Vec<EngineEvent>,
 }
 
 pub(super) type Outcome = Result<(Value, Vec<EngineEvent>), String>;
@@ -242,8 +244,13 @@ impl Model {
                     return Err("The settings could not be saved (mock failure).".into());
                 }
                 if self.refuse_saves > 0 {
+                    // The engine changed its settings meanwhile (as a learned password
+                    // does): the save is refused and the newer settings are reported.
                     self.refuse_saves -= 1;
                     self.refused_saves += 1;
+                    self.settings.revision += 1;
+                    self.events_after_error
+                        .push(EngineEvent::SettingsChanged(self.settings.clone()));
                     return Err(SETTINGS_CHANGED_MEANWHILE.into());
                 }
                 if new.revision != self.settings.revision {
