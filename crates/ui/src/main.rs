@@ -1,5 +1,6 @@
 //! Ferrofetch's front end: a Leptos client-side app hosted in the desktop shell's web
-//! view (or, with the in-browser mock, in any browser via `trunk serve`).
+//! view. A development or demo build also runs in any browser on built-in demo data
+//! (`trunk serve`); the page built for the app (`trunk build --release`) has no demo data.
 
 mod app;
 mod backend;

@@ -8,6 +8,7 @@ pub fn text(key: Key) -> &'static str {
         Key::Loading => "Listen werden geladen…",
         Key::LoadFailedTitle => "Ihre Listen konnten nicht geladen werden",
         Key::LoadFailedHint => "Die Download-Engine hat nicht geantwortet. Versuchen Sie es erneut; scheitert es weiter, starten Sie Ferrofetch neu.",
+        Key::LoadFailedNoEngine => "Ferrofetch konnte keine Verbindung zu seiner Download-Engine herstellen. Schließen Sie die App und starten Sie sie neu; bleibt es dabei, installieren Sie sie erneut.",
         Key::Retry => "Erneut versuchen",
 
         Key::ToolbarLabel => "Werkzeugleiste",
@@ -274,7 +275,7 @@ pub fn text(key: Key) -> &'static str {
         Key::ProblemAtMost => "Höchstens",
         Key::ProblemEmpty => "Das darf nicht leer sein.",
         Key::ProblemHasSpaces => "Leerzeichen sind nicht erlaubt.",
-        Key::ProblemNotAbsolute => "Geben Sie einen vollständigen Pfad an, etwa D:\\Downloads.",
+        Key::ProblemNotAbsolute => "Geben Sie einen vollständigen Pfad an, etwa",
         Key::ProblemNotNumber => "Geben Sie eine Zahl ein.",
         Key::ProblemNotWhole => "Geben Sie eine ganze Zahl ein.",
         Key::ProblemNotPlain => "Nur Buchstaben, Ziffern, Satzzeichen und Leerzeichen.",

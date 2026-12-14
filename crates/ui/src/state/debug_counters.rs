@@ -43,7 +43,9 @@ pub fn full_recount() {
     RECOUNTS.with(|c| c.set(c.get() + 1));
 }
 
-/// `(rows_list, rollups, recounts)` so far; `None` in a release build.
+/// `(rows_list, rollups, recounts)` so far; `None` in a release build. Only the mock's
+/// console object reads them, so it exists only where the mock does.
+#[cfg(any(debug_assertions, feature = "demo"))]
 pub fn read() -> Option<(u64, u64, u64)> {
     #[cfg(debug_assertions)]
     return Some((

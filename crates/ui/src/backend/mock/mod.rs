@@ -1,5 +1,8 @@
-//! In-browser stand-in for the shell, used only when `window.__TAURI__` is missing (the
-//! page runs from `trunk serve` in a normal browser). It keeps its own model, answers
+//! In-browser stand-in for the shell: the demo data. It exists only in a development
+//! build of the page (`trunk serve`, plain `trunk build`) or one built with the `demo`
+//! feature, and is used there when `window.__TAURI__` is missing (the page runs in a
+//! normal browser). The page built for the app has none of this (`backend::without_shell`).
+//! It keeps its own model, answers
 //! every command in `COMMAND_NAMES`, and sends the same `EngineEvent`s the engine would,
 //! so the whole interface can be clicked through without the desktop app.
 //!

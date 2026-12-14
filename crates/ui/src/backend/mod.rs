@@ -3,7 +3,13 @@
 //! layer receives events through `Backend::on_event`.
 
 mod commands;
+// The demo data exists only in a development build (`trunk serve`, plain `trunk build`)
+// or one that asks for it (`--features demo`). The page built for the app
+// (`trunk build --release`) holds none of it.
+#[cfg(any(debug_assertions, feature = "demo"))]
 mod mock;
+#[cfg(not(any(debug_assertions, feature = "demo")))]
+mod no_shell;
 mod tauri;
 
 use std::cell::OnceCell;
@@ -40,19 +46,36 @@ thread_local! {
     static BACKEND: OnceCell<Rc<dyn Backend>> = const { OnceCell::new() };
 }
 
-/// The shell when the page runs inside Ferrofetch's window, otherwise the in-browser
-/// mock (for `trunk serve`). The mock cannot be chosen when `window.__TAURI__` exists.
+/// What every call answers when the page has no engine to talk to: the page built for
+/// the app, opened where the shell's global is missing. The failed-start screen shows
+/// its own translated text for exactly this reason (`LoadFailed`).
+pub const NO_ENGINE: &str = "The app could not connect to its engine.";
+
+/// The shell when the page runs inside Ferrofetch's window. Without the shell, which
+/// build this is decides, never the situation: a development or demo build runs on its
+/// built-in demo data, and the app's own page says that it could not connect to its
+/// engine instead of showing lists that are not the user's.
 pub fn backend() -> Rc<dyn Backend> {
     BACKEND.with(|cell| {
         cell.get_or_init(|| {
             if tauri::is_available() {
                 Rc::new(tauri::TauriBackend::new())
             } else {
-                mock::create()
+                without_shell()
             }
         })
         .clone()
     })
+}
+
+#[cfg(any(debug_assertions, feature = "demo"))]
+fn without_shell() -> Rc<dyn Backend> {
+    mock::create()
+}
+
+#[cfg(not(any(debug_assertions, feature = "demo")))]
+fn without_shell() -> Rc<dyn Backend> {
+    Rc::new(no_shell::NoShell)
 }
 
 /// A wrong command name is a programming error; the shell would only answer with a

@@ -4,6 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Keeps the built-in demo data (the in-browser mock) in a release build of the page, for
+# a demo or screenshots: `trunk build --release --features demo`. Development builds
+# always have it; the page built for the app never does.
+demo = []
+
 [dependencies]
 async-trait = "0.1.92"
 console_error_panic_hook = "0.1.7"

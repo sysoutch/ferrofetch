@@ -69,6 +69,11 @@ cargo tauri build
 The program is written to `target/release/ferrofetch.exe` and the installers to
 `target/release/bundle`.
 
+To look at the interface alone, with built-in demo data and no engine, run
+`trunk serve --config crates/ui/Trunk.toml` and open `http://localhost:1420` in a
+browser. The demo data exists only in such a development build (or one built with
+`--features demo`); the page inside the app has none.
+
 ## Running the tests
 
 ```powershell

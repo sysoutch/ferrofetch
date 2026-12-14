@@ -16,6 +16,7 @@ pub enum Key {
     Loading,
     LoadFailedTitle,
     LoadFailedHint,
+    LoadFailedNoEngine,
     Retry,
 
     // Toolbar
