@@ -17,11 +17,11 @@ use ferrofetch_core::plugins::{
     Resolved, ToolJob,
 };
 use ferrofetch_core::transfer::tool::{run_tool, tool_work_dir, ToolCommand, PROGRESS_TEMPLATE};
-use ferrofetch_core::{ProgressSink, TransferError};
+use ferrofetch_core::{fault, ProgressSink, TransferError};
 use ferrofetch_shared::links::media_part;
 use ferrofetch_shared::{
-    Availability, EngineEvent, LinkId, LinkInfo, LinkState, Notice, PackagePatch, RemoveMode,
-    Snapshot,
+    Availability, EngineEvent, LinkId, LinkInfo, LinkPatch, LinkState, Notice, PackagePatch,
+    RemoveMode, Snapshot,
 };
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::Value;
@@ -904,4 +904,61 @@ async fn a_part_link_without_a_plugin_fails_with_the_switch_off_reason() {
     let LinkState::Failed { reason } = state_of(&snap, link.id) else { unreachable!() };
     assert!(reason.contains("Video sites are switched off"), "{reason}");
     engine.shutdown().await;
+}
+
+/// Starts an audio-only tool link whose run is held once its file is out, runs `change`
+/// (a command that stops the run to move its files) and lets the run report only after
+/// the change has stopped it: the tool's rename and the move land together.
+async fn change_as_the_tool_finishes<F: std::future::Future<Output = ()>>(
+    h: &Harness,
+    link: LinkId,
+    change: F,
+) {
+    let gate = fault::hold_tool_finish(&h.target(CLIP_NAME));
+    h.engine.start().await;
+    until_polled(&h.engine, "the tool's file out", |_| h.target("Clip.m4a").exists()).await;
+    let release = async {
+        until_polled(&h.engine, "the run stopped for the change", |s| {
+            state_of(s, link) == LinkState::Queued
+        })
+        .await;
+        gate.release();
+    };
+    tokio::join!(change, release);
+}
+
+#[tokio::test]
+async fn a_folder_change_landing_as_the_tool_finishes_moves_the_produced_file() {
+    let h = tool_harness(Answer::AudioOnly).await;
+    let (package, added) = h.add("clip", &[tool_link("size=5000")]).await;
+    let id = added[0].id;
+    let moved = h.downloads.join("moved");
+    let patch = PackagePatch {
+        id: package.id,
+        name: None,
+        save_to: Some(moved.display().to_string()),
+        comment: None,
+        archive_password: None,
+        auto_extract: None,
+    };
+    change_as_the_tool_finishes(&h, id, h.engine.update_package(patch)).await;
+    let snap = h.engine.snapshot().await;
+    let link = link_in(&snap, id);
+    assert_eq!((link.name.as_str(), &link.state), ("Clip.m4a", &LinkState::Finished));
+    assert_eq!(file_len(&moved.join("Clip.m4a")), 5000);
+    assert!(!h.target("Clip.m4a").exists(), "the file stayed in the old folder");
+}
+
+#[tokio::test]
+async fn a_rename_landing_as_the_tool_finishes_keeps_the_produced_extension() {
+    let h = tool_harness(Answer::AudioOnly).await;
+    let id = add_tool(&h, "clip", "size=5000").await.id;
+    let patch = LinkPatch { id, name: Some("New.mp4".into()), comment: None };
+    change_as_the_tool_finishes(&h, id, h.engine.update_link(patch)).await;
+    let snap = h.engine.snapshot().await;
+    let link = link_in(&snap, id);
+    assert_eq!((link.name.as_str(), &link.state), ("New.m4a", &LinkState::Finished));
+    assert_eq!(file_len(&h.target("New.m4a")), 5000);
+    assert!(!h.target("Clip.m4a").exists(), "the file kept its old name");
+    assert!(!h.target("New.mp4").exists());
 }

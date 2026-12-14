@@ -225,7 +225,6 @@ impl Actor {
         for &id in &ids {
             let Some(target) = self.model.target_of(id) else { continue };
             let finished = self.model.owns_finished_file(id);
-            let downloads = self.in_downloads(id);
             self.close_prompt_of(id);
             self.drop_wait(id);
             self.exists_answer.remove(&id);
@@ -233,12 +232,11 @@ impl Actor {
             if self.cancel_run(id, Intent::Discard) {
                 running.push(id);
             }
-            // Whatever the mode, the tool's partial files go: nothing else would ever
-            // use or remove them once the link is gone. Only a link of the Downloads
-            // list ever ran, so a cleared Grabber costs no folder lookups.
-            if downloads {
-                delete.push((id, Doomed::ToolWork(tool_work_dir(&target, id))));
-            }
+            // Whatever the mode and list, the tool's partial files go: nothing else
+            // would ever use or remove them once the link is gone (a link that ran can
+            // have been moved into a Grabber package). Off the runtime, and cheap when
+            // there is none.
+            delete.push((id, Doomed::ToolWork(tool_work_dir(&target, id))));
             if mode == RemoveMode::WithFiles {
                 if !foreign.contains(&target) {
                     delete.push((id, Doomed::File(part_path_for(&target))));

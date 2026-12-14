@@ -178,6 +178,9 @@ async fn attempt(job: &Job) -> Outcome {
         }
         match run_tool_once(job, &target, tool, &mut pause, &mut rate).await {
             ToolRound::Ended(Ok(path)) => {
+                // Lets a test hold the finished run, so a stop or move lands right now.
+                #[cfg(feature = "test-util")]
+                crate::transfer::fault::tool_finish_gate(&target).await;
                 return Outcome::Finished { name: produced_name(&target, &path) };
             }
             ToolRound::Ended(Err(e)) => return failure(job, e),

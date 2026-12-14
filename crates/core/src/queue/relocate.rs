@@ -41,6 +41,9 @@ pub(crate) struct PendingMove {
     packages: Vec<PackageId>,
     edit: Edit,
     reply: Reply,
+    /// Names the links take after the edit, where the plan had to follow a file the
+    /// tool finished under another name meanwhile (see `replanned`).
+    renames: Vec<(LinkId, String)>,
 }
 
 impl Actor {
@@ -88,7 +91,7 @@ impl Actor {
         }
         self.next_move += 1;
         let job = self.next_move;
-        self.moves.insert(job, PendingMove { plan, links, packages, edit, reply });
+        self.moves.insert(job, PendingMove { plan, links, packages, edit, reply, renames: Vec::new() });
         self.spawn_file_job(async move {
             for end in &mut ends {
                 while end.changed().await.is_ok() {}
@@ -100,9 +103,9 @@ impl Actor {
     /// The transfers have ended: decide which files are the links' own and move them.
     pub(super) fn on_ready_to_move(&mut self, job: u64) {
         let Some(pending) = self.moves.get(&job) else { return };
+        let (plan, renames) = self.as_now(&pending.plan);
         let foreign = self.foreign_partials(&pending.links);
-        let moves: Vec<FileMove> = pending
-            .plan
+        let moves: Vec<FileMove> = plan
             .iter()
             .map(|r| FileMove {
                 from: r.from.clone(),
@@ -115,6 +118,9 @@ impl Actor {
                 stale_work: stale_work(r),
             })
             .collect();
+        if let Some(pending) = self.moves.get_mut(&job) {
+            pending.renames = renames;
+        }
         let cancel = self.file_cancel.clone();
         self.spawn_file_job(async move {
             let result = tokio::task::spawn_blocking(move || move_all(&moves, &cancel))
@@ -124,12 +130,44 @@ impl Actor {
         });
     }
 
+    /// `plan` for the links as they are now, with the names the links must take after
+    /// the edit where that differs from what the plan said. The plan was made from the
+    /// names the links had when the command came; a tool that finished as its run was
+    /// being stopped may have renamed its link since (another container), and the move
+    /// follows the file as it is.
+    fn as_now(&self, plan: &[Relocation]) -> (Vec<Relocation>, Vec<(LinkId, String)>) {
+        let mut renames = Vec::new();
+        let mut now = Vec::new();
+        for r in plan {
+            let r = match self.model.target_of(r.link) {
+                Some(current) if current != r.from => {
+                    let moved = replanned(r, current);
+                    if let Some(name) = moved.to.file_name().filter(|n| Some(*n) != r.to.file_name()) {
+                        renames.push((r.link, name.to_string_lossy().into_owned()));
+                    }
+                    moved
+                }
+                _ => Relocation { link: r.link, from: r.from.clone(), to: r.to.clone() },
+            };
+            if r.from != r.to {
+                now.push(r);
+            }
+        }
+        (now, renames)
+    }
+
     /// The files have moved (or not): apply the edit or warn, then release the holds.
     pub(super) fn on_relocated(&mut self, job: u64, result: MoveResult) {
         let Some(pending) = self.moves.remove(&job) else { return };
         match result {
             Ok(leftover) => {
                 (pending.edit)(self);
+                for (id, name) in pending.renames {
+                    if let Some(link) = self.model.link_mut(id) {
+                        link.name = name;
+                        self.touch_link(id);
+                    }
+                }
                 if let Some(text) = leftover {
                     self.emit(EngineEvent::Notice(Notice::Warning { text }));
                 }
@@ -144,6 +182,47 @@ impl Actor {
         }
         self.schedule();
         self.reply(pending.reply);
+    }
+}
+
+/// `r` for a link whose target is `current` now, no longer `r.from`: it moves from
+/// there, and its new name follows `moved_name`.
+fn replanned(r: &Relocation, current: PathBuf) -> Relocation {
+    let name = |p: &Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let to_name = moved_name(&name(&r.from), &name(&current), &name(&r.to));
+    Relocation { link: r.link, to: r.to.with_file_name(to_name), from: current }
+}
+
+/// The name a link gets at its new place when its file was renamed from `old` to
+/// `produced` (the tool chose the container) after the move asked for `wanted`.
+/// - The name was not being changed (`wanted` is `old`, a folder change): the file's
+///   name, `produced`.
+/// - The user renamed it and kept the old, guessed extension: their name with the
+///   produced file's extension, as the file is of that type (`New.mp4` → `New.m4a`).
+/// - The user chose another extension on purpose: their name as given.
+fn moved_name(old: &str, produced: &str, wanted: &str) -> String {
+    if wanted == old {
+        return produced.to_string();
+    }
+    let (Some(old_ext), Some(new_ext)) = (extension(old), extension(produced)) else {
+        return wanted.to_string();
+    };
+    let dotted = format!(".{old_ext}");
+    let Some(cut) = wanted.len().checked_sub(dotted.len()).filter(|c| *c > 0 && wanted.is_char_boundary(*c)) else {
+        return wanted.to_string();
+    };
+    if wanted[cut..].eq_ignore_ascii_case(&dotted) {
+        format!("{}.{new_ext}", &wanted[..cut])
+    } else {
+        wanted.to_string()
+    }
+}
+
+/// The last extension of a file name; a leading dot starts a name, not an extension.
+fn extension(name: &str) -> Option<&str> {
+    match name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < name.len() => Some(&name[dot + 1..]),
+        _ => None,
     }
 }
 
@@ -368,6 +447,22 @@ mod tests {
     fn plan(from: &Path, to: &Path, finished: bool) -> Vec<FileMove> {
         let r = Relocation { link: LinkId(7), from: from.to_path_buf(), to: to.to_path_buf() };
         vec![FileMove { from: from.to_path_buf(), to: to.to_path_buf(), finished, partial: true, stale_work: stale_work(&r) }]
+    }
+
+    #[test]
+    fn a_move_follows_the_name_the_tool_gave_the_file() {
+        // A folder change: the file's name as it is.
+        assert_eq!(moved_name("Clip.mp4", "Clip.m4a", "Clip.mp4"), "Clip.m4a");
+        // A rename keeping the guessed extension takes the produced one.
+        assert_eq!(moved_name("Clip.mp4", "Clip.m4a", "New.mp4"), "New.m4a");
+        assert_eq!(moved_name("Clip.mp4", "Clip.m4a", "New.MP4"), "New.m4a");
+        // Another extension, or none, chosen on purpose stays.
+        assert_eq!(moved_name("Clip.mp4", "Clip.m4a", "New.mkv"), "New.mkv");
+        assert_eq!(moved_name("Clip.mp4", "Clip.m4a", "New"), "New");
+        assert_eq!(moved_name("Clip.mp4", "Clip.m4a", ".mp4"), ".mp4");
+        let r = Relocation { link: LinkId(1), from: PathBuf::from("old").join("Clip.mp4"), to: PathBuf::from("new").join("Clip.mp4") };
+        let now = replanned(&r, PathBuf::from("old").join("Clip.m4a"));
+        assert_eq!((now.from, now.to), (PathBuf::from("old").join("Clip.m4a"), PathBuf::from("new").join("Clip.m4a")));
     }
 
     #[test]

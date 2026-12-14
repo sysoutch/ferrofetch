@@ -1,4 +1,5 @@
-//! Test seam: make writes to one target's `.part` fail after a byte budget.
+//! Test seams: make writes to one target's `.part` fail after a byte budget, slow a
+//! move down, or hold a tool run that has finished before it reports.
 //!
 //! Why a registry keyed by target path rather than a field on `DownloadRequest`: the
 //! request is a public type every caller builds, and a production field only tests would
@@ -8,7 +9,9 @@
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::Semaphore;
 
 /// target -> (bytes still allowed to be written)
 static BUDGETS: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
@@ -75,4 +78,51 @@ impl Drop for SlowCopyGuard {
 /// The pause injected for copying `source`, if any.
 pub(crate) fn copy_pause(source: &Path) -> Option<std::time::Duration> {
     SLOW_COPIES.lock().unwrap().as_ref().and_then(|m| m.get(source).copied())
+}
+
+/// target -> gate a finished tool run of that target waits at before it reports
+static FINISH_GATES: Mutex<Option<HashMap<PathBuf, Arc<Semaphore>>>> = Mutex::new(None);
+
+/// Holds the tool run for one target once its file is out, until `release`, so a test
+/// can make a stop or a move land exactly as the tool finishes. Dropping it lets go.
+pub struct FinishGate {
+    target: PathBuf,
+    gate: Arc<Semaphore>,
+}
+
+/// A run for `target` whose tool has finished waits until the gate is released.
+pub fn hold_tool_finish(target: &Path) -> FinishGate {
+    let gate = Arc::new(Semaphore::new(0));
+    FINISH_GATES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(target.to_path_buf(), gate.clone());
+    FinishGate { target: target.to_path_buf(), gate }
+}
+
+impl FinishGate {
+    /// Lets the held run report.
+    pub fn release(&self) {
+        self.gate.add_permits(1);
+    }
+}
+
+impl Drop for FinishGate {
+    fn drop(&mut self) {
+        if let Some(map) = FINISH_GATES.lock().unwrap().as_mut() {
+            map.remove(&self.target);
+        }
+        // A run still waiting goes on.
+        self.gate.close();
+    }
+}
+
+/// Called by a tool run whose file is out: waits while a gate holds `target`.
+pub(crate) async fn tool_finish_gate(target: &Path) {
+    let gate = FINISH_GATES.lock().unwrap().as_ref().and_then(|m| m.get(target).cloned());
+    if let Some(gate) = gate {
+        // Closed when the gate is dropped: then the run goes on as well.
+        let _ = gate.acquire().await;
+    }
 }
