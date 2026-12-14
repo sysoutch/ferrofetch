@@ -12,9 +12,11 @@ test-util = []
 async-trait = "0.1.92"
 base64 = "0.23.1"
 bytes = "1.12.2"
+bzip2 = "0.6.1"
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 crc32fast = "1.5.6"
 ferrofetch-shared = { version = "0.1.0", path = "../shared" }
+flate2 = "1.1.11"
 futures = "0.3.34"
 hex = "0.4.3"
 keyring = "4.2.0"
@@ -26,12 +28,17 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 scraper = "0.29.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
+sevenz-rust2 = "0.28.0"
 sha1 = "0.11.0"
 sha2 = "0.11.3"
+tar = "0.4.46"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["full"] }
 tokio-util = "0.7.20"
+unrar = "0.5.8"
 url = { version = "2.5.9", features = ["serde"] }
+xz2 = "0.1.7"
+zip = "9.9.0"
 
 [dev-dependencies]
 ferrofetch-testserver = { path = "../testserver" }

@@ -164,6 +164,7 @@ mod tests {
             links: Vec::new(),
             added_at: 0,
             finish_announced: false,
+            extracted: Vec::new(),
         }
     }
 

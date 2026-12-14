@@ -62,6 +62,12 @@ fn package(id: u64, list: ListKind, links: &[u64]) -> PackageInfo {
         added_at: 1_700_000_000,
         // Both values, so a column that is not stored shows up in the round trip.
         finish_announced: id % 2 == 1,
+        // Empty and filled, for the same reason.
+        extracted: if id % 2 == 1 {
+            vec![format!("a{id}.part1.rar"), "b.zip".into()]
+        } else {
+            Vec::new()
+        },
     }
 }
 

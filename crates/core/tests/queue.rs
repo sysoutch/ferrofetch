@@ -752,6 +752,7 @@ fn stored_package(id: u64, list: ListKind, links: &[u64]) -> PackageInfo {
         links: links.iter().map(|l| LinkId(*l)).collect(),
         added_at: 0,
         finish_announced: false,
+        extracted: Vec::new(),
     }
 }
 

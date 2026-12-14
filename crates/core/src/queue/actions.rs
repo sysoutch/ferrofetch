@@ -311,6 +311,7 @@ impl Actor {
             links: Vec::new(),
             added_at: unix_now(),
             finish_announced: false,
+            extracted: Vec::new(),
         };
         let list = package.list;
         self.model.insert_package(package, position + 1);

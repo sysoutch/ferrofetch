@@ -51,4 +51,9 @@ pub struct PackageInfo {
     /// it twice.
     #[serde(default)]
     pub finish_announced: bool,
+    /// File names of the first part of each archive of this package that was unpacked
+    /// successfully. Kept with the package so an archive is not unpacked twice by
+    /// accident (a package announced finished again, or a restart).
+    #[serde(default)]
+    pub extracted: Vec<String>,
 }

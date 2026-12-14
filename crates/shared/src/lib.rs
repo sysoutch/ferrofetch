@@ -70,6 +70,7 @@ mod tests {
             links: vec![LinkId(7)],
             added_at: 1_700_000_000,
             finish_announced: false,
+            extracted: Vec::new(),
         }
     }
 

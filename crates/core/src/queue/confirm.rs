@@ -95,6 +95,7 @@ impl Actor {
             extract_state: ExtractState::Idle,
             added_at: unix_now(),
             finish_announced: false,
+            extracted: Vec::new(),
             ..source.clone()
         };
         downloads.add_package(&package);

@@ -26,7 +26,9 @@ CREATE TABLE packages (
     auto_extract INTEGER NOT NULL,
     extract_state TEXT NOT NULL,
     added_at INTEGER NOT NULL,
-    finish_announced INTEGER NOT NULL DEFAULT 0
+    finish_announced INTEGER NOT NULL DEFAULT 0,
+    -- JSON list of the first-part file names of the archives unpacked successfully.
+    extracted TEXT NOT NULL DEFAULT '[]'
 );
 CREATE INDEX packages_order ON packages (list, position);
 -- The foreign key is deferred so a batch may insert a package and its links

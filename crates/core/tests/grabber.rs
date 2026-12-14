@@ -512,6 +512,7 @@ fn stored_p(id: u64, list: ListKind, folder: &str, links: &[u64]) -> PackageInfo
         links: links.iter().map(|l| LinkId(*l)).collect(),
         added_at: 0,
         finish_announced: false,
+        extracted: Vec::new(),
     }
 }
 
@@ -874,6 +875,7 @@ async fn links_whose_check_was_cut_off_are_checked_at_open() {
             links: vec![LinkId(1)],
             added_at: 0,
             finish_announced: false,
+            extracted: Vec::new(),
         };
         let changes = ChangeSet { upsert_links: vec![link], upsert_packages: vec![(package, 0)], ..ChangeSet::default() };
         store.save_batch(&changes).unwrap();

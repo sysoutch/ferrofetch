@@ -316,6 +316,7 @@ impl Actor {
             links: Vec::new(),
             added_at: unix_now(),
             finish_announced: false,
+            extracted: Vec::new(),
         };
         grouper.add_package(&package);
         let end = self.model.list(ListKind::Grabber).len();

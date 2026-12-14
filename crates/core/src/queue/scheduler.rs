@@ -140,6 +140,7 @@ mod tests {
             links: links.iter().map(|l| LinkId(*l)).collect(),
             added_at: 0,
             finish_announced: false,
+            extracted: Vec::new(),
         }
     }
 
