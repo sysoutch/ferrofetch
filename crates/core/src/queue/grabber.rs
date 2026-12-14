@@ -29,13 +29,11 @@ pub(super) struct Intake {
     pub source: Option<String>,
     /// The package the links go into (a scanned page's); `None`: grouped by name.
     pub home: Option<PackageId>,
-    /// Today when the links were added, for `<date:...>`.
-    pub date: LocalDate,
 }
 
 impl Intake {
     pub fn new(overrides: Overrides, source: Option<String>, home: Option<PackageId>) -> Intake {
-        Intake { overrides, source, home, date: LocalDate::today() }
+        Intake { overrides, source, home }
     }
 }
 
@@ -67,7 +65,6 @@ pub(super) struct GrabberState {
     /// links together and in order in Downloads.
     pub paste_of: HashMap<LinkId, u64>,
     next_gen: u64,
-    next_intake: u64,
 }
 
 impl GrabberState {
@@ -80,14 +77,13 @@ impl GrabberState {
             placed: HashMap::new(),
             paste_of: HashMap::new(),
             next_gen: 0,
-            next_intake: 0,
         }
     }
 
-    fn open(&mut self, intake: Intake) -> u64 {
-        self.next_intake += 1;
-        self.intakes.insert(self.next_intake, OpenIntake { intake, pending: 0 });
-        self.next_intake
+    /// `paste` is the id of the paste's first link: unique, and kept with its links
+    /// (`IntakeChoices.paste`) across a restart.
+    fn open(&mut self, paste: u64, intake: Intake) {
+        self.intakes.insert(paste, OpenIntake { intake, pending: 0 });
     }
 
     fn intake(&self, id: Option<u64>) -> Option<&Intake> {
@@ -183,15 +179,17 @@ impl Actor {
             return 0;
         }
         let count = fresh.len();
-        let paste = self.grabber.open(intake.clone());
+        let ids: Vec<LinkId> = fresh.iter().map(|_| self.model.new_link_id()).collect();
+        let paste = ids[0].0;
+        self.grabber.open(paste, intake.clone());
+        let choices = intake.overrides.choices(paste);
         let now = unix_now();
         let mut grouper = Grouper::new(&self.model, ListKind::Grabber);
         let mut checks = Vec::new();
         let mut unsupported = Vec::new();
-        for url in fresh {
-            let id = self.model.new_link_id();
+        for (url, id) in fresh.into_iter().zip(ids) {
             let supported = self.registry.find(&url).is_some();
-            let link = grabber_link(id, &url, now, supported);
+            let link = LinkInfo { pending_intake: Some(choices.clone()), ..grabber_link(id, &url, now, supported) };
             let package = self.place_new(link, &intake, &mut grouper);
             self.grabber.placed.insert(id, package);
             self.grabber.paste_of.insert(id, paste);
@@ -215,6 +213,61 @@ impl Actor {
         count
     }
 
+    /// At startup: links still carrying their paste's choices were not placed yet (a
+    /// shutdown cut their check off). They are checked again and then go through the
+    /// same path as a fresh paste with those choices: filter, packagizer, grouping,
+    /// enabled and priority, auto add and auto start. Such a link found in Downloads
+    /// (moved there by hand) is placed already.
+    pub(super) fn resume_pastes(&mut self) {
+        let mut pastes: HashMap<u64, Vec<LinkId>> = HashMap::new();
+        let mut done = Vec::new();
+        for list in [ListKind::Grabber, ListKind::Downloads] {
+            for l in self.model.links_in(list) {
+                match (&l.pending_intake, list) {
+                    (Some(c), ListKind::Grabber) => pastes.entry(c.paste).or_default().push(l.id),
+                    (Some(_), ListKind::Downloads) => done.push(l.id),
+                    (None, _) => {}
+                }
+            }
+        }
+        for id in done {
+            self.placed_for_good(id);
+        }
+        let mut grouper = Grouper::new(&self.model, ListKind::Grabber);
+        let mut checks = Vec::new();
+        let mut unsupported = Vec::new();
+        for (paste, ids) in pastes {
+            let Some(choices) = self.model.link(ids[0]).and_then(|l| l.pending_intake.clone()) else { continue };
+            self.grabber.open(paste, Intake::new(Overrides::from_choices(&choices), None, None));
+            for id in ids {
+                let Some(link) = self.model.link_mut(id) else { continue };
+                let url = Url::parse(&link.url).ok().filter(|u| self.registry.find(u).is_some());
+                let package = link.package_id;
+                match url {
+                    Some(url) => {
+                        link.state = LinkState::Checking;
+                        checks.push((id, self.grabber.begin(id, Some(paste)), url));
+                    }
+                    None => {
+                        link.availability = Availability::Unsupported;
+                        link.state = LinkState::Queued;
+                        unsupported.push((id, paste));
+                    }
+                }
+                self.grabber.placed.insert(id, package);
+                self.grabber.paste_of.insert(id, paste);
+                self.touch_link(id);
+            }
+        }
+        let mut auto_add = Vec::new();
+        for (id, paste) in unsupported {
+            let placed = self.grabber.placed.remove(&id);
+            self.finish_link(id, Some(paste), placed, &mut grouper, &mut auto_add);
+        }
+        self.settle_leavers(&mut grouper);
+        self.spawn_checks(checks);
+    }
+
     /// Normalised keys of every link in either list, for telling duplicates apart.
     fn known_links(&self) -> HashSet<String> {
         self.model
@@ -228,7 +281,8 @@ impl Actor {
     /// A new link's first place: its package as far as the URL tells.
     fn place_new(&mut self, link: LinkInfo, intake: &Intake, grouper: &mut Grouper) -> PackageId {
         let source = intake.source.clone().unwrap_or_else(|| link.url.clone());
-        let placement = place(&link, &source, &intake.overrides, &self.settings, intake.date);
+        let date = LocalDate::of_unix(link.added_at);
+        let placement = place(&link, &source, &intake.overrides, &self.settings, date);
         let package = self.target_package(intake.home, &placement, grouper);
         let id = link.id;
         let name = grouper.take_name(&self.model, package, &link.name);
@@ -343,7 +397,7 @@ impl Actor {
         let Some(link) = self.model.link(id) else { return };
         // Confirmed or moved meanwhile: the list's own rules apply there.
         if !self.model.package(link.package_id).is_some_and(|p| p.list == ListKind::Grabber) {
-            return;
+            return self.placed_for_good(id);
         }
         let intake = self.grabber.intake(paste).cloned();
         let source = intake.as_ref().and_then(|i| i.source.clone()).unwrap_or_else(|| link.url.clone());
@@ -353,7 +407,8 @@ impl Actor {
         }
         let moved_by_user = placed.is_some_and(|p| p != link.package_id);
         if let Some(intake) = intake.filter(|_| !moved_by_user) {
-            let placement = place(link, &source, &intake.overrides, &self.settings, intake.date);
+            let date = LocalDate::of_unix(link.added_at);
+            let placement = place(link, &source, &intake.overrides, &self.settings, date);
             let target = self.target_package(intake.home, &placement, grouper);
             self.move_within_grabber(id, target, grouper);
             if let Some(link) = self.model.link_mut(id) {
@@ -367,8 +422,19 @@ impl Actor {
                 }
             }
         }
+        self.placed_for_good(id);
         if self.settings.grabber.auto_add && self.model.link(id).is_some_and(movable) {
             auto_add.push(id);
+        }
+    }
+
+    /// The link's first check and placement are done: its paste's choices are no longer
+    /// kept with it, saved in the same change as the placement.
+    fn placed_for_good(&mut self, id: LinkId) {
+        if let Some(link) = self.model.link_mut(id) {
+            if link.pending_intake.take().is_some() {
+                self.touch_link(id);
+            }
         }
     }
 
@@ -474,5 +540,6 @@ fn grabber_link(id: LinkId, url: &Url, now: i64, supported: bool) -> LinkInfo {
         added_at: now,
         finished_at: None,
         comment: String::new(),
+        pending_intake: None,
     }
 }

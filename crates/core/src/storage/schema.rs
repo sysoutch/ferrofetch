@@ -49,7 +49,8 @@ CREATE TABLE links (
     bytes_loaded INTEGER NOT NULL,
     added_at INTEGER NOT NULL,
     finished_at INTEGER,
-    comment TEXT NOT NULL
+    comment TEXT NOT NULL,
+    pending_intake TEXT
 );
 CREATE INDEX links_order ON links (package_id, position);
 ";

@@ -29,6 +29,15 @@ impl LocalDate {
         let now = chrono::Local::now();
         LocalDate { year: now.year(), month: now.month(), day: now.day() }
     }
+
+    /// The local day of a moment in Unix seconds (today if it cannot be shown).
+    pub fn of_unix(secs: i64) -> LocalDate {
+        use chrono::TimeZone;
+        match chrono::Local.timestamp_opt(secs, 0).single() {
+            Some(t) => LocalDate { year: t.year(), month: t.month(), day: t.day() },
+            None => LocalDate::today(),
+        }
+    }
 }
 
 /// What the placeholders stand for, for one link.

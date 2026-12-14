@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{LinkId, PackageId};
+use crate::requests::IntakeChoices;
 
 /// Declaration order is the sort order: `Highest` compares greatest.
 #[derive(
@@ -95,4 +96,8 @@ pub struct LinkInfo {
     /// Unix seconds.
     pub finished_at: Option<i64>,
     pub comment: String,
+    /// Engine bookkeeping: this link has not finished its first check and placement;
+    /// these are the choices of the paste it came from. `None` from then on.
+    #[serde(default)]
+    pub pending_intake: Option<IntakeChoices>,
 }

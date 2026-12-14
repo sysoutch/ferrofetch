@@ -32,7 +32,15 @@ impl Actor {
         let in_grabber = self.model.package(link.package_id).is_some_and(|p| p.list == ListKind::Grabber);
         let warning = match found {
             Ok(urls) if !urls.is_empty() && in_grabber => {
-                let intake = Intake::new(Overrides::default(), Some(link.url.clone()), Some(link.package_id));
+                // The page's package by name and folder too, so links whose checks a
+                // shutdown cuts off still go there at the next start.
+                let home = self.model.package(link.package_id);
+                let overrides = Overrides {
+                    package_name: home.map(|p| p.name.clone()),
+                    save_to: home.map(|p| p.save_to.clone()),
+                    ..Overrides::default()
+                };
+                let intake = Intake::new(overrides, Some(link.url.clone()), Some(link.package_id));
                 self.take_in(urls, intake);
                 let mut grouper = Grouper::new(&self.model, ListKind::Grabber);
                 self.drop_grabber_link(id, &mut grouper);
@@ -82,19 +90,23 @@ impl Actor {
         self.after_grabber_change(Vec::new());
     }
 
-    /// At startup: a Grabber link of unknown availability was never checked to the end
-    /// (the last shutdown cut its check off, or the check could not tell); it is checked
-    /// again rather than left unchecked for good.
+    /// At startup: pastes a shutdown cut off are finished as they would have been
+    /// (`resume_pastes`), and any other Grabber link of unknown availability (its check
+    /// could not tell, or a recheck was cut off) is checked again, not left unchecked.
     pub(super) fn recheck_unknown(&mut self) {
+        self.resume_pastes();
         let ids: Vec<LinkId> = self
             .model
             .links_in(ListKind::Grabber)
             // A finished or failed file moved into the Grabber has been downloaded; it
             // is not checked behind the user's back.
-            .filter(|l| l.availability == Availability::Unknown && l.state == LinkState::Queued)
+            .filter(|l| {
+                l.pending_intake.is_none() && l.availability == Availability::Unknown && l.state == LinkState::Queued
+            })
             .map(|l| l.id)
             .collect();
         self.check_again(ids);
+        self.after_grabber_change(Vec::new());
         self.publish();
     }
 

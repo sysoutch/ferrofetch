@@ -1,7 +1,7 @@
 //! Where a checked link goes: its package, folder and settings, from what the user asked
 //! for when adding it, the packagizer rules and the defaults, in that order.
 
-use ferrofetch_shared::{AddLinksRequest, LinkInfo, Priority, Settings};
+use ferrofetch_shared::{AddLinksRequest, IntakeChoices, LinkInfo, Priority, Settings};
 
 use super::grouping::package_name_for;
 use super::packagizer::apply_packagizer;
@@ -30,6 +30,31 @@ impl Overrides {
             auto_extract: req.auto_extract,
             archive_password: req.archive_password.clone().filter(|p| !p.is_empty()),
             auto_start: req.auto_start,
+        }
+    }
+
+    /// The choices kept with a link of paste `paste` until it is placed.
+    pub fn choices(&self, paste: u64) -> IntakeChoices {
+        IntakeChoices {
+            paste,
+            save_to: self.save_to.clone(),
+            package_name: self.package_name.clone(),
+            priority: self.priority,
+            auto_extract: self.auto_extract,
+            archive_password: self.archive_password.clone(),
+            auto_start: self.auto_start,
+        }
+    }
+
+    /// The choices kept with a link, back as overrides.
+    pub fn from_choices(c: &IntakeChoices) -> Overrides {
+        Overrides {
+            package_name: c.package_name.clone(),
+            save_to: c.save_to.clone(),
+            priority: c.priority,
+            auto_extract: c.auto_extract,
+            archive_password: c.archive_password.clone(),
+            auto_start: c.auto_start,
         }
     }
 }

@@ -44,6 +44,15 @@ mod tests {
             added_at: 1_700_000_000,
             finished_at: None,
             comment: "note".into(),
+            pending_intake: Some(IntakeChoices {
+                paste: 7,
+                save_to: Some("D:/x".into()),
+                package_name: None,
+                priority: Priority::Higher,
+                auto_extract: Some(false),
+                archive_password: Some("pw".into()),
+                auto_start: true,
+            }),
         }
     }
 

@@ -35,6 +35,21 @@ pub enum MoveTarget {
     IntoPackage { package: PackageId, index: usize },
 }
 
+/// What the user chose for a paste (`AddLinksRequest`), kept with each of its links until
+/// the link's first check and placement are done, so a paste cut off by a shutdown is
+/// finished at the next start exactly as it would have been.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct IntakeChoices {
+    /// Which paste the link came from; links of one paste share it.
+    pub paste: u64,
+    pub save_to: Option<String>,
+    pub package_name: Option<String>,
+    pub priority: Priority,
+    pub auto_extract: Option<bool>,
+    pub archive_password: Option<String>,
+    pub auto_start: bool,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum RemoveMode {

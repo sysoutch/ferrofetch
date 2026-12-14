@@ -50,6 +50,7 @@ fn info(name: &str, host: &str, size: Option<u64>) -> LinkInfo {
         added_at: 0,
         finished_at: None,
         comment: String::new(),
+        pending_intake: None,
     }
 }
 
@@ -1241,10 +1242,11 @@ async fn a_link_moved_while_checked_stays_where_the_user_put_it() {
 #[tokio::test]
 async fn a_check_ending_for_a_removed_link_changes_nothing() {
     let (mut h, gate) = gated().await;
-    // One check per host at a time (the default): w's held check keeps x's from running,
-    // so x's check ends after w's, and x's auto start (the engine starting) shows that
-    // w's report was handled before it.
-    let text = format!("https://{GATE_HOST}/now/x.bin https://{GATE_HOST}/wait/w.bin");
+    // One check per host at a time, and w first in the paste: w's held check takes the
+    // host's slot, so x's check runs only after w's has ended and its report comes after
+    // w's. x's auto start (the engine starting) then shows that w's report was handled.
+    h.settings(|s| s.grabber.check_per_host = 1).await;
+    let text = format!("https://{GATE_HOST}/wait/w.bin https://{GATE_HOST}/now/x.bin");
     let req = AddLinksRequest { auto_start: true, ..request(&text) };
     h.engine.add_links(req).await.unwrap();
     let snap = h.engine.snapshot().await;
@@ -1297,4 +1299,83 @@ async fn auto_start_starts_a_ready_package_without_waiting_for_the_others() {
     let held = named(&snap, "held.bin");
     assert_eq!((held.state.clone(), list_of(&snap, held)), (LinkState::Checking, ListKind::Grabber));
     assert_eq!(std::fs::read(h.folder().join("ready.bin")).unwrap(), pattern_bytes(2_000, 1));
+}
+
+/// A paste whose checks a shutdown cut off is finished at the next open exactly as it
+/// would have been: rules, grouping, enabled and priority, and auto start.
+#[tokio::test]
+async fn a_paste_cut_off_by_shutdown_is_placed_at_open_with_its_choices() {
+    let (mut h, _gate) = gated().await;
+    let ruled = h.data.path().join("ruled").display().to_string();
+    let rule = PackagizerRule {
+        name: "bins".into(),
+        enabled: true,
+        when: when(|c| c.extensions = vec!["bin".into()]),
+        then: RuleActions {
+            save_to: Some(ruled.clone()),
+            package_name: Some("ruled".into()),
+            priority: Some(Priority::Highest),
+            enabled: Some(false),
+            ..RuleActions::default()
+        },
+    };
+    h.settings(|s| {
+        s.packagizer = vec![rule];
+        s.grabber.check_per_host = 8;
+    })
+    .await;
+    // Fully placed before the shutdown, then renamed by the user: never placed again.
+    h.add(&format!("https://{GATE_HOST}/now/placed.bin")).await;
+    let snap = h.checked(1).await;
+    let placed = snap.links[0].id;
+    let placed_package = snap.links[0].package_id;
+    assert_eq!(package(&snap, ListKind::Grabber, "ruled").id, placed_package);
+    h.engine.update_package(ferrofetch_shared::PackagePatch {
+        id: placed_package,
+        name: Some("kept".into()),
+        save_to: None,
+        comment: None,
+        archive_password: None,
+        auto_extract: None,
+    })
+    .await;
+    // Their checks held back, then the engine closes. held.dat is outside the rule and
+    // enabled, so its download shows that the engine was started.
+    h.file("/wait/held.dat", 1_000, 3);
+    let text = format!("https://{GATE_HOST}/wait/held.bin https://{GATE_HOST}/wait/held.dat");
+    let req = AddLinksRequest { auto_start: true, ..request(&text) };
+    h.engine.add_links(req).await.unwrap();
+    let snap = h.engine.snapshot().await;
+    assert_eq!(link(&snap, placed).pending_intake, None, "placed before the shutdown");
+    let kept = named(&snap, "held.bin").pending_intake.clone().expect("kept until placed");
+    assert!(kept.auto_start);
+    assert_eq!(named(&snap, "held.dat").pending_intake.as_ref().map(|c| c.paste), Some(kept.paste));
+    h.engine.shutdown().await;
+
+    let gate = Gate::new(8);
+    *gate.serve_from.lock().unwrap() = Some(format!("http://127.0.0.1:{}", h.server.port()));
+    let engine = Engine::open(config(h.data.path(), Registry::with(vec![gate]))).await.unwrap();
+    let mut rx = engine.subscribe();
+    let snap = until_on(&engine, &mut rx, "held placed and started", |s| {
+        s.links.iter().any(|l| l.name == "held.bin" && list_of(s, l) == ListKind::Downloads)
+            && s.links.iter().any(|l| l.name == "held.dat" && l.state == LinkState::Finished)
+    })
+    .await;
+    let held = named(&snap, "held.bin");
+    let p = snap.packages.iter().find(|p| p.id == held.package_id).unwrap();
+    assert_eq!((p.name.as_str(), p.save_to.as_str()), ("ruled", ruled.as_str()));
+    assert_eq!((held.enabled, held.priority), (false, Priority::Highest));
+    assert_eq!(std::fs::read(h.folder().join("held.dat")).unwrap(), pattern_bytes(1_000, 3));
+    let l = link(&snap, placed);
+    assert_eq!((l.package_id, list_of(&snap, l)), (placed_package, ListKind::Grabber));
+    assert_eq!(package(&snap, ListKind::Grabber, "kept").id, placed_package);
+    assert!(snap.links.iter().all(|l| l.pending_intake.is_none()), "{:?}", describe(&snap));
+    engine.shutdown().await;
+
+    // Placed for good: another start changes nothing.
+    let engine = Engine::open(config(h.data.path(), Registry::with(vec![Gate::new(8)]))).await.unwrap();
+    let again = engine.snapshot().await;
+    assert!(again.links.iter().all(|l| l.pending_intake.is_none()));
+    assert_eq!(again.packages, snap.packages);
+    engine.shutdown().await;
 }

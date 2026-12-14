@@ -8,7 +8,7 @@ use ferrofetch_core::storage::{
     LoadedSettings, MemorySecrets, SecretStore, Store, StorageError, SCHEMA_VERSION,
 };
 use ferrofetch_shared::{
-    Availability, Checksum, ChecksumKind, ExtractState, LinkId, LinkInfo, LinkState, ListKind,
+    Availability, Checksum, ChecksumKind, ExtractState, IntakeChoices, LinkId, LinkInfo, LinkState, ListKind,
     PackageId, PackageInfo, Priority, Settings,
 };
 use tempfile::TempDir;
@@ -34,6 +34,16 @@ fn link(id: u64, package: u64, state: LinkState) -> LinkInfo {
         added_at: 1_700_000_000 + id as i64,
         finished_at: None,
         comment: format!("note {id}"),
+        // Both values, so a column that is not stored shows up in the round trip.
+        pending_intake: id.is_multiple_of(2).then(|| IntakeChoices {
+            paste: id,
+            save_to: Some(format!("C:/dl/{id}")),
+            package_name: Some(format!("pk {id}")),
+            priority: Priority::Lowest,
+            auto_extract: Some(true),
+            archive_password: None,
+            auto_start: true,
+        }),
     }
 }
 

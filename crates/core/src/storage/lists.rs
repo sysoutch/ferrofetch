@@ -1,8 +1,8 @@
 //! SQL for packages and links, and the conversion between rows and shared types.
 
 use ferrofetch_shared::{
-    Availability, Checksum, ExtractState, LinkId, LinkInfo, LinkState, ListKind, PackageId,
-    PackageInfo, Priority,
+    Availability, Checksum, ExtractState, IntakeChoices, LinkId, LinkInfo, LinkState, ListKind,
+    PackageId, PackageInfo, Priority,
 };
 use rusqlite::{params, Connection, Row, Transaction};
 use serde::de::DeserializeOwned;
@@ -122,10 +122,10 @@ fn upsert_link(tx: &Transaction<'_>, l: &LinkInfo) -> Res<()> {
     tx.execute(
         "INSERT INTO links (id, package_id, position, url, name, host, size, state, availability,
                             enabled, priority, resumable, checksum, bytes_loaded,
-                            added_at, finished_at, comment)
+                            added_at, finished_at, comment, pending_intake)
          VALUES (?1, ?2,
                  (SELECT COALESCE(MAX(position) + 1, 0) FROM links WHERE package_id = ?2),
-                 ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                 ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
          ON CONFLICT(id) DO UPDATE SET
             position = CASE WHEN links.package_id = excluded.package_id
                             THEN links.position ELSE excluded.position END,
@@ -135,7 +135,7 @@ fn upsert_link(tx: &Transaction<'_>, l: &LinkInfo) -> Res<()> {
             priority = excluded.priority, resumable = excluded.resumable,
             checksum = excluded.checksum, bytes_loaded = excluded.bytes_loaded,
             added_at = excluded.added_at, finished_at = excluded.finished_at,
-            comment = excluded.comment",
+            comment = excluded.comment, pending_intake = excluded.pending_intake",
         params![
             to_db(l.id.0),
             to_db(l.package_id.0),
@@ -153,6 +153,7 @@ fn upsert_link(tx: &Transaction<'_>, l: &LinkInfo) -> Res<()> {
             l.added_at,
             l.finished_at,
             l.comment,
+            l.pending_intake.as_ref().map(to_json).transpose()?,
         ],
     )?;
     Ok(())
@@ -226,7 +227,8 @@ pub fn load(conn: &Connection) -> Res<Loaded> {
     {
         let mut stmt = conn.prepare(
             "SELECT id, package_id, url, name, host, size, state, availability, enabled,
-                    priority, resumable, checksum, bytes_loaded, added_at, finished_at, comment
+                    priority, resumable, checksum, bytes_loaded, added_at, finished_at, comment,
+                    pending_intake
              FROM links ORDER BY package_id, position, id",
         )?;
         let mut rows = stmt.query([])?;
@@ -288,6 +290,12 @@ fn package_from_row(row: &Row<'_>) -> RowRes<PackageInfo> {
     })
 }
 
+/// The paste choices of a link not yet placed; `NULL` for every other link.
+fn pending_intake(row: &Row<'_>) -> RowRes<Option<IntakeChoices>> {
+    let text: Option<String> = col(row, 16, "pending_intake")?;
+    text.map(|t| serde_json::from_str(&t).map_err(|e| format!("column pending_intake: {e}"))).transpose()
+}
+
 fn link_from_row(row: &Row<'_>) -> RowRes<LinkInfo> {
     let state: LinkState = json_col(row, 6, "state")?;
     let checksum: Option<String> = col(row, 11, "checksum")?;
@@ -315,6 +323,7 @@ fn link_from_row(row: &Row<'_>) -> RowRes<LinkInfo> {
         added_at: col(row, 13, "added_at")?,
         finished_at: col(row, 14, "finished_at")?,
         comment: col(row, 15, "comment")?,
+        pending_intake: pending_intake(row)?,
     })
 }
 

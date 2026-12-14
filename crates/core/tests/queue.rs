@@ -734,6 +734,7 @@ fn stored_link(id: u64, package: u64) -> LinkInfo {
         added_at: 0,
         finished_at: None,
         comment: String::new(),
+        pending_intake: None,
     }
 }
 
