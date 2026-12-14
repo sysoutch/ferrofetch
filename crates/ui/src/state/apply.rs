@@ -68,10 +68,7 @@ fn run_state_changed(state: RunState) {
 }
 
 fn settings_changed(settings: Settings) {
-    let current = stores().settings.current;
-    if current.with_untracked(|s| *s != settings) {
-        current.set(settings);
-    }
+    stores().settings.engine_reported(settings);
 }
 
 fn prompt_opened(prompt: UserPrompt) {

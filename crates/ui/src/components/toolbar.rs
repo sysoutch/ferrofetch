@@ -122,7 +122,10 @@ fn IntakeControls() -> impl IntoView {
                 aria-label=move || t(Key::ClipboardWatch)
                 title=move || t(Key::ClipboardWatch)
                 on:click=move |_| {
-                    settings.change(|s| s.grabber.clipboard_watch = !s.grabber.clipboard_watch)
+                    // The value is decided now: an edit may be applied again on a newer
+                    // base (see `SettingsStore::change`) and must not flip twice.
+                    let next = !settings.current.with_untracked(|s| s.grabber.clipboard_watch);
+                    settings.change(move |s| s.grabber.clipboard_watch = next)
                 }
             >
                 <Icon name=IconName::Clipboard/>
@@ -174,10 +177,8 @@ fn SpeedLimitToggle() -> impl IntoView {
             aria-pressed=move || pressed(on())
             title=move || t(Key::SpeedLimit)
             on:click=move |_| {
-                settings
-                    .change(|s| {
-                        s.general.speed_limit_enabled = !s.general.speed_limit_enabled;
-                    })
+                let next = !settings.current.with_untracked(|s| s.general.speed_limit_enabled);
+                settings.change(move |s| s.general.speed_limit_enabled = next)
             }
         >
             <Icon name=IconName::SpeedLimit/>
@@ -206,14 +207,12 @@ fn ThemeToggle() -> impl IntoView {
             aria-label=label
             title=label
             on:click=move |_| {
-                settings
-                    .change(|s| {
-                        s.appearance.theme = match s.appearance.theme {
-                            Theme::System => Theme::Light,
-                            Theme::Light => Theme::Dark,
-                            Theme::Dark => Theme::System,
-                        };
-                    })
+                let next = match settings.current.with_untracked(|s| s.appearance.theme) {
+                    Theme::System => Theme::Light,
+                    Theme::Light => Theme::Dark,
+                    Theme::Dark => Theme::System,
+                };
+                settings.change(move |s| s.appearance.theme = next)
             }
         >
             {move || {

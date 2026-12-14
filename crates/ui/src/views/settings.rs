@@ -27,14 +27,14 @@ pub fn SettingsView() -> impl IntoView {
                     (Theme::Dark, Key::ThemeDark),
                 ]
                 current=theme
-                choose=Callback::new(move |value| settings.change(|s| s.appearance.theme = value))
+                choose=Callback::new(move |value| settings.change(move |s| s.appearance.theme = value))
             />
             <Choice
                 name="language"
                 legend=Key::SettingsLanguage
                 options=vec![(Language::En, Key::LanguageEnglish), (Language::De, Key::LanguageGerman)]
                 current=language
-                choose=Callback::new(move |value| settings.change(|s| s.appearance.language = value))
+                choose=Callback::new(move |value| settings.change(move |s| s.appearance.language = value))
             />
             <Choice
                 name="density"
@@ -44,7 +44,7 @@ pub fn SettingsView() -> impl IntoView {
                     (Density::Compact, Key::DensityCompact),
                 ]
                 current=density
-                choose=Callback::new(move |value| settings.change(|s| s.appearance.density = value))
+                choose=Callback::new(move |value| settings.change(move |s| s.appearance.density = value))
             />
         </section>
     }

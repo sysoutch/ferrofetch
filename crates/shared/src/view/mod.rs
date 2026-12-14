@@ -3,3 +3,4 @@
 
 pub mod format;
 pub mod run_controls;
+pub mod settings_sync;
