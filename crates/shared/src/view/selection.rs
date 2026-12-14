@@ -186,6 +186,29 @@ impl SelectionModel {
         Selection { packages, links }
     }
 
+    /// What the engine is asked to act on when only some links are shown (a search).
+    /// `visible_links(p)` gives the links of package `p` the search shows, or `None`
+    /// when it shows them all. A selected package whose links are all shown is sent as
+    /// the package; one with hidden links is sent as its shown links, so nothing the
+    /// user cannot see is acted on.
+    pub fn to_visible_selection(
+        &self,
+        visible_links: &dyn Fn(PackageId) -> Option<Vec<LinkId>>,
+    ) -> Selection {
+        let whole = self.to_selection();
+        let mut packages = Vec::new();
+        let mut links = whole.links;
+        for id in whole.packages {
+            match visible_links(id) {
+                None => packages.push(id),
+                Some(shown) => links.extend(shown),
+            }
+        }
+        links.sort();
+        links.dedup();
+        Selection { packages, links }
+    }
+
     /// Where the cursor's row is now; the last known place is tried first, as it
     /// rarely moves.
     fn cursor_position(&self, rows: &[RowRef]) -> Option<usize> {
@@ -397,6 +420,43 @@ mod tests {
         assert!(s.retain(&[]));
         assert!(s.is_empty());
         assert_eq!(s.cursor(), None);
+    }
+
+    #[test]
+    fn a_search_sends_only_what_it_shows() {
+        let rows = rows();
+        let mut s = SelectionModel::new();
+        s.select_all(&rows);
+        // Package 1 shows only link 11; package 2 and 3 show everything.
+        let visible = |p: PackageId| (p == PackageId(1)).then(|| vec![LinkId(11)]);
+        assert_eq!(
+            s.to_visible_selection(&visible),
+            Selection {
+                packages: vec![PackageId(2), PackageId(3)],
+                links: vec![LinkId(11)],
+            }
+        );
+        // Nothing hidden: the same as `to_selection`.
+        assert_eq!(s.to_visible_selection(&|_| None), s.to_selection());
+        // A package whose shown links are also selected one by one lists each once.
+        let both = |p: PackageId| (p == PackageId(1)).then(|| vec![LinkId(11), LinkId(12)]);
+        let sel = s.to_visible_selection(&both);
+        assert_eq!(sel.links, vec![LinkId(11), LinkId(12)]);
+        // A link selected on its own whose package is not selected is sent as it is.
+        s.click(&rows, 4, false, false);
+        assert_eq!(
+            s.to_visible_selection(&visible),
+            Selection {
+                packages: vec![],
+                links: vec![LinkId(21)],
+            }
+        );
+        // A selected package with nothing shown (should not happen) sends nothing.
+        s.click(&rows, 0, false, false);
+        assert_eq!(
+            s.to_visible_selection(&|_| Some(vec![])),
+            Selection::default()
+        );
     }
 
     #[test]

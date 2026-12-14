@@ -158,9 +158,47 @@ impl TableState {
         }
     }
 
-    /// What the engine should act on now (read once, for a command).
+    /// What the engine should act on now (read once, for a command): only what is
+    /// shown. A selected package with links the search hides stands for its shown
+    /// links, not for itself.
     pub fn selection_now(&self) -> Selection {
+        let table = *self;
+        self.selection
+            .with_untracked(|s| s.to_visible_selection(&|p| table.visible_links_of(p)))
+    }
+
+    /// The selection with packages as packages, whatever the search hides: for what
+    /// only makes sense for a whole package (open its folder, rename, extract, merge).
+    pub fn package_selection_now(&self) -> Selection {
         self.selection.with_untracked(SelectionModel::to_selection)
+    }
+
+    /// The links of package `id` the search shows, or `None` when it shows them all.
+    fn visible_links_of(&self, id: PackageId) -> Option<Vec<LinkId>> {
+        let s = stores();
+        let needle = s.prefs.search.get_untracked();
+        if needle.trim().is_empty() {
+            return None;
+        }
+        let package = s.lists.packages.with_untracked(|m| m.get(&id).copied())?;
+        s.lists.links.with_untracked(|links| {
+            package.try_with_untracked(|p| {
+                let shown: Vec<LinkId> = p
+                    .links
+                    .iter()
+                    .copied()
+                    .filter(|l| {
+                        links
+                            .get(l)
+                            .and_then(|signal| {
+                                signal.try_with_untracked(|link| matches_search(link, p, &needle))
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                (shown.len() != p.links.len()).then_some(shown)
+            })?
+        })
     }
 
     /// The row the keyboard is on, if any.
