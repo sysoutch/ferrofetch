@@ -1,7 +1,7 @@
 //! The bar across the top: run controls, adding links, clipboard watch, search, speed
 //! limit and theme. Every control is wired to the engine or to a UI preference.
 
-use ferrofetch_shared::view::format;
+use ferrofetch_shared::view::{format, run_controls};
 use ferrofetch_shared::Theme;
 use leptos::prelude::*;
 
@@ -65,7 +65,10 @@ fn RunControls() -> impl IntoView {
                 aria-pressed=move || pressed(run.is_paused())
                 aria-label=pause_label
                 title=pause_label
-                on:click=move |_| perform(backend::set_paused(!run.is_paused()))
+                on:click=move |_| {
+                    let paused = run_controls::pause_pressed(run.state.get_untracked());
+                    perform(backend::set_paused(!paused))
+                }
             >
                 <Icon name=IconName::Pause/>
             </button>
@@ -87,7 +90,8 @@ fn RunControls() -> impl IntoView {
                 aria-label=move || t(Key::StopAfterCurrent)
                 title=move || t(Key::StopAfterCurrent)
                 on:click=move |_| {
-                    perform(backend::stop_after_current(!run.is_stopping_after_current()))
+                    let on = run_controls::stop_after_current_pressed(run.state.get_untracked());
+                    perform(backend::stop_after_current(!on))
                 }
             >
                 <Icon name=IconName::StopAfterCurrent/>

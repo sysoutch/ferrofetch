@@ -22,6 +22,8 @@ pub struct Totals {
     pub running: usize,
     pub queued: usize,
     pub bytes_left: u64,
+    /// Downloads-list links stopped by hand, which `start` would queue again.
+    pub stopped: usize,
     /// `None` while nothing moves.
     pub eta_secs: Option<u64>,
 }
@@ -105,7 +107,13 @@ fn compute(lists: &Lists) -> Totals {
     lists.links.with_untracked(|map| {
         for signal in map.values() {
             signal.with_untracked(|link| {
-                if grabber.contains(&link.package_id) || !link.enabled {
+                if grabber.contains(&link.package_id) {
+                    return;
+                }
+                if link.state == LinkState::Stopped {
+                    totals.stopped += 1;
+                }
+                if !link.enabled {
                     return;
                 }
                 match link.state {

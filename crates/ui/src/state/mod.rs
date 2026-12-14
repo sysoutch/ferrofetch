@@ -50,14 +50,15 @@ thread_local! {
 
 /// Creates the stores under the current (root) owner.
 pub fn init() -> Stores {
+    let totals = TotalsStore::new();
     let stores = Stores {
         lists: Lists::new(),
-        run: RunStore::new(),
+        run: RunStore::new(totals.totals),
         settings: SettingsStore::new(),
         prefs: Prefs::new(),
         prompts: PromptStore::new(),
         notices: NoticeStore::new(),
-        totals: TotalsStore::new(),
+        totals,
         loaded: RwSignal::new(false),
     };
     STORES.with(|cell| cell.set(Some(stores)));

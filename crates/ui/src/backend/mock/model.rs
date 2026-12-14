@@ -18,6 +18,8 @@ use super::fixtures;
 /// Slowest and fastest simulated speed of one download, bytes per second.
 const MIN_SPEED_BPS: u64 = 300 * 1024;
 const MAX_SPEED_BPS: u64 = 4 * 1024 * 1024;
+/// What the engine lets a paused transfer move (its `PAUSE_TRICKLE_BPS`).
+const PAUSE_TRICKLE_BPS: u64 = 10 * 1024;
 /// Connections a simulated download reports.
 const SIMULATED_CONNECTIONS: u8 = 4;
 /// Extraction progress per tick, in percent.
@@ -121,7 +123,7 @@ impl Model {
                     pkg.extract_state = ExtractState::Extracting { percent: 0 };
                 }))
             }
-            "start" => done(self.set_run_state(RunState::Running)),
+            "start" => done(self.start()),
             "stop" => done(self.stop()),
             "set_paused" => {
                 let paused: bool = arg(args, "paused")?;
@@ -130,7 +132,7 @@ impl Model {
             "stop_after_current" => {
                 let on: bool = arg(args, "on")?;
                 let target = match (on, self.run_state) {
-                    (true, RunState::Running) => RunState::StoppingAfterCurrent,
+                    (true, RunState::Running | RunState::Paused) => RunState::StoppingAfterCurrent,
                     (false, RunState::StoppingAfterCurrent) => RunState::Running,
                     (_, current) => current,
                 };
@@ -251,17 +253,19 @@ impl Model {
     /// extraction advances.
     pub fn tick(&mut self, dt: Duration) -> Vec<EngineEvent> {
         let mut events = self.tick_extraction();
-        if !matches!(
-            self.run_state,
-            RunState::Running | RunState::StoppingAfterCurrent
-        ) {
+        if self.run_state == RunState::Stopped {
             return events;
         }
         let downloading: Vec<LinkId> = self.downloading();
-        let limit_share = (self.settings.general.speed_limit_enabled)
-            .then_some(self.settings.general.speed_limit_bps)
-            .flatten()
-            .map(|limit| limit / downloading.len().max(1) as u64);
+        let limit = if self.run_state == RunState::Paused {
+            // Like the engine: paused transfers keep trickling, whatever the limit is.
+            Some(PAUSE_TRICKLE_BPS)
+        } else {
+            (self.settings.general.speed_limit_enabled)
+                .then_some(self.settings.general.speed_limit_bps)
+                .flatten()
+        };
+        let limit_share = limit.map(|limit| limit / downloading.len().max(1) as u64);
 
         let mut ticks = Vec::new();
         let mut finished = Vec::new();
@@ -305,10 +309,17 @@ impl Model {
             events.extend(self.announce_finished_packages(&finished));
         }
         events.extend(self.fill_slots());
+        // The engine's idle check: stopping-after-current ends when nothing runs;
+        // running or paused end when nothing runs and nothing is left to run.
         if self.downloading().is_empty() {
             let nothing_queued = self.next_queued().is_none();
-            if self.run_state == RunState::StoppingAfterCurrent || nothing_queued {
-                if nothing_queued && self.run_state == RunState::Running {
+            let ends = match self.run_state {
+                RunState::StoppingAfterCurrent => true,
+                RunState::Running | RunState::Paused => nothing_queued,
+                RunState::Stopped => false,
+            };
+            if ends {
+                if self.run_state != RunState::StoppingAfterCurrent {
                     events.push(EngineEvent::Notice(Notice::AllFinished));
                 }
                 events.extend(self.set_run_state(RunState::Stopped));
@@ -473,28 +484,39 @@ impl Model {
         events
     }
 
+    /// Like the engine: every hand-stopped link of the Downloads list is queued again,
+    /// then it runs.
+    fn start(&mut self) -> Vec<EngineEvent> {
+        let stopped: Vec<LinkId> = self
+            .packages
+            .iter()
+            .filter(|p| p.list == ListKind::Downloads)
+            .flat_map(|p| p.links.iter().copied())
+            .filter(|id| {
+                self.links
+                    .get(id)
+                    .is_some_and(|l| l.state == LinkState::Stopped)
+            })
+            .collect();
+        for id in &stopped {
+            if let Some(link) = self.links.get_mut(id) {
+                link.state = LinkState::Queued;
+            }
+        }
+        let mut events = Vec::new();
+        if !stopped.is_empty() {
+            events.push(self.links_event(&stopped));
+        }
+        events.extend(self.set_run_state(RunState::Running));
+        events.extend(self.fill_slots());
+        events
+    }
+
+    /// Like the engine: pausing only acts while running, resuming only while paused.
+    /// The transfers keep going at a trickle (see `tick`).
     fn set_paused(&mut self, paused: bool) -> Vec<EngineEvent> {
         match (paused, self.run_state) {
-            (true, RunState::Running | RunState::StoppingAfterCurrent) => {
-                // A paused download moves nothing: report it standing still.
-                let mut ticks = Vec::new();
-                for id in self.downloading() {
-                    if let Some(l) = self.links.get_mut(&id) {
-                        l.speed_bps = 0;
-                        l.eta_secs = None;
-                        ticks.push(ProgressTick {
-                            id,
-                            bytes_loaded: l.bytes_loaded,
-                            speed_bps: 0,
-                            eta_secs: None,
-                            connections: l.connections,
-                        });
-                    }
-                }
-                let mut events = self.set_run_state(RunState::Paused);
-                events.push(EngineEvent::Progress(ticks));
-                events
-            }
+            (true, RunState::Running) => self.set_run_state(RunState::Paused),
             (false, RunState::Paused) => self.set_run_state(RunState::Running),
             _ => Vec::new(),
         }
@@ -840,9 +862,25 @@ impl Model {
         done(events)
     }
 
+    /// Like the engine: an id it does not know (already answered or withdrawn) is
+    /// ignored without any event. File exists: Skip settles the link as skipped,
+    /// Overwrite and Rename queue it, anything else stops it. Plugin question: a text
+    /// answer queues it, anything else stops it.
     fn answer_prompt(&mut self, id: u64, answer: PromptAnswer) -> Outcome {
-        self.prompts.retain(|p| p.id != id);
-        let give_up = matches!(answer, PromptAnswer::Skip | PromptAnswer::Cancel);
+        let Some(at) = self.prompts.iter().position(|p| p.id == id) else {
+            return done(Vec::new());
+        };
+        let prompt = self.prompts.remove(at);
+        let next = match (&prompt.kind, &answer) {
+            (PromptKind::FileExists { .. }, PromptAnswer::Skip) => LinkState::Skipped {
+                reason: "A file with this name already exists.".into(),
+            },
+            (PromptKind::FileExists { .. }, PromptAnswer::Overwrite | PromptAnswer::Rename) => {
+                LinkState::Queued
+            }
+            (PromptKind::Plugin { .. }, PromptAnswer::Text(_)) => LinkState::Queued,
+            _ => LinkState::Stopped,
+        };
         let waiting: Vec<LinkId> = self
             .links
             .values()
@@ -850,18 +888,7 @@ impl Model {
             .map(|l| l.id)
             .collect();
         let mut events = vec![EngineEvent::PromptClosed(id)];
-        events.extend(
-            self.edit_links(&waiting, |l| {
-                l.state = if give_up {
-                    LinkState::Skipped {
-                        reason: "Skipped at your request.".into(),
-                    }
-                } else {
-                    LinkState::Queued
-                };
-            })?
-            .1,
-        );
+        events.extend(self.edit_links(&waiting, |l| l.state = next.clone())?.1);
         done(events)
     }
 }

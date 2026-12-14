@@ -2,3 +2,4 @@
 //! (the UI crate itself only builds for wasm).
 
 pub mod format;
+pub mod run_controls;

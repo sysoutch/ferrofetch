@@ -1,47 +1,49 @@
-//! Whether the engine downloads, and which run controls make sense in each state.
+//! Whether the engine downloads, and which run controls it would act on right now. The
+//! rules themselves live in `ferrofetch_shared::view::run_controls`, where they are
+//! tested against every run state.
 
+use ferrofetch_shared::view::run_controls;
 use ferrofetch_shared::RunState;
 use leptos::prelude::*;
+
+use super::totals::Totals;
 
 #[derive(Clone, Copy)]
 pub struct RunStore {
     pub state: RwSignal<RunState>,
+    /// The status-bar totals: how many links are transferring and stopped by hand.
+    totals: RwSignal<Totals>,
 }
 
 impl RunStore {
-    pub fn new() -> Self {
+    pub fn new(totals: RwSignal<Totals>) -> Self {
         Self {
             state: RwSignal::new(RunState::Stopped),
+            totals,
         }
     }
 
-    /// Start makes sense whenever downloads are not already running unrestricted.
     pub fn can_start(&self) -> bool {
-        self.state.get() != RunState::Running
+        run_controls::start_enabled(self.state.get(), self.totals.with(|t| t.stopped))
     }
 
-    /// Pause (and un-pause) only while a run is under way.
     pub fn can_pause(&self) -> bool {
-        self.state.get() != RunState::Stopped
+        run_controls::pause_enabled(self.state.get())
     }
 
     pub fn is_paused(&self) -> bool {
-        self.state.get() == RunState::Paused
+        run_controls::pause_pressed(self.state.get())
     }
 
     pub fn can_stop(&self) -> bool {
-        self.state.get() != RunState::Stopped
+        run_controls::stop_enabled(self.state.get(), self.totals.with(|t| t.running))
     }
 
-    /// "Stop after current" can be turned on while running and off again while it waits.
     pub fn can_stop_after_current(&self) -> bool {
-        matches!(
-            self.state.get(),
-            RunState::Running | RunState::StoppingAfterCurrent
-        )
+        run_controls::stop_after_current_enabled(self.state.get())
     }
 
     pub fn is_stopping_after_current(&self) -> bool {
-        self.state.get() == RunState::StoppingAfterCurrent
+        run_controls::stop_after_current_pressed(self.state.get())
     }
 }
