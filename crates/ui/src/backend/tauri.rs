@@ -86,7 +86,8 @@ impl Backend for TauriBackend {
             return Ok(Value::Null);
         }
         let text: String = js_sys::JSON::stringify(&result).map_err(js_error)?.into();
-        serde_json::from_str(&text).map_err(|e| e.to_string())
+        // Never the parser's message: it can quote part of the answer.
+        serde_json::from_str(&text).map_err(|_| format!("The answer to `{cmd}` could not be read."))
     }
 
     fn on_event(&self, f: Box<dyn Fn(EngineEvent)>) {

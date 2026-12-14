@@ -44,7 +44,7 @@ type Outcome = Result<(Value, Vec<EngineEvent>), String>;
 
 fn arg<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
     let value = args.get(name).cloned().unwrap_or(Value::Null);
-    serde_json::from_value(value).map_err(|e| format!("argument `{name}`: {e}"))
+    serde_json::from_value(value).map_err(|_| format!("The argument `{name}` could not be read."))
 }
 
 fn done(events: Vec<EngineEvent>) -> Outcome {

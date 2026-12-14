@@ -16,7 +16,9 @@ use super::backend;
 
 async fn invoke<T: DeserializeOwned>(cmd: &'static str, args: Value) -> Result<T, String> {
     let value = backend().call(cmd, args).await?;
-    serde_json::from_value(value).map_err(|e| format!("{cmd}: unexpected answer: {e}"))
+    // Never serde's message or the value: both can quote what the answer holds, and a
+    // snapshot's settings carry archive passwords.
+    serde_json::from_value(value).map_err(|_| format!("The answer to `{cmd}` could not be read."))
 }
 
 // Lists
