@@ -87,7 +87,7 @@ impl Drop for Handle {
 /// Every entry of the archive whose first volume is `first`, in order, each with whether
 /// it is a redirection. Every volume is read, as in extraction.
 pub(super) fn redirections(first: &Path, password: Option<&str>) -> Result<Vec<Listed>, ExtractError> {
-    let name = wide(first);
+    let name = archive_name(first)?;
     let mut data = native::OpenArchiveDataEx::new(name.as_ptr(), native::RAR_OM_LIST);
     // SAFETY: `data` and the name it points to live until the call returns. The binding
     // takes a const pointer, but the library writes `open_result` through it, so the
@@ -137,6 +137,20 @@ fn error(code: i32, when: When, with_password: bool) -> ExtractError {
     }
 }
 
+/// The archive path in the form the binding takes on this platform: a C string on Linux
+/// and NetBSD, where UnRAR opens archives by their byte name, a wide string elsewhere.
+#[cfg(any(target_os = "linux", target_os = "netbsd"))]
+fn archive_name(path: &Path) -> Result<CString, ExtractError> {
+    use std::os::unix::ffi::OsStrExt;
+    CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| ExtractError::Corrupt("the archive path holds a zero byte".into()))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "netbsd")))]
+fn archive_name(path: &Path) -> Result<Vec<native::WCHAR>, ExtractError> {
+    Ok(wide(path))
+}
+
 /// The path as the nul-terminated wide string the library takes.
 #[cfg(windows)]
 fn wide(path: &Path) -> Vec<native::WCHAR> {
@@ -144,7 +158,7 @@ fn wide(path: &Path) -> Vec<native::WCHAR> {
     path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "netbsd")))]
 fn wide(path: &Path) -> Vec<native::WCHAR> {
     path.to_string_lossy().chars().map(|c| c as native::WCHAR).chain(std::iter::once(0)).collect()
 }
