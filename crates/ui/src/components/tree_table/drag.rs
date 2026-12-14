@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 
 use ferrofetch_shared::view::rows::RowRef;
+use ferrofetch_shared::view::selection::ListAction;
 use ferrofetch_shared::{LinkId, MoveTarget, PackageId, Selection};
 use leptos::prelude::*;
 
@@ -74,18 +75,25 @@ pub fn pointer_down(table: TableState, row: RowRef, event: &web_sys::PointerEven
         RowRef::Package(_) => Kind::Packages,
         RowRef::Link(_) => Kind::Links,
     };
-    // A selected row brings the other selected rows of its kind; otherwise it moves alone.
-    let moving: Vec<RowRef> = table.selection.with_untracked(|s| {
-        if !s.is_selected(row) {
-            return vec![row];
-        }
+    // A selected row brings the selection the move action takes (`ListAction::Move`,
+    // the same as the menu's move entries), limited to rows of its own kind, in display
+    // order. A row outside it (not selected, or a link whose package row is selected
+    // too) moves alone.
+    let chosen = table.selection_for(ListAction::Move);
+    let in_move = |r: &RowRef| match r {
+        RowRef::Package(id) => chosen.packages.contains(id),
+        RowRef::Link(id) => chosen.links.contains(id),
+    };
+    let moving: Vec<RowRef> = if in_move(&row) {
         table.rows.with_untracked(|rows| {
             rows.iter()
                 .copied()
-                .filter(|r| s.is_selected(*r) && same_kind(*r, kind))
+                .filter(|r| same_kind(*r, kind) && in_move(r))
                 .collect()
         })
-    });
+    } else {
+        vec![row]
+    };
     table.drag.set(Some(RowDrag {
         origin: row,
         kind,
