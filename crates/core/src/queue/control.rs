@@ -203,7 +203,7 @@ impl Actor {
             } else {
                 self.touch_package(pid);
                 // The removed link may have been all that kept it from being complete.
-                self.check_complete(pid);
+                self.affect(pid);
             }
         }
         self.after_ended(&running, delete, Vec::new(), Some(reply));
@@ -215,21 +215,22 @@ impl Actor {
     pub(super) fn set_enabled(&mut self, sel: Selection, enabled: bool, reply: Reply) {
         let ids = self.model.expand(&sel);
         let mut running = Vec::new();
-        let mut packages = Vec::new();
         for &id in &ids {
             if let Some(link) = self.model.link_mut(id) {
+                // A finished file joins the enabled ones: something new to announce.
+                let arrived = enabled && !link.enabled && link.state == LinkState::Finished;
                 link.enabled = enabled;
-                packages.push(link.package_id);
+                let package = link.package_id;
                 self.touch_link(id);
+                if arrived {
+                    self.unannounce(package);
+                }
+                self.affect(package);
             }
             if !enabled && self.cancel_run(id, Intent::Requeue) {
                 running.push(id);
                 self.set_state(id, LinkState::Queued);
             }
-        }
-        packages.dedup();
-        for p in packages {
-            self.check_complete(p);
         }
         self.after_ended(&running, Vec::new(), Vec::new(), Some(reply));
         self.schedule();

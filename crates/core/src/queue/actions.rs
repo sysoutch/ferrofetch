@@ -97,6 +97,8 @@ impl Actor {
             }
             self.model.list_mut(ListKind::Downloads).push(id);
             self.touch_package(id);
+            // Never judged while in the Grabber; it may already be complete.
+            self.affect(id);
         }
         self.touch_list(ListKind::Grabber);
         self.touch_list(ListKind::Downloads);
@@ -200,7 +202,7 @@ impl Actor {
             if link.package_id != target {
                 sources.push(link.package_id);
                 link.package_id = target;
-                finished_arrived |= link.state == LinkState::Finished;
+                finished_arrived |= link.enabled && link.state == LinkState::Finished;
                 self.touch_link(id);
             }
         }
@@ -221,10 +223,11 @@ impl Actor {
         }
         self.touch_package(target);
         self.drop_empty_packages();
-        // Links leaving or arriving can complete either side.
-        self.check_complete(target);
+        // Links leaving or arriving can complete either side. Judged when the whole
+        // command is applied: a merge calls this once per package and renames after.
+        self.affect(target);
         for source in sources {
-            self.check_complete(source);
+            self.affect(source);
         }
     }
 

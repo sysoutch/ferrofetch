@@ -102,6 +102,10 @@ pub(crate) struct Actor {
     pub(super) retry_attempt: HashMap<LinkId, u32>,
     /// A "file exists" answer waiting for the link's next run.
     pub(super) exists_answer: HashMap<LinkId, ExistsChoice>,
+    /// Packages whose completeness the command or report being handled may have
+    /// changed, in the order they were named. Judged once each when it is done (see
+    /// `judge_affected`), never in the middle of it.
+    affected: Vec<PackageId>,
     /// Open prompts and the link each one is about.
     pub(super) prompts: BTreeMap<u64, LinkId>,
     pub(super) next_prompt: u64,
@@ -148,6 +152,7 @@ impl Actor {
             waiting: HashMap::new(),
             retry_attempt: HashMap::new(),
             exists_answer: HashMap::new(),
+            affected: Vec::new(),
             prompts: BTreeMap::new(),
             next_prompt: FIRST_PROMPT_ID,
             next_run: 0,
@@ -377,7 +382,11 @@ impl Actor {
         }
     }
 
+    /// Every reply and every turn of the loop passes through here, so no command or
+    /// report can leave its packages unjudged, and an announcement is saved in the same
+    /// batch as the change that caused it.
     pub(super) fn publish(&mut self) {
+        self.judge_affected();
         self.publish_feed();
         if self.dirty.urgent {
             self.save_now();
@@ -466,6 +475,9 @@ impl Actor {
 
     /// Starts what the limits allow while running, then stops the run if nothing is left.
     pub(super) fn schedule(&mut self) {
+        // Commands and reports call this as their last step. A package they completed
+        // is announced before the idle check below can announce the whole run as done.
+        self.judge_affected();
         if matches!(self.run_state, RunState::Running | RunState::Paused) {
             let mut per_host: HashMap<String, usize> = HashMap::new();
             for r in self.running.values() {
@@ -663,14 +675,18 @@ impl Actor {
     }
 
     /// Puts the link into an end state, sends `PackageFailed` when that leaves nothing of
-    /// the package to run and a link failed, and announces the package if it is now
-    /// complete (see `check_complete`).
+    /// the package to run and a link failed, and has the package judged for completeness
+    /// (see `judge_affected`).
     pub(super) fn settle(&mut self, id: LinkId, state: LinkState) {
         let finished = state == LinkState::Finished;
         let done = finished || matches!(state, LinkState::Skipped { .. });
         self.set_state(id, state);
-        let Some(package) = self.model.link(id).map(|l| l.package_id) else { return };
-        if finished {
+        let Some((package, enabled)) = self.model.link(id).map(|l| (l.package_id, l.enabled)) else {
+            return;
+        };
+        // A disabled link can still finish (forced, or disabled too late to stop it);
+        // its file is not among the enabled ones, so it brings nothing new to announce.
+        if finished && enabled {
             self.unannounce(package);
         }
         let mut failed = None;
@@ -692,11 +708,30 @@ impl Actor {
             }
         }
         if done {
+            self.affect(package);
+        }
+    }
+
+    /// Names a package whose completeness the current command or report may have
+    /// changed. Every path that can complete a package goes through here.
+    pub(super) fn affect(&mut self, package: PackageId) {
+        if !self.affected.contains(&package) {
+            self.affected.push(package);
+        }
+    }
+
+    /// Judges every package named by `affect` since the last call, once each. Called
+    /// only where a command or report has made all its changes (`schedule`, `publish`),
+    /// so a merge of several packages, or a removal of several links, is judged on its
+    /// result and not on a state in between.
+    fn judge_affected(&mut self) {
+        for package in std::mem::take(&mut self.affected) {
             self.check_complete(package);
         }
     }
 
-    /// A link entered `Finished` in this package: there is something new to announce.
+    /// An enabled link entered `Finished` in this package (it finished, arrived
+    /// finished, or was enabled while finished): there is something new to announce.
     pub(super) fn unannounce(&mut self, package: PackageId) {
         if let Some(p) = self.model.package_mut(package) {
             if p.finish_announced {
@@ -706,13 +741,16 @@ impl Actor {
         }
     }
 
-    /// Announces the package if it is complete (every enabled link `Finished` or
-    /// `Skipped`, at least one `Finished`) and this completion was not announced yet.
-    /// The flag is saved with the package, so neither a restart nor a link skipped later
-    /// announces the same files twice. Call after anything that can change completeness.
-    pub(super) fn check_complete(&mut self, package: PackageId) {
+    /// Announces the package if it is complete (in the Downloads list, every enabled
+    /// link `Finished` or `Skipped`, at least one `Finished`) and this completion was not
+    /// announced yet. The flag is saved with the package, so neither a restart nor a
+    /// link skipped later announces the same files twice. Only `judge_affected` calls
+    /// this; everything else names the package with `affect`.
+    fn check_complete(&mut self, package: PackageId) {
+        // A package merged away or emptied by the command is gone by now.
         let Some(p) = self.model.package(package) else { return };
-        if p.finish_announced {
+        // Grabber packages are not downloads yet; confirming one has it judged.
+        if p.list != ListKind::Downloads || p.finish_announced {
             return;
         }
         let mut any_finished = false;

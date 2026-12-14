@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferrofetch_core::engine::{Engine, EngineConfig};
-use ferrofetch_core::storage::{ChangeSet, MemorySecrets, Store};
+use ferrofetch_core::storage::{ChangeSet, MemorySecrets, SecretStore, Store};
 use ferrofetch_core::{fault, TransferState};
 use ferrofetch_shared::{
     AddLinksRequest, Availability, EngineEvent, ExtractState, FileExistsPolicy, LinkId, LinkInfo,
@@ -17,7 +17,7 @@ use ferrofetch_shared::{
 };
 use ferrofetch_testserver::{pattern_bytes, Behaviour, TestServer};
 use tempfile::TempDir;
-use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 use tokio::sync::broadcast::Receiver;
 
 /// Longest any single wait may take before the test fails.
@@ -1989,4 +1989,300 @@ async fn a_finished_link_moved_in_announces_the_package() {
     assert_eq!(announced, 1, "{notices:?}");
     let snap = h.engine.snapshot().await;
     assert_eq!(link_names(&snap, q.id), ["q.bin", "m.bin"]);
+}
+
+// ---------------------------------------------------------------- review round 4
+
+/// Names of the `PackageFinished` notices already delivered to `rx`, in order. Call it
+/// after an awaited command: its events are out before it answers.
+fn finished_names_so_far(rx: &mut Receiver<EngineEvent>) -> Vec<String> {
+    let mut names = Vec::new();
+    loop {
+        match rx.try_recv() {
+            Ok(EngineEvent::Notice(Notice::PackageFinished { name })) => names.push(name),
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty | TryRecvError::Closed) => return names,
+        }
+    }
+}
+
+/// Names of the `PackageFinished` notices until the run stops, in order.
+async fn finished_names_until_stopped(rx: &mut Receiver<EngineEvent>) -> Vec<String> {
+    let notices = notices_until_stopped(rx).await;
+    notices
+        .into_iter()
+        .filter_map(|n| match n {
+            Notice::PackageFinished { name } => Some(name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// One single-link package per name, each file `<name>.bin`.
+async fn single_link_packages(h: &Harness, names: &[&str]) -> Vec<PackageInfo> {
+    let mut packages = Vec::new();
+    for (i, name) in names.iter().enumerate() {
+        let url = h.file(&format!("/{name}.bin"), 3_000, i as u8 + 1, None);
+        packages.push(h.add(name, &[url]).await.0);
+    }
+    packages
+}
+
+/// a: one Merge command is one announcement, under the name the merge gave.
+#[tokio::test]
+async fn merging_three_finished_packages_announces_once_with_the_new_name() {
+    let h = harness().await;
+    let p = single_link_packages(&h, &["one", "two", "three"]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    assert_eq!(finished_names_until_stopped(&mut rx).await.len(), 3);
+    h.engine.merge_packages(pkgs(&[&p[0], &p[1], &p[2]]), "merged".into()).await;
+    assert_eq!(finished_names_so_far(&mut rx), ["merged"]);
+    let snap = h.engine.snapshot().await;
+    assert_eq!(link_names(&snap, p[0].id), ["one.bin", "two.bin", "three.bin"]);
+}
+
+/// b: a merge that leaves the package incomplete announces nothing; the package is
+/// announced once, when its queued links have finished.
+#[tokio::test]
+async fn merging_finished_and_queued_packages_announces_only_when_all_finished() {
+    let h = harness().await;
+    let mut p = single_link_packages(&h, &["one", "two"]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    assert_eq!(finished_names_until_stopped(&mut rx).await.len(), 2);
+    // Added while stopped: its link stays queued.
+    let url = h.file("/three.bin", 3_000, 3, None);
+    p.push(h.add("three", &[url]).await.0);
+    h.engine.merge_packages(pkgs(&[&p[0], &p[1], &p[2]]), "merged".into()).await;
+    assert_eq!(finished_names_so_far(&mut rx), [""; 0]);
+    assert_eq!(count_in(&h.engine.snapshot().await, &LinkState::Queued), 1);
+    h.engine.start().await;
+    assert_eq!(finished_names_until_stopped(&mut rx).await, ["merged"]);
+    assert!(all_finished(&h.engine.snapshot().await));
+}
+
+/// c: the two-package merge announces once as well, under the new name.
+#[tokio::test]
+async fn merging_two_finished_packages_announces_once_with_the_new_name() {
+    let h = harness().await;
+    let p = single_link_packages(&h, &["one", "two"]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    assert_eq!(finished_names_until_stopped(&mut rx).await.len(), 2);
+    h.engine.merge_packages(pkgs(&[&p[0], &p[1]]), "merged".into()).await;
+    assert_eq!(finished_names_so_far(&mut rx), ["merged"]);
+}
+
+/// Writes the lists straight into the store (the grabber is filled by a later task) and
+/// opens an engine on them.
+async fn engine_on(data: &TempDir, packages: Vec<PackageInfo>, links: Vec<LinkInfo>) -> Engine {
+    let dir = data.path().join("engine");
+    {
+        let store = Store::open(&dir).unwrap();
+        let changes = ChangeSet {
+            upsert_links: links,
+            // One package per list in these tests, so every position is the first.
+            upsert_packages: packages.into_iter().map(|p| (p, 0)).collect(),
+            ..ChangeSet::default()
+        };
+        store.save_batch(&changes).unwrap();
+    }
+    Engine::open(config(&dir, &data.path().join("dl"), Arc::new(MemorySecrets::default())))
+        .await
+        .unwrap()
+}
+
+/// d: a Grabber package is never announced, however complete it looks; confirming it
+/// announces it once, in the Downloads list.
+#[tokio::test]
+async fn a_finished_link_moved_into_a_grabber_package_is_announced_only_when_confirmed() {
+    let data = TempDir::new().unwrap();
+    let folder = data.path().join("dl").display().to_string();
+    let server = TestServer::start().await;
+    let url = server.add_file("/d.bin", pattern_bytes(3_000, 1), Behaviour::default());
+    let engine = engine_on(
+        &data,
+        vec![
+            PackageInfo { save_to: folder.clone(), ..stored_package(1, ListKind::Downloads, &[1]) },
+            PackageInfo { save_to: folder, ..stored_package(2, ListKind::Grabber, &[2]) },
+        ],
+        vec![
+            LinkInfo { url, name: "d.bin".into(), ..stored_link(1, 1) },
+            // Disabled, so the Grabber package is "complete" once a finished link joins it.
+            LinkInfo { enabled: false, ..stored_link(2, 2) },
+        ],
+    )
+    .await;
+    let mut rx = engine.subscribe();
+    engine.start().await;
+    assert_eq!(finished_names_until_stopped(&mut rx).await, ["p1"]);
+
+    let finished = Selection { packages: vec![], links: vec![LinkId(1)] };
+    engine.move_items(finished, MoveTarget::IntoPackage { package: PackageId(2), index: 0 }).await;
+    let snap = engine.snapshot().await;
+    assert_eq!(snap.packages.len(), 1, "the emptied package is gone");
+    assert_eq!(snap.packages[0].list, ListKind::Grabber);
+    assert_eq!(link_names(&snap, PackageId(2)), ["d.bin", "2.bin"]);
+    assert_eq!(finished_names_so_far(&mut rx), [""; 0], "a Grabber package is not announced");
+
+    engine.confirm(Selection { packages: vec![PackageId(2)], links: vec![] }).await.unwrap();
+    assert_eq!(engine.snapshot().await.packages[0].list, ListKind::Downloads);
+    assert_eq!(finished_names_so_far(&mut rx), ["p2"]);
+    // Nothing is left to confirm, and nothing more to announce.
+    engine.confirm(Selection::default()).await.unwrap();
+    engine.set_priority(Selection { packages: vec![PackageId(2)], links: vec![] }, Priority::Higher).await;
+    assert_eq!(finished_names_so_far(&mut rx), [""; 0]);
+    engine.shutdown().await;
+}
+
+/// d: a Grabber package that is already complete is announced by its confirmation.
+#[tokio::test]
+async fn confirming_a_complete_grabber_package_announces_it_once() {
+    let data = TempDir::new().unwrap();
+    let engine = engine_on(
+        &data,
+        vec![stored_package(1, ListKind::Grabber, &[1, 2])],
+        vec![
+            LinkInfo { state: LinkState::Finished, ..stored_link(1, 1) },
+            LinkInfo { state: LinkState::Skipped { reason: "there".into() }, ..stored_link(2, 1) },
+        ],
+    )
+    .await;
+    let mut rx = engine.subscribe();
+    engine.confirm(Selection::default()).await.unwrap();
+    assert_eq!(finished_names_so_far(&mut rx), ["p1"]);
+    engine.confirm(Selection::default()).await.unwrap();
+    assert_eq!(finished_names_so_far(&mut rx), [""; 0]);
+    engine.shutdown().await;
+}
+
+/// A secret store whose `set` waits until the test opens it. While the engine is inside
+/// it the engine reads no further message, so the test decides what is already waiting
+/// in the engine's mailbox when it carries on.
+#[derive(Default)]
+struct GatedSecrets {
+    inner: MemorySecrets,
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+}
+
+impl GatedSecrets {
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+impl SecretStore for GatedSecrets {
+    fn get(&self, key: &str) -> Option<String> {
+        self.inner.get(key)
+    }
+
+    fn set(&self, key: &str, password: &str) -> ferrofetch_core::storage::Result<()> {
+        // Bounded, so a failed test cannot leave the blocking thread waiting for good.
+        let closed = self.open.lock().unwrap();
+        drop(self.opened.wait_timeout_while(closed, WAIT, |open| !*open).unwrap());
+        self.inner.set(key, password)
+    }
+
+    fn delete(&self, key: &str) -> ferrofetch_core::storage::Result<()> {
+        self.inner.delete(key)
+    }
+}
+
+/// e: a link is disabled while its transfer runs, which completes and announces the
+/// package; the transfer then still reports that it finished (it was past the point
+/// where a cancel stops it). That report is about a disabled link: no second notice.
+#[tokio::test]
+async fn a_link_disabled_while_running_that_still_finishes_does_not_announce_again() {
+    let data = TempDir::new().unwrap();
+    let downloads = data.path().join("downloads");
+    let gate = Arc::new(GatedSecrets::default());
+    let mut cfg = config(&data.path().join("engine"), &downloads, Arc::new(MemorySecrets::default()));
+    cfg.secrets = gate.clone();
+    let engine = Engine::open(cfg).await.unwrap();
+    let rx = engine.subscribe();
+    let secrets = Arc::new(MemorySecrets::default());
+    let mut h = Harness { engine, rx, server: TestServer::start().await, secrets, data, downloads };
+    h.settings(|s| {
+        s.general.max_chunks = 1;
+        s.general.max_downloads = 2;
+    })
+    .await;
+    let quick = h.file("/quick.bin", 3_000, 1, None);
+    let slow = h.file("/slow.bin", 60_000, 2, Some(40_000));
+    let (_, l) = h.add("pk", &[quick, slow]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    h.until("quick finished, slow loading", |s| {
+        state_of(s, l[0].id) == LinkState::Finished && link_in(s, l[1].id).bytes_loaded > 0
+    })
+    .await;
+    // The engine waits inside the login change, with the disable queued behind it, until
+    // slow's file is complete. The transfer's report is then queued behind the disable.
+    let slow_file = h.target("slow.bin");
+    tokio::join!(
+        h.engine.set_login("example.invalid".into(), "user".into(), "password".into()),
+        h.engine.set_enabled(links(&[&l[1]]), false),
+        async {
+            until_exists(&slow_file).await;
+            gate.open();
+        },
+    );
+    // The disable answers only after the transfer has ended; its report is handled once
+    // the link shows what it said.
+    let snap = h.until("slow's report", |s| state_of(s, l[1].id) == LinkState::Finished).await;
+    assert!(!link_in(&snap, l[1].id).enabled);
+    assert_eq!(finished_names_so_far(&mut rx), ["pk"]);
+}
+
+/// e: a disabled link that finishes (started by force) adds no enabled finished file,
+/// so the package it belongs to is not announced again.
+#[tokio::test]
+async fn a_disabled_link_finishing_does_not_announce_again() {
+    let mut h = harness().await;
+    let list = urls(&h, &["a.bin", "b.bin"], 3_000, None);
+    let (_, l) = h.add("pk", &list).await;
+    h.engine.set_enabled(links(&[&l[1]]), false).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    assert_eq!(finished_names_until_stopped(&mut rx).await, ["pk"]);
+    h.engine.force_start(links(&[&l[1]])).await;
+    h.until("b finished", |s| state_of(s, l[1].id) == LinkState::Finished).await;
+    assert_eq!(finished_names_so_far(&mut rx), [""; 0]);
+}
+
+/// f: enabling a finished link puts a new finished file among the enabled ones, so an
+/// already announced package is announced again, once.
+#[tokio::test]
+async fn enabling_a_finished_link_announces_the_package_again_once() {
+    let h = harness().await;
+    let list = urls(&h, &["a.bin", "b.bin"], 3_000, None);
+    let (_, l) = h.add("pk", &list).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    assert_eq!(finished_names_until_stopped(&mut rx).await, ["pk"]);
+    h.engine.set_enabled(links(&[&l[1]]), false).await;
+    assert_eq!(finished_names_so_far(&mut rx), [""; 0], "the same files minus one: nothing new");
+    h.engine.set_enabled(links(&[&l[1]]), true).await;
+    assert_eq!(finished_names_so_far(&mut rx), ["pk"]);
+    // Enabling what is enabled brings nothing new.
+    h.engine.set_enabled(links(&[&l[1]]), true).await;
+    assert_eq!(finished_names_so_far(&mut rx), [""; 0]);
+}
+
+/// g: one Remove command taking several blocking links away is one announcement.
+#[tokio::test]
+async fn removing_several_blocking_links_at_once_announces_once() {
+    let h = harness().await;
+    let good = h.file("/ok.bin", 3_000, 1, None);
+    let missing = |n: u8| format!("http://127.0.0.1:{}/missing-{n}.bin", h.server.port());
+    let (_, l) = h.add("pk", &[missing(1), good, missing(2)]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    assert_eq!(finished_names_until_stopped(&mut rx).await, [""; 0]);
+    h.engine.remove(links(&[&l[0], &l[2]]), RemoveMode::ListOnly).await;
+    assert_eq!(finished_names_so_far(&mut rx), ["pk"]);
+    assert_eq!(h.engine.snapshot().await.links.len(), 1);
 }
