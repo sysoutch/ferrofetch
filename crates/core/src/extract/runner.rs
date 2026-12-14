@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::safe_path::{is_link_at, prepare_dir, safe_join, Prepared};
+use super::safe_path::{is_link_at, names_the_root, prepare_dir, safe_join, Prepared};
 use super::{ExtractError, ExtractOutcome};
 use crate::constants::{EXTRACT_BLOCK, EXTRACT_TEMP_ATTEMPTS, EXTRACT_TEMP_SUFFIX};
 
@@ -108,6 +108,9 @@ impl Runner {
 
     /// A folder entry: made (with its parents) unless its name is unsafe.
     pub fn dir(&mut self, name: &str) -> Result<(), ExtractError> {
+        if names_the_root(name) {
+            return Ok(());
+        }
         let Some(path) = safe_join(&self.root, name) else {
             self.refuse(name);
             return Ok(());

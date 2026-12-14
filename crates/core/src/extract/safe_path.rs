@@ -14,6 +14,10 @@ use crate::constants::{FORBIDDEN_NAME_CHARS, RESERVED_DEVICE_NAMES};
 /// Below this, a character is a control character, which no file name may contain.
 const FIRST_PRINTABLE: char = ' ';
 
+/// Console devices, reserved like `CON` but missing from the shared list of names that
+/// file names are cleaned of.
+const CONSOLE_DEVICE_NAMES: &[&str] = &["CONIN$", "CONOUT$"];
+
 /// Device names Windows also accepts with a superscript digit (`COM¹`).
 const SUPERSCRIPT_DEVICE_PREFIXES: &[&str] = &["COM", "LPT"];
 const SUPERSCRIPT_DIGITS: &[char] = &['\u{b9}', '\u{b2}', '\u{b3}'];
@@ -58,7 +62,7 @@ fn component_is_safe(part: &str) -> bool {
 /// whatever the extension.
 fn is_reserved_device(part: &str) -> bool {
     let base = part.split('.').next().unwrap_or(part).trim_end();
-    if RESERVED_DEVICE_NAMES.iter().any(|r| r.eq_ignore_ascii_case(base)) {
+    if RESERVED_DEVICE_NAMES.iter().chain(CONSOLE_DEVICE_NAMES).any(|r| r.eq_ignore_ascii_case(base)) {
         return true;
     }
     let mut chars = base.chars();
@@ -66,6 +70,13 @@ fn is_reserved_device(part: &str) -> bool {
     let prefix = chars.as_str();
     last.is_some_and(|c| SUPERSCRIPT_DIGITS.contains(&c))
         && SUPERSCRIPT_DEVICE_PREFIXES.iter().any(|p| p.eq_ignore_ascii_case(prefix))
+}
+
+/// Whether a relative entry name is only the target folder itself (`./`, `.`): a folder
+/// entry like that is harmless and needs nothing done.
+pub(super) fn names_the_root(entry: &str) -> bool {
+    let normalised = entry.replace('\\', "/");
+    !normalised.starts_with('/') && normalised.split('/').all(|part| part.is_empty() || part == ".")
 }
 
 /// How preparing the folder of an entry went.
@@ -142,6 +153,16 @@ fn is_reparse_point(_meta: &std::fs::Metadata) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_dot_names_name_the_root() {
+        for name in ["./", ".", "", ".\\", "././"] {
+            assert!(names_the_root(name), "{name:?}");
+        }
+        for name in ["/", "./a", "..", "\\"] {
+            assert!(!names_the_root(name), "{name:?}");
+        }
+    }
 
     #[test]
     fn superscript_device_names_are_reserved() {

@@ -553,7 +553,9 @@ impl Actor {
     fn give_way(&mut self, package: PackageId, removed: bool) {
         let mut hold = false;
         for run in self.extractions.running.iter_mut().filter(|r| r.job.package == package) {
-            if run.stop.is_none() {
+            // Also one cancelled for the shutdown: a command run during the shutdown
+            // drain still waits until it has stopped.
+            if run.stop != Some(Stop::GiveWay) {
                 run.stop = Some(Stop::GiveWay);
                 run.cancel.cancel();
                 hold = true;

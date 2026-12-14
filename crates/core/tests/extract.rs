@@ -196,6 +196,8 @@ fn safe_join_rejects_every_way_out_and_every_reserved_name() {
         "dir/NUL",
         "Com1.log",
         "LPT9",
+        "CONIN$",
+        "dir/conout$.txt",
         "aux.tar.gz",
         "trailing.",
         "dir./x",
@@ -516,22 +518,29 @@ async fn extracts_tar_xz() {
     }
 }
 
-#[tokio::test]
-async fn extracts_gz_bz2_and_xz_files_to_the_name_without_the_extension() {
+/// A single compressed file unpacks to its name without the compression extension.
+async fn single_file(name: &str, kind: ArchiveKind, compress: fn(&[u8]) -> Vec<u8>) {
     let d = dirs();
     let body = data(EXTRACT_BLOCK + 17, 3);
-    let cases: [(&str, ArchiveKind, Vec<u8>); 3] = [
-        ("notes.txt.gz", ArchiveKind::Gz, gz(&body)),
-        ("notes.txt.bz2", ArchiveKind::Bz2, bz2(&body)),
-        ("notes.txt.xz", ArchiveKind::Xz, xz(&body)),
-    ];
-    for (name, kind, bytes) in cases {
-        let out = d.out.join(name);
-        let set = write_archive(&d.archives, name, &bytes);
-        assert_eq!(set.kind, kind);
-        let outcome = unpack(&set, &out, &[], false).await.unwrap();
-        assert_unpacked(&out, &outcome, &[("notes.txt".into(), body.clone())]);
-    }
+    let set = write_archive(&d.archives, name, &compress(&body));
+    assert_eq!(set.kind, kind);
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_unpacked(&d.out, &outcome, &[("notes.txt".into(), body)]);
+}
+
+#[tokio::test]
+async fn extracts_gz() {
+    single_file("notes.txt.gz", ArchiveKind::Gz, gz).await;
+}
+
+#[tokio::test]
+async fn extracts_bz2() {
+    single_file("notes.txt.bz2", ArchiveKind::Bz2, bz2).await;
+}
+
+#[tokio::test]
+async fn extracts_xz() {
+    single_file("notes.txt.xz", ArchiveKind::Xz, xz).await;
 }
 
 #[tokio::test]
@@ -654,6 +663,31 @@ async fn tar_slip_and_link_entries_are_skipped_and_reported() {
     let mut expected: Vec<&str> = ESCAPES.to_vec();
     expected.extend(["link", "hard"]);
     assert_only_ok(&d, &outcome, &expected);
+}
+
+/// `tar -C dir .` stores the folder itself as `./`; that is not unsafe, and files below
+/// it land in the target. A zip folder written with a backslash is a folder too.
+#[tokio::test]
+async fn entries_naming_the_target_itself_are_harmless() {
+    let d = dirs();
+    let mut b = tar::Builder::new(Vec::new());
+    let mut dir = tar_header(0);
+    dir.set_entry_type(tar::EntryType::Directory);
+    b.append_data(&mut dir, "./", &b""[..]).unwrap();
+    let mut file = tar_header(4);
+    b.append_data(&mut file, "./a.txt", &b"aaaa"[..]).unwrap();
+    let set = write_archive(&d.archives, "dot.tar", &b.into_inner().unwrap());
+    let out = d.out.join("tar");
+    let outcome = unpack(&set, &out, &[], false).await.unwrap();
+    assert!(outcome.skipped_unsafe.is_empty(), "{:?}", outcome.skipped_unsafe);
+    assert_eq!(tree(&out), vec![("a.txt".to_string(), b"aaaa".to_vec())]);
+
+    let entries = vec![("sub\\".to_string(), Vec::new()), ("sub\\b.txt".to_string(), b"b".to_vec())];
+    let set = write_archive(&d.archives, "back.zip", &zip_bytes(&entries, None));
+    let out = d.out.join("zip");
+    let outcome = unpack(&set, &out, &[], false).await.unwrap();
+    assert!(outcome.skipped_unsafe.is_empty(), "{:?}", outcome.skipped_unsafe);
+    assert_eq!(tree(&out), vec![("sub/b.txt".to_string(), b"b".to_vec())]);
 }
 
 #[tokio::test]
@@ -1589,6 +1623,25 @@ mod engine {
         h.engine.answer_prompt(prompt.id, PromptAnswer::Password("secret".into())).await;
         assert!(!h.target("two.bin").exists());
         assert!(h.engine.snapshot().await.settings.extraction.passwords.is_empty());
+    }
+
+    #[tokio::test]
+    async fn nothing_is_unpacked_at_open() {
+        let mut h = harness().await;
+        let urls = vec![h.serve("a.zip", zip_bytes(&small(), None))];
+        let (p, _) = h.add("pack", &urls, None, None).await;
+        h.engine.start().await;
+        h.until("done", |s| ended(s, &p)).await;
+        std::fs::remove_file(h.target("two.bin")).unwrap();
+        h.engine.shutdown().await;
+        let engine = Engine::open(config(&h.data.path().join("engine"), &h.downloads)).await.unwrap();
+        // An extraction would show in the first snapshot: it is started in the same
+        // step that queues it.
+        let snap = engine.snapshot().await;
+        assert_eq!(state(&snap, &p), ExtractState::Done);
+        assert_eq!(package(&snap, &p).extracted, vec!["a.zip".to_string()]);
+        assert!(!h.target("two.bin").exists());
+        engine.shutdown().await;
     }
 
     #[tokio::test]

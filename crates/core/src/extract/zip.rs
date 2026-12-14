@@ -31,7 +31,9 @@ fn meta(archive: &ZipArchive<Volumes>, index: usize) -> Result<Meta, ExtractErro
         Ok(n) => n.into_owned(),
         Err(_) => String::from_utf8_lossy(e.name_raw()).into_owned(),
     };
-    Ok(Meta { name, size: e.size(), is_dir: e.is_dir(), is_symlink: e.is_symlink(), encrypted: e.encrypted() })
+    // Some Windows tools end folder names with a backslash, which the crate does not see.
+    let is_dir = e.is_dir() || name.ends_with('\\');
+    Ok(Meta { name, size: e.size(), is_dir, is_symlink: e.is_symlink(), encrypted: e.encrypted() })
 }
 
 pub(super) fn probe(set: &ArchiveSet, password: Option<&str>, cancel: &CancellationToken) -> Result<Probe, ExtractError> {

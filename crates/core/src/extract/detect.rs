@@ -122,12 +122,10 @@ pub fn detect_archives(files: &[PathBuf]) -> Vec<ArchiveSet> {
 
 /// The set, if its volumes run from the family's first number to the highest without a gap.
 fn complete(family: Family, volumes: BTreeMap<u32, PathBuf>) -> Option<ArchiveSet> {
-    let mut expected = family.first_number();
-    for &number in volumes.keys() {
-        if number != expected {
-            return None;
-        }
-        expected += 1;
+    let first = family.first_number();
+    let gapless = volumes.keys().zip(first..).all(|(&number, expected)| number == expected);
+    if !gapless {
+        return None;
     }
     let parts: Vec<PathBuf> = volumes.into_values().collect();
     Some(ArchiveSet { kind: family.kind(), first: parts.first()?.clone(), parts })
