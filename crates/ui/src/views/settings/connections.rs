@@ -266,14 +266,12 @@ fn ProxyRow(
 
     let password = RwSignal::new(String::new());
     let status = RwSignal::new(None::<Key>);
-    // A typed password belongs to the entry at the place and address it was typed for:
-    // when the row moves or its address changes before it is saved, it is dropped.
-    Effect::new(move |previous: Option<(Option<usize>, String, u16)>| {
-        let now = (
-            index.get(),
-            entry.with(|e| e.host.clone()),
-            entry.with(|e| e.port),
-        );
+    // A typed password is dropped when the row moves (the list changed under it). An
+    // address edit does not drop it: the request carries the address shown when the
+    // button is pressed and goes only if the engine confirmed that address, so a host
+    // committed by the click on Save itself is not lost.
+    Effect::new(move |previous: Option<Option<usize>>| {
+        let now = index.get();
         if previous.is_some_and(|p| p != now) {
             password.set(String::new());
         }
