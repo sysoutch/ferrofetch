@@ -36,6 +36,8 @@ pub struct SettingsStore {
     /// waiting (defaults until the first report). For what has really happened, such as
     /// a proxy address the engine has taken over.
     pub confirmed: RwSignal<Settings>,
+    /// No edit is waiting or on its way: `confirmed` is what the user last changed.
+    pub settled: RwSignal<bool>,
 }
 
 impl SettingsStore {
@@ -43,6 +45,7 @@ impl SettingsStore {
         Self {
             current: RwSignal::new(Settings::default()),
             confirmed: RwSignal::new(Settings::default()),
+            settled: RwSignal::new(true),
         }
     }
 
@@ -105,6 +108,10 @@ impl SettingsStore {
     }
 
     fn publish(&self) {
+        let settled = with_sync(|sync| !sync.busy());
+        if self.settled.get_untracked() != settled {
+            self.settled.set(settled);
+        }
         let confirmed = with_sync(|sync| sync.reported().cloned());
         if let Some(confirmed) = confirmed {
             if self.confirmed.with_untracked(|s| *s != confirmed) {

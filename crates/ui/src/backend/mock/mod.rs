@@ -14,6 +14,7 @@
 //!   fail once, as a credential store that refuses it (also a deletion after a save);
 //! - `__ferrofetchMock.failNextSave()` makes the next `update_settings` fail;
 //!   `__ferrofetchMock.refuseNextSaves(n)` refuses the next `n` as stale;
+//!   `__ferrofetchMock.holdNextSave(ms)` answers the next one only after `ms`;
 //! - `__ferrofetchMock.dump()` returns the mock's lists (both orders, each package's
 //!   name, priority, folder and links, each link's state, flags and name) and what was
 //!   last opened, to check from the console that a command changed the model;
@@ -69,6 +70,9 @@ struct Inner {
     resync_listeners: RefCell<Vec<Box<dyn Fn()>>>,
     /// The next `snapshot` call fails.
     fail_snapshot: Cell<bool>,
+    /// The next `update_settings` is answered (and applied) only after this many
+    /// milliseconds, so a save can be seen in flight.
+    hold_next_save_ms: Cell<u32>,
 }
 
 impl Inner {
@@ -120,6 +124,7 @@ pub fn create() -> Rc<dyn Backend> {
         listeners: RefCell::new(Vec::new()),
         resync_listeners: RefCell::new(Vec::new()),
         fail_snapshot: Cell::new(url_param(FAIL_SNAPSHOT_PARAM).is_some()),
+        hold_next_save_ms: Cell::new(0),
     });
 
     let ticker = Rc::clone(&inner);
@@ -142,6 +147,12 @@ impl Backend for MockBackend {
         if cmd == "snapshot" && self.inner.fail_snapshot.replace(false) {
             return Err(SNAPSHOT_FAILURE.into());
         }
+        if cmd == "update_settings" {
+            let hold = self.inner.hold_next_save_ms.replace(0);
+            if hold > 0 {
+                sleep(hold).await;
+            }
+        }
         let outcome = self.inner.model.borrow_mut().handle(cmd, &args);
         let late = std::mem::take(&mut self.inner.model.borrow_mut().events_after_error);
         self.inner.emit(late);
@@ -157,6 +168,17 @@ impl Backend for MockBackend {
     fn on_resync(&self, f: Box<dyn Fn()>) {
         self.inner.resync_listeners.borrow_mut().push(f);
     }
+}
+
+/// Waits `ms` milliseconds without blocking the page.
+async fn sleep(ms: u32) {
+    let promise = js_sys::Promise::new(&mut |resolve, _| {
+        if let Some(window) = web_sys::window() {
+            let _ =
+                window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms as i32);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(promise).await;
 }
 
 fn requested_package_count() -> Option<usize> {
@@ -245,6 +267,15 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
             let count = n.as_f64().unwrap_or_default() as usize;
             let events = i.model.borrow_mut().big_paste(count);
             i.emit(events);
+        }),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "holdNextSave",
+        Closure::new(move |ms: JsValue| {
+            i.hold_next_save_ms
+                .set(ms.as_f64().unwrap_or_default() as u32)
         }),
     );
     let i = Rc::clone(inner);

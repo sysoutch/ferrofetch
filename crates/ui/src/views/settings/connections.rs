@@ -19,9 +19,10 @@ use std::sync::Arc;
 
 use ferrofetch_shared::view::amounts::parse_whole;
 use ferrofetch_shared::view::list_edit::move_item;
+use ferrofetch_shared::view::proxy_secret::{proxy_secret_gate, SecretGate};
 use ferrofetch_shared::{
     check_proxy_host, check_proxy_port, default_user_agent, edit_proxy, next_proxy_id,
-    proxy_address, stale_proxy_passwords, ProxyEntry, ProxyKind,
+    proxy_address, stale_proxy_passwords, ProxyAddress, ProxyEntry, ProxyKind,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -102,6 +103,15 @@ pub fn ConnectionsPage() -> impl IntoView {
     }
 }
 
+/// How a row's password status looks: done, waiting, or not done.
+fn status_class(key: Key) -> &'static str {
+    match key {
+        Key::ProxyPasswordSaved | Key::ProxyPasswordRemoved => "row-status",
+        Key::ProxyPasswordWaiting => "field-hint",
+        _ => "row-warning",
+    }
+}
+
 /// Moves the entry with `id` to place `to` (by id, so it holds when applied again).
 fn move_proxy(list: &mut Vec<ProxyEntry>, id: u64, to: usize) {
     if let Some(from) = list.iter().position(|p| p.id == id) {
@@ -123,6 +133,8 @@ fn ProxyList() -> impl IntoView {
     let confirmed = Memo::new(move |_| settings.confirmed.with(|s| s.connection.proxies.clone()));
     Effect::new(move |previous: Option<Vec<ProxyEntry>>| {
         let now = confirmed.get();
+        // A row's notes go when its entry leaves the confirmed list.
+        old_password_removed.update(|rows| rows.retain(|id| now.iter().any(|p| p.id == *id)));
         if let Some(before) = previous {
             let stale = stale_proxy_passwords(&before, &now);
             for proxy in &now {
@@ -151,8 +163,25 @@ fn ProxyList() -> impl IntoView {
     });
     let drag = DragState::new(LIST_ID, move_to);
     let confirm = RwSignal::new(None::<ConfirmRequest>);
+    // The largest id this page has seen or handed out: an id is never used twice in a
+    // session, so a new entry cannot take the place of one whose removal is dropped.
+    let highest_seen = StoredValue::new(0u64);
+    Effect::new(move |_| {
+        let highest = proxies
+            .with(|l| l.iter().map(|p| p.id).max())
+            .max(confirmed.with(|l| l.iter().map(|p| p.id).max()))
+            .unwrap_or(0);
+        if highest > highest_seen.get_value() {
+            highest_seen.set_value(highest);
+        }
+    });
     let add = move |_| {
-        let id = proxies.with_untracked(|list| next_proxy_id(list));
+        let id = confirmed.with_untracked(|confirmed| {
+            proxies.with_untracked(|local| {
+                next_proxy_id(&[local, confirmed], highest_seen.get_value())
+            })
+        });
+        highest_seen.set_value(highest_seen.get_value().max(id));
         // Off until it has a host: an entry without one cannot be used.
         settings.change(move |s| {
             if s.connection.proxies.iter().all(|p| p.id != id) {
@@ -291,27 +320,62 @@ fn ProxyRow(
     let has_host = move || entry.with(|e| check_proxy_host(&e.host).is_ok());
     let has_user =
         move || entry.with(|e| e.username.as_deref().is_some_and(|u| !u.trim().is_empty()));
-    // The password goes from this field to the credential store and nowhere else; the
-    // field is emptied as soon as it is sent. "Stored" shows only once the store said so.
-    let store_password = move |value: Option<String>| {
-        let (host, port) = entry.with_untracked(|e| (e.host.trim().to_string(), e.port));
-        let done = if value.is_some() {
-            Key::ProxyPasswordSaved
-        } else {
-            Key::ProxyPasswordRemoved
+    // A password is stored or removed only against settings the engine confirmed
+    // (`proxy_secret_gate`): pressing the button records the request with the address
+    // shown, the row says it is waiting, and the request goes once nothing is pending
+    // and the confirmed list holds this entry at that address; otherwise it is dropped
+    // and the row says why. The password lives only in this signal meanwhile. A field
+    // committed by the same click (leaving it) is part of what is waited for.
+    let request = RwSignal::new(None::<(ProxyAddress, Option<String>)>);
+    let confirmed_list =
+        Memo::new(move |_| settings.confirmed.with(|s| s.connection.proxies.clone()));
+    Effect::new(move |_| {
+        let Some((address, value)) = request.get() else {
+            return;
         };
-        status.set(None);
-        spawn_local(async move {
-            match backend::set_proxy_password(host, port, value).await {
-                Ok(()) => {
-                    status.try_set(Some(done));
-                    old_password_removed.try_update(|rows| {
-                        rows.remove(&id);
-                    });
-                }
-                Err(error) => notices::action_failed(error),
+        let gate = confirmed_list
+            .with(|list| proxy_secret_gate(settings.settled.get(), list, id, &address));
+        let storing = value.is_some();
+        match gate {
+            SecretGate::Wait => {}
+            SecretGate::EntryGone | SecretGate::AddressChanged => {
+                request.set(None);
+                status.set(Some(match (gate, storing) {
+                    (SecretGate::EntryGone, true) => Key::ProxyPasswordNotStoredGone,
+                    (SecretGate::EntryGone, false) => Key::ProxyPasswordNotRemovedGone,
+                    (_, true) => Key::ProxyPasswordNotStoredAddress,
+                    (_, false) => Key::ProxyPasswordNotRemovedAddress,
+                }));
             }
-        });
+            SecretGate::Send => {
+                request.set(None);
+                let done = if storing {
+                    Key::ProxyPasswordSaved
+                } else {
+                    Key::ProxyPasswordRemoved
+                };
+                spawn_local(async move {
+                    match backend::set_proxy_password(address.host, address.port, value).await {
+                        Ok(()) => {
+                            status.try_set(Some(done));
+                            old_password_removed.try_update(|rows| {
+                                rows.remove(&id);
+                            });
+                        }
+                        Err(error) => {
+                            status.try_set(None);
+                            notices::action_failed(error);
+                        }
+                    }
+                });
+            }
+        }
+    });
+    let store_password = move |value: Option<String>| {
+        let address = entry.with_untracked(|e| proxy_address(&e.host, e.port));
+        let Some(address) = address else { return };
+        status.set(Some(Key::ProxyPasswordWaiting));
+        request.set(Some((address, value)));
     };
     let save_password = move |_| {
         let value = password.get_untracked();
@@ -470,7 +534,7 @@ fn ProxyRow(
                 <Show when=move || old_password_removed.with(|rows| rows.contains(&id))>
                     <p class="row-warning" role="status">{move || t(Key::ProxyOldPasswordRemoved)}</p>
                 </Show>
-                {move || status.get().map(|key| view! { <p class="row-status" role="status">{move || t(key)}</p> })}
+                {move || status.get().map(|key| view! { <p class=status_class(key) role="status">{move || t(key)}</p> })}
             </div>
         </li>
     }

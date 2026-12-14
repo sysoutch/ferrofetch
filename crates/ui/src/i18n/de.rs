@@ -434,5 +434,10 @@ pub fn text(key: Key) -> &'static str {
         Key::ProxyOldPasswordRemoved => "Das gespeicherte Passwort gehörte zur alten Adresse und wurde entfernt: Geben Sie es erneut ein.",
         Key::RemoveProxyTextPlain => "Der Proxy wird aus der Liste entfernt.",
         Key::RemoveProxyTextShared => "Der Proxy wird aus der Liste entfernt. Ein für seine Adresse gespeichertes Passwort bleibt: Ein anderer Eintrag nutzt dieselbe Adresse.",
+        Key::ProxyPasswordWaiting => "Warten, bis die Proxy-Einstellungen gespeichert sind …",
+        Key::ProxyPasswordNotStoredGone => "Das Passwort wurde nicht gespeichert: Dieser Proxy wurde nicht gespeichert.",
+        Key::ProxyPasswordNotStoredAddress => "Das Passwort wurde nicht gespeichert: Gespeichert ist für diesen Proxy eine andere Adresse.",
+        Key::ProxyPasswordNotRemovedGone => "Nichts wurde entfernt: Dieser Proxy wurde nicht gespeichert.",
+        Key::ProxyPasswordNotRemovedAddress => "Nichts wurde entfernt: Gespeichert ist für diesen Proxy eine andere Adresse.",
     }
 }
