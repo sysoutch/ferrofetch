@@ -8,21 +8,29 @@ use ferrofetch_shared::{proxy_address, LoginHost, Settings};
 
 use super::{Result, StorageError};
 
-/// Entries show up under this name in the Windows Credential Manager.
+/// Entries show up under this name in the system's password store (the Credential
+/// Manager on Windows, the keychain on macOS, the secret service on Linux).
 const SERVICE_NAME: &str = "Ferrofetch";
 const LOGIN_KEY_PREFIX: &str = "login:";
 const PROXY_KEY_PREFIX: &str = "proxy:";
 
 pub trait SecretStore: Send + Sync {
-    /// `None` when there is no entry and also when the store cannot be read:
-    /// callers treat both as "no password".
-    fn get(&self, key: &str) -> Option<String>;
+    /// `Ok(None)` when nothing is stored under `key`; an error when the store itself
+    /// cannot be reached (no secret service on a Linux desktop, a locked keychain).
+    /// The two are different things: "no password" sends a request without a login,
+    /// "cannot be reached" is something the user has to be told.
+    fn read(&self, key: &str) -> Result<Option<String>>;
+    /// `read` for callers to whom an unreachable store and a missing entry are the
+    /// same (tests looking into a store). The engine reads with `read`.
+    fn get(&self, key: &str) -> Option<String> {
+        self.read(key).ok().flatten()
+    }
     fn set(&self, key: &str, password: &str) -> Result<()>;
     /// Deleting an entry that does not exist succeeds.
     fn delete(&self, key: &str) -> Result<()>;
 }
 
-/// The real store: Windows Credential Manager on Windows.
+/// The real store: whatever the system offers (see `SERVICE_NAME`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct KeyringSecrets;
 
@@ -38,8 +46,13 @@ fn secret_error(key: &str, e: keyring::Error) -> StorageError {
 }
 
 impl SecretStore for KeyringSecrets {
-    fn get(&self, key: &str) -> Option<String> {
-        Self::entry(key).ok()?.get_password().ok()
+    fn read(&self, key: &str) -> Result<Option<String>> {
+        match Self::entry(key)?.get_password() {
+            Ok(password) => Ok(Some(password)),
+            Err(keyring::Error::NoEntry) => Ok(None),
+            // Anything else is the store's own trouble, not a missing entry.
+            Err(e) => Err(secret_error(key, e)),
+        }
     }
 
     fn set(&self, key: &str, password: &str) -> Result<()> {
@@ -67,8 +80,8 @@ impl MemorySecrets {
 }
 
 impl SecretStore for MemorySecrets {
-    fn get(&self, key: &str) -> Option<String> {
-        self.map().get(key).cloned()
+    fn read(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.map().get(key).cloned())
     }
 
     fn set(&self, key: &str, password: &str) -> Result<()> {
@@ -131,7 +144,9 @@ pub fn remove_login(settings: &mut Settings, secrets: &dyn SecretStore, host: &s
 }
 
 /// `(username, password)` for exactly this host (no parent-domain matching).
-/// `None` when no login is configured or its password is missing.
+/// `None` when no login is configured or its password is missing. Also `None` when the
+/// store cannot be reached: the request then goes without a login, and the store the
+/// engine reads through (`WatchedSecrets`) has told the user why.
 pub fn lookup_login(
     settings: &Settings,
     secrets: &dyn SecretStore,
@@ -139,7 +154,7 @@ pub fn lookup_login(
 ) -> Option<(String, String)> {
     let host = normalize_host(host);
     let entry = settings.login_hosts.iter().find(|l| normalize_host(&l.host) == host)?;
-    let password = secrets.get(&login_key(&host))?;
+    let password = secrets.read(&login_key(&host)).ok().flatten()?;
     Some((entry.username.clone(), password))
 }
 

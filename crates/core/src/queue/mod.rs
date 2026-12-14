@@ -22,6 +22,7 @@ mod prompts;
 mod relocate;
 mod scan;
 mod scheduler;
+mod secrets_watch;
 mod sort;
 mod transfer;
 
@@ -35,6 +36,7 @@ pub(crate) use actor::{Actor, ActorParts};
 pub(crate) use client::Clients;
 pub(crate) use model::Model;
 pub(crate) use persist::Persist;
+pub(crate) use secrets_watch::WatchedSecrets;
 pub(crate) use transfer::Outcome;
 
 use crate::error::EngineError;
@@ -93,6 +95,8 @@ pub(crate) enum Internal {
     /// Link checks that have ended since the last report, gathered so a paste of
     /// thousands of links is not one message (and one save, one event) per link.
     Checked(Vec<checks::CheckReport>),
+    /// The password store stopped answering (`problem` says how) or answers again.
+    SecretStore { problem: Option<String> },
     /// A background task has something to tell the user that belongs to no single link.
     Warned(String),
     /// A page was read for file links (or could not be).

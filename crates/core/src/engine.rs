@@ -16,7 +16,7 @@ use crate::constants::SKIPPED_IDS_SHOWN;
 use crate::error::EngineError;
 use crate::events::EventBus;
 use crate::plugins::Registry;
-use crate::queue::{Actor, ActorParts, Clients, Command, Model, Msg, Persist, Reply};
+use crate::queue::{Actor, ActorParts, Clients, Command, Model, Msg, Persist, Reply, WatchedSecrets};
 use crate::storage::{load_settings, save_settings, RowKind, SecretStore, SkippedRow, Store};
 use crate::throttle::Limiter;
 
@@ -86,8 +86,12 @@ impl Engine {
             }
         }
 
-        let (connection, secrets) = (settings.connection.clone(), cfg.secrets.clone());
-        let clients = blocking(move || Clients::build(&connection, secrets.as_ref()))
+        // Created first: the watched password store reports to the engine task.
+        let (tx, rx) = mpsc::unbounded_channel();
+        let secrets: Arc<dyn SecretStore> = Arc::new(WatchedSecrets::new(cfg.secrets, tx.downgrade()));
+
+        let (connection, for_clients) = (settings.connection.clone(), secrets.clone());
+        let clients = blocking(move || Clients::build(&connection, for_clients.as_ref()))
             .await?
             .map_err(|e| EngineError(format!("The connection settings cannot be used: {e}")))?;
 
@@ -95,12 +99,11 @@ impl Engine {
         let persist = Arc::new(Persist::start(store));
         let tasks = Arc::new(Mutex::new(JoinSet::new()));
         let bus = EventBus::new();
-        let (tx, rx) = mpsc::unbounded_channel();
         let actor = Actor::new(ActorParts {
             model: Model::new(lists.packages, lists.links, next_ids),
             settings,
             data_dir: cfg.data_dir,
-            secrets: cfg.secrets,
+            secrets,
             retry_base_ms: cfg.retry_scale_ms,
             registry: cfg.registry,
             limiter: Limiter::unlimited(),
@@ -136,6 +139,7 @@ impl Engine {
             settings: Settings::default(),
             warnings: vec!["The engine has shut down.".into()],
             prompts: Vec::new(),
+            secret_store_available: true,
         })
     }
 

@@ -430,6 +430,7 @@ pub enum Key {
     RemovePassword,
     PasswordAlreadyListed,
     LoginsNote,
+    SecretStoreUnavailable,
     LoginsEmpty,
     AddLogin,
     LoginHostExample,

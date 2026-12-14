@@ -176,6 +176,7 @@ mod tests {
             settings: Settings::default(),
             warnings: vec![],
             prompts: vec![],
+            secret_store_available: true,
         }
     }
 

@@ -171,6 +171,7 @@ impl Builder {
             auto_start: Vec::new(),
             proxy_passwords: HashSet::new(),
             fail_next_secret: false,
+            secret_store_available: true,
             fail_next_save: false,
             refuse_saves: 0,
             events_after_error: Vec::new(),

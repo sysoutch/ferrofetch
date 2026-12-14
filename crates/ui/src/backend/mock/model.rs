@@ -57,8 +57,11 @@ pub struct Model {
     /// goes nowhere: the mock keeps none, as nothing of a secret belongs in the page.
     pub proxy_passwords: HashSet<String>,
     /// The next write or delete in the "credential store" (a login or proxy password)
-    /// fails, as a locked Windows Credential Manager would. For the debug trigger.
+    /// fails, as a locked password store would. For the debug trigger.
     pub fail_next_secret: bool,
+    /// Whether the "password store" answers, as the engine reports it. For the debug
+    /// trigger.
+    pub secret_store_available: bool,
     /// The next `update_settings` fails (not as stale): its edits are dropped. For the
     /// debug trigger.
     pub fail_next_save: bool,
@@ -389,6 +392,7 @@ impl Model {
             run_state: self.run_state,
             settings: self.settings.clone(),
             warnings: self.warnings.clone(),
+            secret_store_available: self.secret_store_available,
             prompts: self.prompts.clone(),
         }
     }

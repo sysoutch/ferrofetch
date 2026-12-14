@@ -170,6 +170,7 @@ mod tests {
             }),
             EngineEvent::Notice(Notice::AllFinished),
             EngineEvent::Notice(Notice::Warning { text: "w".into() }),
+            EngineEvent::SecretStoreChanged { available: false },
         ];
         for event in events {
             let json = serde_json::to_string(&event).unwrap();
@@ -254,6 +255,7 @@ mod tests {
                 id: 3,
                 kind: PromptKind::Plugin { text: "?".into() },
             }],
+            secret_store_available: false,
         };
         let back: Snapshot = serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
         assert_eq!(back, snapshot);
@@ -261,9 +263,11 @@ mod tests {
         let mut old = serde_json::to_value(&snapshot).unwrap();
         old.as_object_mut().unwrap().remove("warnings");
         old.as_object_mut().unwrap().remove("prompts");
+        old.as_object_mut().unwrap().remove("secret_store_available");
         let back: Snapshot = serde_json::from_value(old).unwrap();
         assert!(back.warnings.is_empty());
         assert!(back.prompts.is_empty());
+        assert!(back.secret_store_available);
 
         let moves = [
             MoveTarget::Top,

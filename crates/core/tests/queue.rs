@@ -2369,8 +2369,8 @@ impl GatedSecrets {
 }
 
 impl SecretStore for GatedSecrets {
-    fn get(&self, key: &str) -> Option<String> {
-        self.inner.get(key)
+    fn read(&self, key: &str) -> ferrofetch_core::storage::Result<Option<String>> {
+        self.inner.read(key)
     }
 
     fn set(&self, key: &str, password: &str) -> ferrofetch_core::storage::Result<()> {

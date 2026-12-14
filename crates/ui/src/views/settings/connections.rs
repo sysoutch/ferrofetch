@@ -29,7 +29,7 @@ use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::Value;
 
-use super::Page;
+use super::{Page, SecretStoreNote};
 use crate::backend;
 use crate::components::dialogs::confirm::{ConfirmDialog, ConfirmRequest};
 use crate::components::form::field::{InputSize, Row, Select, TypedField};
@@ -186,6 +186,7 @@ fn ProxyList() -> impl IntoView {
         <section class="settings-group" aria-labelledby="proxies-title">
             <h3 class="group-title" id="proxies-title">{move || t(Key::Proxies)}</h3>
             <p class="page-note">{move || t(Key::ProxiesNote)}</p>
+            <SecretStoreNote/>
             <ul class="card-list" id=LIST_ID>
                 <For each=move || ids.get() key=|id| *id let:id>
                     <ProxyRow

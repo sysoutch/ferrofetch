@@ -9,6 +9,7 @@ use ferrofetch_shared::{
 
 use super::actor::Actor;
 use super::grabber::checker_for;
+use super::secrets_watch::PROBE_KEY;
 use crate::error::EngineError;
 use crate::storage::{proxy_key, remove_login, save_settings, set_login};
 
@@ -169,6 +170,36 @@ impl Actor {
             ))),
             (Err(e), _) => Err(EngineError(format!("The proxy password could not be changed: {e}"))),
         }
+    }
+
+    /// Reads the password store once, off the engine task, so its state is known before
+    /// anything needs a password. The store the engine holds reports by itself
+    /// (`WatchedSecrets`); nothing is done with the answer here.
+    pub(super) fn probe_secret_store(&self) {
+        let secrets = self.secrets.clone();
+        self.spawn(async move {
+            let _ = tokio::task::spawn_blocking(move || secrets.read(PROBE_KEY)).await;
+        });
+    }
+
+    /// The password store stopped answering, or answers again. Told once per change:
+    /// a warning when it goes (kept in the snapshot while it lasts, for the settings
+    /// pages and a window opened later), and the plain fact both ways.
+    pub(super) fn on_secret_store(&mut self, problem: Option<String>) {
+        let available = problem.is_none();
+        if available == self.secret_store_problem.is_none() {
+            return;
+        }
+        self.secret_store_problem = problem.map(|e| {
+            format!(
+                "Your system's password store cannot be reached, so saved logins and proxy passwords \
+                 are not used and new ones cannot be saved: {e}"
+            )
+        });
+        if let Some(text) = self.secret_store_problem.clone() {
+            self.emit(EngineEvent::Notice(Notice::Warning { text }));
+        }
+        self.emit(EngineEvent::SecretStoreChanged { available });
     }
 
     /// Writes the settings file; a failure is a warning. Returns whether it was written.

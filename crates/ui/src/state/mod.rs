@@ -54,6 +54,9 @@ pub struct Stores {
     /// What the shell says about itself (version, data folder, path style); `None`
     /// until it has answered.
     pub app_info: RwSignal<Option<AppInfo>>,
+    /// Whether the system's password store answers (`Snapshot::secret_store_available`);
+    /// the pages that save passwords say so when it does not.
+    pub secret_store_available: RwSignal<bool>,
 }
 
 thread_local! {
@@ -78,6 +81,7 @@ pub fn init() -> Stores {
         load: RwSignal::new(LoadState::Loading),
         countdown: RwSignal::new(None),
         app_info: RwSignal::new(None),
+        secret_store_available: RwSignal::new(true),
     };
     STORES.with(|cell| cell.set(Some(stores)));
     stores.totals.start_idle_sampler();

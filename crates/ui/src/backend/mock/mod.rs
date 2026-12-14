@@ -15,6 +15,8 @@
 //! - `__ferrofetchMock.failNextSnapshot()` makes the next `snapshot` fail once;
 //! - `__ferrofetchMock.failNextSecret()` makes the next login or proxy password change
 //!   fail once, as a credential store that refuses it (also a deletion after a save);
+//! - `__ferrofetchMock.secretStore(false)` reports the password store as unreachable
+//!   (the note on the Logins and Connections pages), `secretStore(true)` as back;
 //! - `__ferrofetchMock.failNextSave()` makes the next `update_settings` fail;
 //!   `__ferrofetchMock.refuseNextSaves(n)` refuses the next `n` as stale;
 //!   `__ferrofetchMock.holdNextSave(ms)` answers the next one only after `ms`;
@@ -330,6 +332,16 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
         &triggers,
         "failNextSecret",
         Closure::new(move |_: JsValue| i.model.borrow_mut().fail_next_secret = true),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "secretStore",
+        Closure::new(move |available: JsValue| {
+            let available = available.as_bool().unwrap_or(true);
+            i.model.borrow_mut().secret_store_available = available;
+            i.emit(vec![EngineEvent::SecretStoreChanged { available }]);
+        }),
     );
     let i = Rc::clone(inner);
     add_trigger(

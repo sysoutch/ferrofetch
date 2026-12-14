@@ -106,6 +106,9 @@ pub enum EngineEvent {
     Prompt(UserPrompt),
     PromptClosed(u64),
     Notice(Notice),
+    /// The system's password store became unreachable, or reachable again (see
+    /// `Snapshot::secret_store_available`).
+    SecretStoreChanged { available: bool },
 }
 
 /// Full state sent once when the front end connects.
@@ -124,6 +127,16 @@ pub struct Snapshot {
     /// their `Prompt` event, and drops any it holds that are no longer open.
     #[serde(default)]
     pub prompts: Vec<UserPrompt>,
+    /// Whether the system's password store answered when the engine last read from it.
+    /// `false`: saved logins and proxy passwords are not used and none can be saved; the
+    /// settings pages say so.
+    #[serde(default = "available")]
+    pub secret_store_available: bool,
+}
+
+/// A snapshot from before the field existed says nothing against the store.
+fn available() -> bool {
+    true
 }
 
 #[cfg(test)]

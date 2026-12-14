@@ -130,14 +130,14 @@ async fn proxy_passwords_go_to_the_secret_store_only() {
     engine.shutdown().await;
 }
 
-/// A credential store that refuses every write and delete, as a locked or broken Windows
-/// Credential Manager does.
+/// A credential store that refuses everything, as a locked or broken password store
+/// does: reads fail too, which is not the same as "nothing stored".
 #[derive(Default)]
 struct BrokenSecrets;
 
 impl SecretStore for BrokenSecrets {
-    fn get(&self, _key: &str) -> Option<String> {
-        None
+    fn read(&self, key: &str) -> ferrofetch_core::storage::Result<Option<String>> {
+        Err(StorageError::Secret(format!("entry \"{key}\": access denied")))
     }
     fn set(&self, key: &str, _password: &str) -> ferrofetch_core::storage::Result<()> {
         Err(StorageError::Secret(format!("entry \"{key}\": access denied")))
@@ -169,7 +169,14 @@ async fn a_failing_credential_store_is_an_error_for_the_caller() {
     assert!(engine.remove_login("files.example".into()).await.is_err());
 
     // Nothing changed, so nothing was counted.
-    assert_eq!(engine.snapshot().await.settings, before);
+    let snap = engine.snapshot().await;
+    assert_eq!(snap.settings, before);
+    // And the engine has found out by itself that the store does not answer: said in
+    // the snapshot (for the settings pages) with one warning line.
+    assert!(!snap.secret_store_available);
+    let about_store: Vec<&String> = snap.warnings.iter().filter(|w| w.contains("password store")).collect();
+    assert_eq!(about_store.len(), 1, "{:?}", snap.warnings);
+    assert!(!about_store[0].contains("pw-never-shown"));
     engine.shutdown().await;
 }
 
@@ -275,8 +282,8 @@ async fn a_refused_update_deletes_nothing() {
 struct NoDeletes(MemorySecrets);
 
 impl SecretStore for NoDeletes {
-    fn get(&self, key: &str) -> Option<String> {
-        self.0.get(key)
+    fn read(&self, key: &str) -> ferrofetch_core::storage::Result<Option<String>> {
+        self.0.read(key)
     }
     fn set(&self, key: &str, password: &str) -> ferrofetch_core::storage::Result<()> {
         self.0.set(key, password)

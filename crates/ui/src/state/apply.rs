@@ -20,6 +20,7 @@ pub fn apply(event: EngineEvent) {
         EngineEvent::Prompt(prompt) => prompt_opened(prompt),
         EngineEvent::PromptClosed(id) => prompt_closed(id),
         EngineEvent::Notice(notice) => notice_received(notice),
+        EngineEvent::SecretStoreChanged { available } => stores().secret_store_available.set(available),
     }
 }
 
@@ -31,6 +32,7 @@ pub fn snapshot(snapshot: Snapshot) {
     settings_changed(snapshot.settings);
     s.notices.startup_warnings_reported(&snapshot.warnings);
     s.prompts.replace(snapshot.prompts);
+    s.secret_store_available.set(snapshot.secret_store_available);
     s.totals.recompute(&s.lists, true);
 }
 

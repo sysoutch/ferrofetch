@@ -145,7 +145,9 @@ fn proxy_client(
     let host = entry.host.trim();
     let mut url = url::Url::parse(&format!("{scheme}://{host}:{}", entry.port)).ok()?;
     let login = entry.username.as_deref().filter(|u| !u.is_empty()).map(|user| {
-        (user, secrets.get(&proxy_key(host, entry.port)).unwrap_or_default())
+        // An unreachable store reads as no password here; the proxy then refuses the
+        // login, and the store the engine reads through has told the user why.
+        (user, secrets.read(&proxy_key(host, entry.port)).ok().flatten().unwrap_or_default())
     });
     // SOCKS takes its login from the proxy URL; HTTP proxies from a header.
     if let (ProxyKind::Socks5, Some((user, password))) = (entry.kind, &login) {

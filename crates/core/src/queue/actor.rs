@@ -154,6 +154,8 @@ pub(crate) struct Actor {
     tasks: Arc<Mutex<JoinSet<()>>>,
     pub(super) me: WeakUnboundedSender<Msg>,
     pub(super) warnings: Vec<String>,
+    /// Why the password store cannot be reached, while it cannot.
+    pub(super) secret_store_problem: Option<String>,
 }
 
 /// What the loop does after a message.
@@ -206,6 +208,7 @@ impl Actor {
             tasks: parts.tasks,
             me: parts.me,
             warnings: parts.warnings,
+            secret_store_problem: None,
         };
         actor.apply_speed_limit();
         actor.resolve_stored_folders();
@@ -218,6 +221,7 @@ impl Actor {
         let mut progress = ticker(PROGRESS_INTERVAL_MS);
         let mut flush = ticker(STORE_FLUSH_MS);
         let mut countdown = ticker(COUNTDOWN_INTERVAL_MS);
+        self.probe_secret_store();
         self.recheck_unknown();
         loop {
             let flow = tokio::select! {
@@ -288,6 +292,7 @@ impl Actor {
             Internal::Relocated { job, result } => self.on_relocated(job, result),
             Internal::Checked(reports) => self.on_checked(reports),
             Internal::Warned(text) => self.emit(EngineEvent::Notice(Notice::Warning { text })),
+            Internal::SecretStore { problem } => self.on_secret_store(problem),
             Internal::Scanned { link, gen, found } => self.on_scanned(link, gen, found),
             Internal::ChecksumFile { link, token, text } => self.on_checksum_file(link, token, text),
             Internal::Verified { link, token, outcome } => self.on_verified(link, token, outcome),
@@ -558,12 +563,14 @@ impl Actor {
         if let Some(e) = self.persist.last_error() {
             warnings.push(e);
         }
+        warnings.extend(self.secret_store_problem.clone());
         Snapshot {
             packages,
             links,
             run_state: self.run_state,
             settings: (*self.settings).clone(),
             warnings,
+            secret_store_available: self.secret_store_problem.is_none(),
             // Only questions still waiting on an answer; the map is in id order.
             prompts: self
                 .asked

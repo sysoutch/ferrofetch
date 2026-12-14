@@ -8,7 +8,7 @@ use std::sync::Arc;
 use ferrofetch_shared::LoginHost;
 use leptos::prelude::*;
 
-use super::Page;
+use super::{Page, SecretStoreNote};
 use crate::backend;
 use crate::components::dialogs::confirm::{ConfirmDialog, ConfirmRequest};
 use crate::components::form::editable;
@@ -51,6 +51,7 @@ pub fn LoginsPage() -> impl IntoView {
 
     view! {
         <Page page=SettingsPage::Logins note=Some(Key::LoginsNote)>
+            <SecretStoreNote/>
             <ul class="card-list">
                 <For each=move || logins.get() key=|login| (login.host.clone(), login.username.clone()) let:login>
                     <LoginRow login=login confirm=confirm/>

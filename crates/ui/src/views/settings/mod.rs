@@ -150,3 +150,15 @@ fn Page(
         </section>
     }
 }
+
+/// Shown on the pages that save passwords while the system's password store cannot be
+/// reached: nothing typed there can be kept, and saved passwords are not used.
+#[component]
+fn SecretStoreNote() -> impl IntoView {
+    let available = stores().secret_store_available;
+    view! {
+        <Show when=move || !available.get()>
+            <p class="row-warning" role="status">{move || t(Key::SecretStoreUnavailable)}</p>
+        </Show>
+    }
+}
