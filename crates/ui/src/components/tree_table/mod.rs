@@ -25,7 +25,7 @@ use ferrofetch_shared::view::rows::{flatten, link_matches, matches_search, shown
 use ferrofetch_shared::view::selection::{ListAction, SelectionModel};
 use ferrofetch_shared::view::sort::Column;
 use ferrofetch_shared::view::window::visible_window;
-use ferrofetch_shared::{LinkId, ListKind, PackageId, PackageInfo, Selection};
+use ferrofetch_shared::{LinkId, LinkInfo, ListKind, PackageId, PackageInfo, Selection};
 use leptos::ev;
 use leptos::html;
 use leptos::prelude::*;
@@ -189,6 +189,13 @@ impl TableState {
                 })
             })?
         })
+    }
+
+    /// Whether the table shows link `l` of package `p`, as the search stands now (read
+    /// once, for an action about to be sent).
+    pub fn shown_test(&self) -> impl Fn(&LinkInfo, &PackageInfo) -> bool {
+        let needle = stores().prefs.search.get_untracked();
+        move |l, p| matches_search(l, p, &needle)
     }
 
     /// The row the keyboard is on, if any.
