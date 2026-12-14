@@ -11,7 +11,10 @@ use ferrofetch_core::packaging::{
     apply_packagizer, expand_placeholders, is_filtered, matches, package_name_for, LocalDate,
     Placeholders,
 };
-use ferrofetch_core::plugins::Registry;
+use ferrofetch_core::plugins::{
+    CheckResult, DownloadTarget, HostPlugin, HostRules, PluginContext, PluginError, Registry,
+    Resolved,
+};
 use ferrofetch_core::storage::{ChangeSet, MemorySecrets, Store};
 use ferrofetch_shared::{
     AddLinksRequest, Availability, EngineEvent, ExtractState, FilterRule, LinkId, LinkInfo,
@@ -22,6 +25,7 @@ use ferrofetch_testserver::{pattern_bytes, Behaviour, TestServer};
 use tempfile::TempDir;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::broadcast::Receiver;
+use url::Url;
 
 // ---------------------------------------------------------------- pure rules
 
@@ -290,7 +294,7 @@ fn package<'a>(snap: &'a Snapshot, list: ListKind, name: &str) -> &'a PackageInf
     packages(snap, list).into_iter().find(|p| p.name == name).unwrap_or_else(|| panic!("no package {name} in {list:?}"))
 }
 
-fn link<'a>(snap: &'a Snapshot, id: LinkId) -> &'a LinkInfo {
+fn link(snap: &Snapshot, id: LinkId) -> &LinkInfo {
     snap.links.iter().find(|l| l.id == id).expect("link in snapshot")
 }
 
@@ -346,6 +350,10 @@ async fn pasted_links_land_in_grabber_checked_and_grouped() {
     assert_eq!((l.availability, l.size), (Availability::Online, Some(4_321)));
     // A check never downloads.
     assert_eq!(h.server.hits("/debian-13.iso"), 0);
+    // Text without any link is refused, and changes nothing.
+    let err = h.engine.add_links(request("nothing to see, mailto:x@example.org")).await.unwrap_err();
+    assert!(err.to_string().contains("No links"), "{err}");
+    assert_eq!(h.engine.snapshot().await.links.len(), 4);
 }
 
 #[tokio::test]
@@ -899,4 +907,171 @@ async fn a_download_running_when_its_checksum_arrives_is_verified_at_its_end() {
     assert_eq!(good_link.checksum.as_ref().unwrap().hex, crc_hex(&good));
     assert!(is_checksum_failure(&named(&snap, "bad.bin").state), "{seen:?}");
     assert_eq!(std::fs::read(h.folder().join("bad.bin")).unwrap(), bad, "the file is left on disk");
+}
+
+// ---------------------------------------------------------------- a huge paste
+
+/// Answers every check at once, without a network: only the engine's own cost is left.
+struct Instant;
+
+const INSTANT_HOST: &str = "instant.test";
+
+#[async_trait::async_trait]
+impl HostPlugin for Instant {
+    fn id(&self) -> &'static str {
+        "instant"
+    }
+    fn handles(&self, url: &Url) -> bool {
+        url.host_str() == Some(INSTANT_HOST)
+    }
+    fn rules(&self, _host: &str) -> HostRules {
+        HostRules::default()
+    }
+    async fn crawl(&self, _cx: &PluginContext, _url: &Url) -> Result<Vec<Url>, PluginError> {
+        Ok(Vec::new())
+    }
+    async fn check(&self, _cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError> {
+        let name = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or_default().to_string();
+        Ok(CheckResult { name, size: Some(1), availability: Availability::Online, resumable: Some(true), checksum: None })
+    }
+    async fn resolve(&self, _cx: &PluginContext, url: &Url, _answer: Option<String>) -> Result<Resolved, PluginError> {
+        Ok(Resolved::Ready(DownloadTarget { url: url.clone(), headers: Vec::new(), cookies: Vec::new() }))
+    }
+}
+
+#[tokio::test]
+async fn a_huge_paste_reaches_the_list_in_a_few_batches() {
+    const LINKS: usize = 10_000;
+    let mut h = harness_with(Registry::with(vec![Arc::new(Instant)])).await;
+    h.settings(|s| s.grabber.check_parallel = 16).await;
+    // Every file its own package by name, the costliest grouping.
+    let text: String = (0..LINKS).map(|i| format!("https://{INSTANT_HOST}/file-{i}.bin\n")).collect();
+    let mut rx = h.engine.subscribe();
+    h.engine.add_links(request(&text)).await.unwrap();
+    let mut link_events = 0;
+    let mut checked = std::collections::HashSet::new();
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while checked.len() < LINKS {
+            match rx.recv().await {
+                Ok(EngineEvent::LinksUpserted(links)) => {
+                    link_events += 1;
+                    checked.extend(links.iter().filter(|l| l.availability == Availability::Online).map(|l| l.id));
+                }
+                Ok(_) => {}
+                Err(e) => panic!("the event stream could not keep up: {e:?}"),
+            }
+        }
+    })
+    .await
+    .expect("all checked");
+    // One event for the paste, then one per batch of reports, not one per link.
+    assert!(link_events < LINKS / 20, "{link_events} link events for {LINKS} links");
+    let snap = h.engine.snapshot().await;
+    assert_eq!(snap.links.len(), LINKS);
+    assert_eq!(packages(&snap, ListKind::Grabber).len(), LINKS);
+    assert!(snap.links.iter().all(|l| l.state == LinkState::Queued));
+    // Pasting it all again adds nothing.
+    h.engine.add_links(request(&text)).await.unwrap();
+    assert_eq!(h.engine.snapshot().await.links.len(), LINKS);
+    let _ = &mut h.rx;
+}
+
+// ---------------------------------------------------------------- changes while checking
+
+/// Checks of `/wait/...` links wait until the test lets one through; others answer at
+/// once. Every check finds the link online.
+struct Gate {
+    open: tokio::sync::Semaphore,
+}
+
+const GATE_HOST: &str = "gate.test";
+
+#[async_trait::async_trait]
+impl HostPlugin for Gate {
+    fn id(&self) -> &'static str {
+        "gate"
+    }
+    fn handles(&self, url: &Url) -> bool {
+        url.host_str() == Some(GATE_HOST)
+    }
+    fn rules(&self, _host: &str) -> HostRules {
+        HostRules::default()
+    }
+    async fn crawl(&self, _cx: &PluginContext, _url: &Url) -> Result<Vec<Url>, PluginError> {
+        Ok(Vec::new())
+    }
+    async fn check(&self, cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError> {
+        if url.path().starts_with("/wait/") {
+            self.open.acquire().await.expect("gate").forget();
+        }
+        Instant.check(cx, url).await
+    }
+    async fn resolve(&self, cx: &PluginContext, url: &Url, answer: Option<String>) -> Result<Resolved, PluginError> {
+        Instant.resolve(cx, url, answer).await
+    }
+}
+
+async fn gated() -> (Harness, Arc<Gate>) {
+    let gate = Arc::new(Gate { open: tokio::sync::Semaphore::new(0) });
+    let h = harness_with(Registry::with(vec![gate.clone()])).await;
+    (h, gate)
+}
+
+#[tokio::test]
+async fn a_link_moved_while_checked_stays_where_the_user_put_it() {
+    let (mut h, gate) = gated().await;
+    h.add_as("target", &[&format!("https://{GATE_HOST}/now/t.bin")]).await;
+    h.checked(1).await;
+    h.add(&format!("https://{GATE_HOST}/wait/w.bin")).await;
+    let snap = h.engine.snapshot().await;
+    let (w, target) = (named(&snap, "w.bin").id, package(&snap, ListKind::Grabber, "target").id);
+    assert_eq!(link(&snap, w).state, LinkState::Checking);
+    let into = ferrofetch_shared::MoveTarget::IntoPackage { package: target, index: 1 };
+    h.engine.move_items(Selection { packages: vec![], links: vec![w] }, into).await;
+    gate.open.add_permits(1);
+    let snap = h.checked(2).await;
+    assert_eq!(link(&snap, w).package_id, target);
+    assert_eq!(names(&snap, package(&snap, ListKind::Grabber, "target")), ["t.bin", "w.bin"]);
+    assert_eq!(packages(&snap, ListKind::Grabber).len(), 1, "{:?}", describe(&snap));
+}
+
+#[tokio::test]
+async fn a_check_ending_for_a_removed_link_changes_nothing() {
+    let (mut h, gate) = gated().await;
+    // Auto start shows when the paste's last check was handled: the engine then confirms
+    // what it can and starts.
+    let text = format!("https://{GATE_HOST}/now/x.bin https://{GATE_HOST}/wait/w.bin");
+    let req = AddLinksRequest { auto_start: true, ..request(&text) };
+    h.engine.add_links(req).await.unwrap();
+    let snap = h.engine.snapshot().await;
+    let w = named(&snap, "w.bin").id;
+    h.engine.remove(Selection { packages: vec![], links: vec![w] }, ferrofetch_shared::RemoveMode::ListOnly).await;
+    assert_eq!(h.engine.snapshot().await.links.len(), 1);
+    let mut rx = h.engine.subscribe();
+    gate.open.add_permits(1);
+    tokio::time::timeout(WAIT, async {
+        while !matches!(rx.recv().await, Ok(EngineEvent::RunStateChanged(RunState::Running))) {}
+    })
+    .await
+    .expect("the check to be handled");
+    let snap = h.engine.snapshot().await;
+    assert_eq!(snap.links.len(), 1, "{:?}", describe(&snap));
+    assert_eq!(in_list(&snap, ListKind::Downloads), ["x.bin"]);
+    let _ = &mut h.rx;
+}
+
+#[tokio::test]
+async fn a_shutdown_during_a_check_leaves_the_link_to_be_checked_at_open() {
+    let (h, _gate) = gated().await;
+    let url = format!("https://{GATE_HOST}/wait/w.bin");
+    h.add(&url).await;
+    h.engine.shutdown().await;
+    // Opened again, with a plugin that answers: the link is checked, not left checking.
+    let gate = Arc::new(Gate { open: tokio::sync::Semaphore::new(1) });
+    let engine = Engine::open(config(h.data.path(), Registry::with(vec![gate]))).await.unwrap();
+    let mut rx = engine.subscribe();
+    let snap = until_on(&engine, &mut rx, "checked", |s| s.links.iter().all(|l| l.availability == Availability::Online)).await;
+    assert_eq!(snap.links.len(), 1);
+    assert_eq!((snap.links[0].url.as_str(), &snap.links[0].state), (url.as_str(), &LinkState::Queued));
+    engine.shutdown().await;
 }

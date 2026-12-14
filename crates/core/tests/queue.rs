@@ -1237,7 +1237,7 @@ async fn links_sharing_a_target_never_run_together() {
     // The grabber keeps one link per URL and unique names within a package, so the
     // second is the same file by another URL (the query is not part of the server's
     // path), in another package saved to the same folder.
-    let (_, first) = h.add("twice", &[url.clone()]).await;
+    let (_, first) = h.add("twice", std::slice::from_ref(&url)).await;
     let (_, second) = h.add("twice again", &[format!("{url}?again")]).await;
     let l = [first[0].clone(), second[0].clone()];
     let mut rx = h.engine.subscribe();

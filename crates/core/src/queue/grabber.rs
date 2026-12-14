@@ -57,6 +57,9 @@ pub(super) struct GrabberState {
     pub checker: Arc<Checker>,
     pending: HashMap<LinkId, Pending>,
     intakes: HashMap<u64, OpenIntake>,
+    /// The package each new link was first put in. Its check then regroups it only if
+    /// it is still there: a link the user moved meanwhile stays where they put it.
+    placed: HashMap<LinkId, PackageId>,
     next_gen: u64,
     next_intake: u64,
 }
@@ -67,6 +70,7 @@ impl GrabberState {
             checker: Arc::new(checker_for(settings)),
             pending: HashMap::new(),
             intakes: HashMap::new(),
+            placed: HashMap::new(),
             next_gen: 0,
             next_intake: 0,
         }
@@ -116,6 +120,7 @@ impl GrabberState {
 
     /// Ends whatever runs for `link` without waiting for its report.
     pub fn cancel(&mut self, link: LinkId) {
+        self.placed.remove(&link);
         if let Some(Some(intake)) = self.pending.remove(&link).map(|p| p.intake) {
             self.finish_one(intake);
         }
@@ -182,7 +187,8 @@ impl Actor {
             let id = self.model.new_link_id();
             let supported = self.registry.find(&url).is_some();
             let link = grabber_link(id, &url, now, supported);
-            self.place_new(link, &intake, &mut grouper);
+            let package = self.place_new(link, &intake, &mut grouper);
+            self.grabber.placed.insert(id, package);
             if supported {
                 let gen = self.grabber.begin(id, Some(paste));
                 checks.push((id, gen, url));
@@ -193,7 +199,8 @@ impl Actor {
         // Nothing to wait for: an unsupported link is as checked as it will get.
         let mut auto_add = Vec::new();
         for id in unsupported {
-            self.finish_link(id, Some(paste), &mut grouper, &mut auto_add);
+            let placed = self.grabber.placed.remove(&id);
+            self.finish_link(id, Some(paste), placed, &mut grouper, &mut auto_add);
         }
         self.spawn_checks(checks);
         // Unsupported links are never auto added; the list stays empty.
@@ -212,7 +219,7 @@ impl Actor {
     }
 
     /// A new link's first place: its package as far as the URL tells.
-    fn place_new(&mut self, link: LinkInfo, intake: &Intake, grouper: &mut Grouper) {
+    fn place_new(&mut self, link: LinkInfo, intake: &Intake, grouper: &mut Grouper) -> PackageId {
         let source = intake.source.clone().unwrap_or_else(|| link.url.clone());
         let placement = place(&link, &source, &intake.overrides, &self.settings, intake.date);
         let package = self.target_package(intake.home, &placement, grouper);
@@ -224,6 +231,7 @@ impl Actor {
         }
         self.touch_link(id);
         self.touch_package(package);
+        package
     }
 
     /// `home` if it is still a Grabber package, else the Grabber package of the same name
@@ -262,9 +270,10 @@ impl Actor {
         let mut auto_add = Vec::new();
         for report in reports {
             let Some(paste) = self.grabber.take_report(report.link, report.gen) else { continue };
+            let placed = self.grabber.placed.remove(&report.link);
             if self.model.link(report.link).is_some() {
                 self.apply_check(report.link, report.result, &mut grouper);
-                self.finish_link(report.link, paste, &mut grouper, &mut auto_add);
+                self.finish_link(report.link, paste, placed, &mut grouper, &mut auto_add);
             }
             if let Some(paste) = paste {
                 self.grabber.finish_one(paste);
@@ -311,8 +320,16 @@ impl Actor {
     }
 
     /// After its check: filter rules drop the link; a new link then gets its packagizer
-    /// settings and package; with auto add on it is queued to move to Downloads.
-    fn finish_link(&mut self, id: LinkId, paste: Option<u64>, grouper: &mut Grouper, auto_add: &mut Vec<LinkId>) {
+    /// settings and package (unless the user moved it from `placed` meanwhile); with auto
+    /// add on it is queued to move to Downloads.
+    fn finish_link(
+        &mut self,
+        id: LinkId,
+        paste: Option<u64>,
+        placed: Option<PackageId>,
+        grouper: &mut Grouper,
+        auto_add: &mut Vec<LinkId>,
+    ) {
         let Some(link) = self.model.link(id) else { return };
         // Confirmed or moved meanwhile: the list's own rules apply there.
         if !self.model.package(link.package_id).is_some_and(|p| p.list == ListKind::Grabber) {
@@ -324,7 +341,8 @@ impl Actor {
             self.drop_grabber_link(id, grouper);
             return;
         }
-        if let Some(intake) = intake {
+        let moved_by_user = placed.is_some_and(|p| p != link.package_id);
+        if let Some(intake) = intake.filter(|_| !moved_by_user) {
             let placement = place(link, &source, &intake.overrides, &self.settings, intake.date);
             let target = self.target_package(intake.home, &placement, grouper);
             self.move_within_grabber(id, target, grouper);

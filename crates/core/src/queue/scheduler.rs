@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use ferrofetch_shared::{LinkId, LinkInfo, LinkState, ListKind, Priority};
+use ferrofetch_shared::{LinkId, LinkInfo, LinkState, ListKind, PackageId, Priority};
 
 use super::Model;
 use crate::transfer::is_checksum_file;
@@ -47,14 +47,17 @@ pub(crate) type HostCap<'a> = dyn Fn(&LinkInfo) -> Option<usize> + 'a;
 /// the lower of `limits.max_per_host` and its own limit from `host_cap`. A link that
 /// cannot start is passed over, not waited for.
 pub(crate) fn pick(model: &Model, busy: Busy<'_>, limits: Limits, host_cap: &HostCap<'_>) -> Vec<LinkId> {
+    // Looked up once: asking the model for each link's package position would cost a
+    // pass over the list per link.
+    let places: HashMap<PackageId, usize> =
+        model.list(ListKind::Downloads).iter().enumerate().map(|(i, p)| (*p, i)).collect();
     let mut candidates: Vec<(Priority, usize, bool, &LinkInfo)> = model
         .links_in(ListKind::Downloads)
         .filter(|l| l.enabled && l.state == LinkState::Queued && !(busy.blocked)(l.id))
         .map(|l| {
-            let package = model.package(l.package_id);
-            let priority = l.priority.max(package.map_or(Priority::Default, |p| p.priority));
-            let place = package.and_then(|p| model.position(p.id)).unwrap_or(usize::MAX);
-            (priority, place, is_checksum_file(&l.name), l)
+            let package = model.package(l.package_id).map_or(Priority::Default, |p| p.priority);
+            let place = places.get(&l.package_id).copied().unwrap_or(usize::MAX);
+            (l.priority.max(package), place, is_checksum_file(&l.name), l)
         })
         .collect();
     // Stable: equal keys keep list order. Within a package and priority, its checksum
@@ -217,6 +220,35 @@ mod tests {
         assert_eq!(ids(pick(&model, busy(), Limits::new(9, 1), &generous)), [1, 3]);
         let zero = |_: &LinkInfo| Some(0);
         assert_eq!(ids(pick(&model, busy(), Limits::new(9, 2), &zero)), [1, 3]);
+    }
+
+    #[test]
+    fn checksum_files_go_first_within_their_package_and_priority() {
+        let named = |id: u64, package: u64, name: &str, priority: Priority| LinkInfo {
+            name: name.into(),
+            ..link(id, package, "a", priority)
+        };
+        let model = Model::new(
+            vec![package(1, &[1, 2, 3], Priority::Default), package(2, &[4, 5], Priority::Default)],
+            vec![
+                named(1, 1, "a.bin", Priority::Default),
+                named(2, 1, "b.bin", Priority::Default),
+                named(3, 1, "x.SFV", Priority::Default),
+                named(4, 2, "c.bin", Priority::Default),
+                named(5, 2, "y.md5", Priority::Default),
+            ],
+            (3, 6),
+        );
+        let none = HashMap::new();
+        let free = |_| false;
+        let no_files = HashSet::new();
+        let busy = || Busy { total: 0, per_host: &none, blocked: &free, targets: &no_files };
+        assert_eq!(ids(pick(&model, busy(), Limits::new(9, 9), &no_cap)), [3, 1, 2, 5, 4]);
+        // Priority still comes first: a higher link of the package goes before its
+        // checksum file, and package order still holds between packages.
+        let mut model = model;
+        model.link_mut(LinkId(2)).unwrap().priority = Priority::Highest;
+        assert_eq!(ids(pick(&model, busy(), Limits::new(9, 9), &no_cap)), [2, 3, 1, 5, 4]);
     }
 
     #[test]
