@@ -146,6 +146,23 @@ impl SelectionModel {
         *self != before
     }
 
+    /// Puts the cursor on the first row when it has none, without selecting it, so the
+    /// table always has a row to Tab into. Returns whether anything changed.
+    pub fn ensure_cursor(&mut self, rows: &[RowRef]) -> bool {
+        match rows.first() {
+            Some(&first) if self.cursor.is_none() => {
+                self.set_cursor(first, 0);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The cursor's row index in `rows`, if it is there.
+    pub fn cursor_index(&self, rows: &[RowRef]) -> Option<usize> {
+        self.cursor_position(rows)
+    }
+
     /// What the engine is asked to act on: selected packages, and selected links whose
     /// package is not selected (a selected package stands for all its links).
     pub fn to_selection(&self) -> Selection {
@@ -380,6 +397,17 @@ mod tests {
         assert!(s.retain(&[]));
         assert!(s.is_empty());
         assert_eq!(s.cursor(), None);
+    }
+
+    #[test]
+    fn a_cursor_is_always_there_to_tab_into() {
+        let rows = rows();
+        let mut s = SelectionModel::new();
+        assert!(s.ensure_cursor(&rows));
+        assert_eq!((s.cursor(), s.is_empty()), (Some(p(1)), true));
+        assert_eq!(s.cursor_index(&rows), Some(0));
+        assert!(!s.ensure_cursor(&rows));
+        assert!(!SelectionModel::new().ensure_cursor(&[]));
     }
 
     #[test]

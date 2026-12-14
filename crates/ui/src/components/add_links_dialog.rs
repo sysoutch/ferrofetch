@@ -1,6 +1,6 @@
 //! A plain stand-in for the add-links dialog: paste text, send it to the Link Grabber.
 //! A later task replaces it with the full dialog; the toolbar only sets
-//! `prefs.add_links_open`.
+//! `prefs.add_links_open` (and `prefs.add_links_text` to start with a paste).
 
 use ferrofetch_shared::{AddLinksRequest, Priority};
 use leptos::prelude::*;
@@ -18,7 +18,7 @@ const TEXT_ID: &str = "add-links-text";
 pub fn AddLinksDialog() -> impl IntoView {
     let prefs = stores().prefs;
     let open = prefs.add_links_open;
-    let text = RwSignal::new(String::new());
+    let text = prefs.add_links_text;
     let busy = RwSignal::new(false);
     let close = Callback::new(move |_| open.set(false));
 

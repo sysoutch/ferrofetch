@@ -10,6 +10,9 @@
 //!   event), `__ferrofetchMock.forgetPrompts()` withdraws every question without
 //!   `PromptClosed`; `__ferrofetchMock.resync()` then plays the shell's resync;
 //! - `__ferrofetchMock.failNextSnapshot()` makes the next `snapshot` fail once;
+//! - `__ferrofetchMock.dump()` returns the mock's lists (both orders, each package's
+//!   name, priority, folder and links, each link's state, flags and name) and what was
+//!   last opened, to check from the console that a command changed the model;
 //! - `__ferrofetchMock.changeSettingsLater(ms)` changes the settings as the engine would
 //!   (a learned password, revision + 1) at once but reports it only after `ms`, so a
 //!   save made meanwhile is refused as stale and must be built again.
@@ -230,5 +233,12 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
     });
     let _ = js_sys::Reflect::set(&triggers, &"settingsStats".into(), stats.as_ref());
     stats.forget();
+    let i = Rc::clone(inner);
+    let dump = Closure::<dyn Fn() -> JsValue>::new(move || {
+        let text = i.model.borrow().dump().to_string();
+        js_sys::JSON::parse(&text).unwrap_or(JsValue::NULL)
+    });
+    let _ = js_sys::Reflect::set(&triggers, &"dump".into(), dump.as_ref());
+    dump.forget();
     let _ = js_sys::Reflect::set(&window, &DEBUG_GLOBAL.into(), &triggers);
 }

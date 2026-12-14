@@ -1,9 +1,11 @@
 //! The mock's lists and its answers to every command. Behaviour is simplified but
 //! follows the engine's events: whatever changes is announced the way the engine would.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::time::Duration;
 
+use ferrofetch_shared::view::sort::{self, Column};
 use ferrofetch_shared::{
     AddLinksRequest, AppInfo, Availability, EngineEvent, ExtractState, LinkId, LinkInfo, LinkPatch,
     LinkState, ListKind, LoginHost, MoveTarget, Notice, PackageId, PackageInfo, PackagePatch,
@@ -40,6 +42,10 @@ pub struct Model {
     pub rng: u64,
     /// Saves refused as based on an older revision, for the debug triggers.
     pub refused_saves: u32,
+    /// What `open_file` or `open_folder` was last asked to open (nothing opens here).
+    pub last_opened: Option<String>,
+    /// How the last `remove` was asked to treat files.
+    pub last_remove_mode: Option<RemoveMode>,
 }
 
 type Outcome = Result<(Value, Vec<EngineEvent>), String>;
@@ -78,22 +84,31 @@ impl Model {
                 self.edit_links(&ids, |l| l.availability = Availability::Online)
             }
             "remove" => {
-                let _mode: RemoveMode = arg(args, "mode")?;
+                // The mock has no files; it only remembers which way it was asked.
+                self.last_remove_mode = Some(arg(args, "mode")?);
                 self.remove(arg(args, "sel")?)
             }
             "set_enabled" => {
+                // Like the engine: disabling a running link stops it and queues it again.
                 let enabled: bool = arg(args, "enabled")?;
                 let ids = self.selected_links(&arg(args, "sel")?);
-                self.edit_links(&ids, |l| l.enabled = enabled)
+                self.edit_links(&ids, |l| {
+                    l.enabled = enabled;
+                    if !enabled && l.state == LinkState::Downloading {
+                        l.state = LinkState::Queued;
+                        l.speed_bps = 0;
+                        l.eta_secs = None;
+                        l.connections = 0;
+                    }
+                })
             }
             "set_priority" => {
                 let p: Priority = arg(args, "p")?;
                 let sel: Selection = arg(args, "sel")?;
+                // Like the engine: a selected package gets the package priority (its
+                // links keep theirs); a selected link gets the link priority.
                 let mut events = self.edit_packages(&sel.packages, |pkg| pkg.priority = p);
-                events.extend(
-                    self.edit_links(&self.selected_links(&sel), |l| l.priority = p)?
-                        .1,
-                );
+                events.extend(self.edit_links(&sel.links, |l| l.priority = p)?.1);
                 done(events)
             }
             "move_items" => self.move_items(arg(args, "sel")?, arg(args, "to")?),
@@ -104,24 +119,31 @@ impl Model {
             ),
             "update_package" => {
                 let patch: PackagePatch = arg(args, "p")?;
+                if self.package_index(patch.id).is_none() {
+                    return done(Vec::new());
+                }
                 done(self.edit_packages(&[patch.id], |pkg| apply_package_patch(pkg, &patch)))
             }
-            "update_link" => {
-                let patch: LinkPatch = arg(args, "p")?;
-                self.edit_links(&[patch.id], |l| {
-                    if let Some(name) = &patch.name {
-                        l.name = name.clone();
-                    }
-                    if let Some(comment) = &patch.comment {
-                        l.comment = comment.clone();
-                    }
-                })
-            }
+            "update_link" => self.update_link(arg(args, "p")?),
             "merge_packages" => self.merge(arg(args, "sel")?, arg(args, "name")?),
             "split_to_new_package" => self.split(arg(args, "links")?, arg(args, "name")?),
             "extract_now" => {
+                // Like the engine: the selected packages and those of selected links,
+                // in the Downloads list only.
                 let sel: Selection = arg(args, "sel")?;
-                done(self.edit_packages(&sel.packages, |pkg| {
+                let mut ids = sel.packages.clone();
+                for id in &sel.links {
+                    if let Some(link) = self.links.get(id) {
+                        ids.push(link.package_id);
+                    }
+                }
+                let ids: Vec<PackageId> = self
+                    .packages
+                    .iter()
+                    .filter(|p| p.list == ListKind::Downloads && ids.contains(&p.id))
+                    .map(|p| p.id)
+                    .collect();
+                done(self.edit_packages(&ids, |pkg| {
                     pkg.extract_state = ExtractState::Extracting { percent: 0 };
                 }))
             }
@@ -141,26 +163,37 @@ impl Model {
                 done(self.set_run_state(target))
             }
             "force_start" => {
-                // Like the engine: the links start now, whatever the run state, which
-                // stays as it is. Finished links are left alone.
+                // Like the engine: links of the Downloads list start now, whatever the
+                // run state, which stays as it is. Finished and running links are left
+                // alone.
                 let ids: Vec<LinkId> = self
                     .selected_links(&arg(args, "sel")?)
                     .into_iter()
                     .filter(|id| {
-                        self.links
-                            .get(id)
-                            .is_some_and(|l| l.state != LinkState::Finished)
+                        self.links.get(id).is_some_and(|l| {
+                            !matches!(l.state, LinkState::Finished | LinkState::Downloading)
+                                && self.list_of(l) == Some(ListKind::Downloads)
+                        })
                     })
                     .collect();
                 self.edit_links(&ids, |l| l.state = LinkState::Downloading)
             }
             "stop_items" => {
                 let ids = self.selected_links(&arg(args, "sel")?);
+                // Like the engine: anything still on its way to an end state stops.
                 self.edit_links(&ids, |l| {
-                    if matches!(l.state, LinkState::Downloading | LinkState::Queued) {
+                    if matches!(
+                        l.state,
+                        LinkState::Queued
+                            | LinkState::Checking
+                            | LinkState::Downloading
+                            | LinkState::Waiting { .. }
+                            | LinkState::NeedsInput { .. }
+                    ) {
                         l.state = LinkState::Stopped;
                         l.speed_bps = 0;
                         l.eta_secs = None;
+                        l.connections = 0;
                     }
                 })
             }
@@ -171,15 +204,18 @@ impl Model {
                     l.bytes_loaded = 0;
                     l.speed_bps = 0;
                     l.eta_secs = None;
+                    l.connections = 0;
                     l.finished_at = None;
                 })
             }
             "retry" => {
+                // Like the engine: failed and skipped links are queued again; stopped
+                // ones wait for start or force start.
                 let ids = self.selected_links(&arg(args, "sel")?);
                 self.edit_links(&ids, |l| {
                     if matches!(
                         l.state,
-                        LinkState::Failed { .. } | LinkState::Stopped | LinkState::Skipped { .. }
+                        LinkState::Failed { .. } | LinkState::Skipped { .. }
                     ) {
                         l.state = LinkState::Queued;
                     }
@@ -227,11 +263,13 @@ impl Model {
                 Vec::new(),
             )),
             "open_folder" => {
-                let _: String = arg(args, "path")?;
+                let path: String = arg(args, "path")?;
+                self.last_opened = Some(path);
                 done(Vec::new())
             }
             "open_file" => {
-                let _: LinkId = arg(args, "link")?;
+                let id: LinkId = arg(args, "link")?;
+                self.last_opened = self.links.get(&id).map(|l| l.name.clone());
                 done(Vec::new())
             }
             "pick_folder" => Ok((
@@ -264,6 +302,38 @@ impl Model {
             warnings: self.warnings.clone(),
             prompts: self.prompts.clone(),
         }
+    }
+
+    /// The lists as JSON, for checking commands from the console.
+    pub fn dump(&self) -> Value {
+        let package = |p: &PackageInfo| {
+            serde_json::json!({
+                "id": p.id.0,
+                "name": p.name,
+                "list": if p.list == ListKind::Downloads { "downloads" } else { "grabber" },
+                "priority": format!("{:?}", p.priority),
+                "save_to": p.save_to,
+                "comment": p.comment,
+                "password": p.archive_password,
+                "auto_extract": p.auto_extract,
+                "extract": format!("{:?}", p.extract_state),
+                "links": p.links.iter().filter_map(|id| self.links.get(id)).map(|l| serde_json::json!({
+                    "id": l.id.0,
+                    "name": l.name,
+                    "state": format!("{:?}", l.state),
+                    "enabled": l.enabled,
+                    "priority": format!("{:?}", l.priority),
+                    "comment": l.comment,
+                    "loaded": l.bytes_loaded,
+                })).collect::<Vec<_>>(),
+            })
+        };
+        serde_json::json!({
+            "packages": self.packages.iter().map(package).collect::<Vec<_>>(),
+            "lastOpened": self.last_opened,
+            "lastRemoveMode": self.last_remove_mode.map(|m| format!("{m:?}")),
+            "runState": format!("{:?}", self.run_state),
+        })
     }
 
     /// One progress step: downloads advance, finish and make room for queued ones;
@@ -771,90 +841,233 @@ impl Model {
         done(events)
     }
 
+    /// Like the engine: packages move within their list, links within their package
+    /// (or into another with `IntoPackage`); several items keep their order; `Up` and
+    /// `Down` move each selected block one place; `Before` names a package.
     fn move_items(&mut self, sel: Selection, to: MoveTarget) -> Outcome {
         if let MoveTarget::IntoPackage { package, index } = to {
-            return self.move_links_into(sel.links, package, index);
+            let links = self.expand(&sel);
+            return self.move_links_into(links, package, index);
         }
-        let Some(first) = sel.packages.first().and_then(|id| self.package_index(*id)) else {
-            return done(Vec::new());
+        let step = match to {
+            MoveTarget::Top => Step::Top,
+            MoveTarget::Bottom => Step::Bottom,
+            MoveTarget::Up => Step::Up,
+            MoveTarget::Down => Step::Down,
+            MoveTarget::Before(anchor) => Step::Before(anchor),
+            MoveTarget::IntoPackage { .. } => return done(Vec::new()),
         };
-        let list = self.packages[first].list;
-        let (moving, mut rest): (Vec<PackageInfo>, Vec<PackageInfo>) = self
-            .packages
-            .drain(..)
-            .partition(|p| sel.packages.contains(&p.id));
-        // Positions count within the list, so the other list's packages are skipped.
-        let in_list: Vec<usize> = rest
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.list == list)
-            .map(|(i, _)| i)
-            .collect();
-        let at = match to {
-            MoveTarget::Top => in_list.first().copied().unwrap_or(0),
-            MoveTarget::Bottom => in_list.last().map(|i| i + 1).unwrap_or(rest.len()),
-            MoveTarget::Up => {
-                let before = in_list.iter().filter(|&&i| i < first).count();
-                in_list.get(before.saturating_sub(1)).copied().unwrap_or(0)
+        let mut events = Vec::new();
+        let chosen: HashSet<PackageId> = sel.packages.iter().copied().collect();
+        for list in [ListKind::Grabber, ListKind::Downloads] {
+            let current: Vec<PackageId> = self.list_order(list);
+            if !current.iter().any(|p| chosen.contains(p)) {
+                continue;
             }
-            MoveTarget::Down => {
-                let before = in_list.iter().filter(|&&i| i < first).count();
-                in_list.get(before).map(|i| i + 1).unwrap_or(rest.len())
+            let reordered = reorder(&current, &chosen, step);
+            if reordered != current {
+                self.set_list_order(list, &reordered);
+                events.push(self.order_event(list));
             }
-            MoveTarget::Before(target) => rest
-                .iter()
-                .position(|p| p.id == target)
-                .unwrap_or(rest.len()),
-            MoveTarget::IntoPackage { .. } => rest.len(),
+        }
+        if matches!(step, Step::Before(_)) {
+            return done(events);
+        }
+        let link_step = match step {
+            Step::Top => Step::Top,
+            Step::Bottom => Step::Bottom,
+            Step::Up => Step::Up,
+            Step::Down | Step::Before(_) => Step::Down,
         };
-        let tail = rest.split_off(at.min(rest.len()));
-        rest.extend(moving);
-        rest.extend(tail);
-        self.packages = rest;
-        done(vec![self.order_event(list)])
+        let links: HashSet<LinkId> = sel.links.iter().copied().collect();
+        let mut touched = Vec::new();
+        for pkg in &mut self.packages {
+            if !pkg.links.iter().any(|l| links.contains(l)) {
+                continue;
+            }
+            let reordered = reorder(&pkg.links, &links, link_step);
+            if reordered != pkg.links {
+                pkg.links = reordered;
+                touched.push(pkg.id);
+            }
+        }
+        if !touched.is_empty() {
+            events.push(self.packages_event(&touched));
+        }
+        done(events)
     }
 
+    /// The links of the selection in display order, whole packages included.
+    fn expand(&self, sel: &Selection) -> Vec<LinkId> {
+        self.packages
+            .iter()
+            .flat_map(|p| {
+                let whole = sel.packages.contains(&p.id);
+                p.links
+                    .iter()
+                    .copied()
+                    .filter(move |l| whole || sel.links.contains(l))
+            })
+            .collect()
+    }
+
+    fn list_order(&self, list: ListKind) -> Vec<PackageId> {
+        self.packages
+            .iter()
+            .filter(|p| p.list == list)
+            .map(|p| p.id)
+            .collect()
+    }
+
+    /// Puts `list`'s packages in `order`, leaving the other list's where they are.
+    fn set_list_order(&mut self, list: ListKind, order: &[PackageId]) {
+        let mut in_list: HashMap<PackageId, PackageInfo> = HashMap::new();
+        let mut slots = Vec::new();
+        let mut kept = Vec::new();
+        for (i, pkg) in self.packages.drain(..).enumerate() {
+            if pkg.list == list {
+                slots.push(i);
+                in_list.insert(pkg.id, pkg);
+                kept.push(None);
+            } else {
+                kept.push(Some(pkg));
+            }
+        }
+        let mut sorted = order.iter().filter_map(|id| in_list.remove(id));
+        self.packages = kept
+            .into_iter()
+            .map(|slot| slot.or_else(|| sorted.next()))
+            .collect::<Option<Vec<_>>>()
+            .unwrap_or_default();
+    }
+
+    /// Like the engine: `links` (in the order given) go into `target` at `index` among
+    /// the links that stay there; packages left empty are removed.
     fn move_links_into(&mut self, links: Vec<LinkId>, target: PackageId, index: usize) -> Outcome {
+        if self.package_index(target).is_none() || links.is_empty() {
+            return done(Vec::new());
+        }
+        let moving: HashSet<LinkId> = links.iter().copied().collect();
         let mut touched = vec![target];
         for pkg in &mut self.packages {
             let before = pkg.links.len();
-            pkg.links.retain(|id| !links.contains(id));
+            pkg.links.retain(|id| !moving.contains(id));
             if pkg.links.len() != before {
                 touched.push(pkg.id);
             }
         }
         if let Some(i) = self.package_index(target) {
             let at = index.min(self.packages[i].links.len());
-            let tail = self.packages[i].links.split_off(at);
-            self.packages[i].links.extend(links.iter().copied());
-            self.packages[i].links.extend(tail);
+            self.packages[i].links.splice(at..at, links.iter().copied());
         }
         for id in &links {
             if let Some(link) = self.links.get_mut(id) {
                 link.package_id = target;
             }
         }
-        let events = vec![self.packages_event(&touched), self.links_event(&links)];
+        let emptied: Vec<PackageId> = self
+            .packages
+            .iter()
+            .filter(|p| p.links.is_empty())
+            .map(|p| p.id)
+            .collect();
+        self.packages.retain(|p| !emptied.contains(&p.id));
+        touched.retain(|id| !emptied.contains(id));
+        touched.sort_unstable();
+        touched.dedup();
+        let mut events = vec![self.packages_event(&touched), self.links_event(&links)];
+        if !emptied.is_empty() {
+            events.push(EngineEvent::Removed {
+                packages: emptied,
+                links: Vec::new(),
+            });
+        }
         done(events)
     }
 
+    /// Like the engine: the packages by their roll-up, and the links inside each, with
+    /// the same keys (`ferrofetch_shared::view::sort`); an unknown column does nothing.
     fn sort_list(&mut self, list: ListKind, column: String, ascending: bool) -> Outcome {
-        let (mut sorted, rest): (Vec<PackageInfo>, Vec<PackageInfo>) =
-            self.packages.drain(..).partition(|p| p.list == list);
-        match column.as_str() {
-            "name" => sorted.sort_by_key(|p| p.name.to_lowercase()),
-            _ => sorted.sort_by_key(|p| p.added_at),
+        let Some(column) = Column::parse(&column) else {
+            return done(Vec::new());
+        };
+        let links = &self.links;
+        let mut keyed: Vec<(PackageId, sort::SortKey)> = self
+            .packages
+            .iter()
+            .filter(|p| p.list == list)
+            .map(|p| {
+                let of: Vec<&LinkInfo> = p.links.iter().filter_map(|id| links.get(id)).collect();
+                (p.id, sort::package_key(p, &of, column))
+            })
+            .collect();
+        keyed.sort_by(|a, b| a.1.compare(&b.1, ascending));
+        let order: Vec<PackageId> = keyed.into_iter().map(|(id, _)| id).collect();
+        let mut touched = Vec::new();
+        for pkg in self.packages.iter_mut().filter(|p| p.list == list) {
+            let mut ids: Vec<(LinkId, sort::SortKey)> = pkg
+                .links
+                .iter()
+                .filter_map(|id| links.get(id))
+                .map(|l| (l.id, sort::link_key(l, &pkg.save_to, column)))
+                .collect();
+            ids.sort_by(|a, b| a.1.compare(&b.1, ascending));
+            let ids: Vec<LinkId> = ids.into_iter().map(|(id, _)| id).collect();
+            if ids != pkg.links {
+                pkg.links = ids;
+                touched.push(pkg.id);
+            }
         }
-        if !ascending {
-            sorted.reverse();
+        let mut events = Vec::new();
+        if !touched.is_empty() {
+            events.push(self.packages_event(&touched));
         }
-        self.packages = rest;
-        self.packages.extend(sorted);
-        done(vec![self.order_event(list)])
+        if order != self.list_order(list) {
+            self.set_list_order(list, &order);
+            events.push(self.order_event(list));
+        }
+        done(events)
     }
 
+    /// Like the engine: the name is made safe as a file name; a name another file in
+    /// the package's folder already has is refused with a warning (the engine finds
+    /// that out when it renames the file) and nothing changes.
+    fn update_link(&mut self, patch: LinkPatch) -> Outcome {
+        let Some(link) = self.links.get(&patch.id) else {
+            return done(Vec::new());
+        };
+        let name = patch.name.as_deref().map(safe_file_name);
+        if let Some(name) = &name {
+            let package = link.package_id;
+            let taken = self.links.values().any(|l| {
+                l.id != patch.id && l.package_id == package && l.name.eq_ignore_ascii_case(name)
+            });
+            if taken {
+                return done(vec![EngineEvent::Notice(Notice::Warning {
+                    text: format!("\"{name}\" could not be renamed: a file with that name is already in the folder."),
+                })]);
+            }
+        }
+        self.edit_links(&[patch.id], |l| {
+            if let Some(name) = &name {
+                l.name = name.clone();
+            }
+            if let Some(comment) = &patch.comment {
+                l.comment = comment.clone();
+            }
+        })
+    }
+
+    /// Like the engine: all links of the selected packages go into the first of them
+    /// in list order, which takes `name` (unless blank); the others are removed.
     fn merge(&mut self, sel: Selection, name: String) -> Outcome {
-        let Some((&target, others)) = sel.packages.split_first() else {
+        let selected: Vec<PackageId> = self
+            .packages
+            .iter()
+            .filter(|p| sel.packages.contains(&p.id))
+            .map(|p| p.id)
+            .collect();
+        let Some((&target, others)) = selected.split_first() else {
             return done(Vec::new());
         };
         let moving: Vec<LinkId> = self
@@ -863,29 +1076,47 @@ impl Model {
             .filter(|p| others.contains(&p.id))
             .flat_map(|p| p.links.clone())
             .collect();
-        let mut events = self.move_links_into(moving.clone(), target, usize::MAX)?.1;
-        self.packages.retain(|p| !others.contains(&p.id));
-        events.extend(self.edit_packages(&[target], |p| p.name = name.clone()));
-        events.push(EngineEvent::Removed {
-            packages: others.to_vec(),
-            links: Vec::new(),
-        });
+        let end = usize::MAX;
+        let mut events = self.move_links_into(moving, target, end)?.1;
+        let name = name.trim().to_string();
+        if !name.is_empty() {
+            events.extend(self.edit_packages(&[target], |p| p.name = name.clone()));
+        }
         done(events)
     }
 
+    /// Like the engine: the links (in their current order) go into a new package right
+    /// after the first one's package, with its folder, priority and archive settings;
+    /// a blank name keeps the old package's name.
     fn split(&mut self, links: Vec<LinkId>, name: String) -> Outcome {
-        let Some(list) = links
+        let links = self.expand(&Selection {
+            packages: Vec::new(),
+            links,
+        });
+        let Some(home) = links
             .first()
             .and_then(|id| self.links.get(id))
-            .and_then(|l| self.list_of(l))
+            .map(|l| l.package_id)
         else {
             return done(Vec::new());
         };
+        let Some(at) = self.package_index(home) else {
+            return done(Vec::new());
+        };
+        let source = self.packages[at].clone();
         let id = PackageId(self.new_id());
-        self.packages
-            .push(fixtures::package(id, list, &name, Vec::new(), now_secs()));
+        let name = match name.trim() {
+            "" => source.name.clone(),
+            given => given.to_string(),
+        };
+        let mut package = fixtures::package(id, source.list, &name, Vec::new(), now_secs());
+        package.save_to = source.save_to.clone();
+        package.priority = source.priority;
+        package.archive_password = source.archive_password.clone();
+        package.auto_extract = source.auto_extract;
+        self.packages.insert(at + 1, package);
         let mut events = self.move_links_into(links, id, 0)?.1;
-        events.push(self.order_event(list));
+        events.push(self.order_event(source.list));
         done(events)
     }
 
@@ -920,9 +1151,15 @@ impl Model {
     }
 }
 
+/// Like the engine: a blank name is ignored, a name is trimmed.
 fn apply_package_patch(pkg: &mut PackageInfo, patch: &PackagePatch) {
-    if let Some(name) = &patch.name {
-        pkg.name = name.clone();
+    if let Some(name) = patch
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+    {
+        pkg.name = name.to_string();
     }
     if let Some(save_to) = &patch.save_to {
         pkg.save_to = save_to.clone();
@@ -935,6 +1172,80 @@ fn apply_package_patch(pkg: &mut PackageInfo, patch: &PackagePatch) {
     }
     if let Some(auto_extract) = patch.auto_extract {
         pkg.auto_extract = auto_extract;
+    }
+}
+
+/// Where selected items go within one sequence (the engine's `Step`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step<T> {
+    Top,
+    Bottom,
+    Up,
+    Down,
+    Before(T),
+}
+
+/// The engine's reorder: `items` with the `selected` ones moved by `step`, keeping
+/// their order. `Up`/`Down` move each selected block one place; a block at the edge
+/// stays. `Before` an anchor that is selected or unknown changes nothing.
+fn reorder<T: Copy + Eq + Hash>(items: &[T], selected: &HashSet<T>, step: Step<T>) -> Vec<T> {
+    let (chosen, rest): (Vec<T>, Vec<T>) = items.iter().partition(|i| selected.contains(i));
+    let mut out = items.to_vec();
+    match step {
+        Step::Top => out = chosen.into_iter().chain(rest).collect(),
+        Step::Bottom => out = rest.into_iter().chain(chosen).collect(),
+        Step::Up => {
+            for i in 1..out.len() {
+                if selected.contains(&out[i]) && !selected.contains(&out[i - 1]) {
+                    out.swap(i, i - 1);
+                }
+            }
+        }
+        Step::Down => {
+            for i in (0..out.len().saturating_sub(1)).rev() {
+                if selected.contains(&out[i]) && !selected.contains(&out[i + 1]) {
+                    out.swap(i, i + 1);
+                }
+            }
+        }
+        Step::Before(anchor) => {
+            if let Some(at) = rest.iter().position(|i| *i == anchor) {
+                out = rest[..at]
+                    .iter()
+                    .copied()
+                    .chain(chosen)
+                    .chain(rest[at..].iter().copied())
+                    .collect();
+            }
+        }
+    }
+    out
+}
+
+/// Characters Windows does not allow in a file name.
+const FORBIDDEN_NAME_CHARS: [char; 9] = ['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
+/// What a name made only of forbidden or blank characters becomes (the engine's
+/// fallback).
+const FALLBACK_FILE_NAME: &str = "download";
+
+/// A simpler `sanitize_file_name`: forbidden and control characters become `_`, blanks
+/// and dots at the ends go.
+fn safe_file_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || FORBIDDEN_NAME_CHARS.contains(&c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let name = cleaned.trim_matches(' ').trim_end_matches(['.', ' ']);
+    if name.is_empty() {
+        FALLBACK_FILE_NAME.to_string()
+    } else {
+        name.to_string()
     }
 }
 

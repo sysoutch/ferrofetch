@@ -164,6 +164,8 @@ impl Builder {
             next_id: self.next_id,
             rng: RNG_SEED,
             refused_saves: 0,
+            last_opened: None,
+            last_remove_mode: None,
         }
     }
 }

@@ -1,0 +1,598 @@
+/* The list views: the tree table, its context menu, the properties panel, and the
+   remove confirmation. Values come from tokens.css only. */
+
+.list-view {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+}
+
+/* The table */
+
+.tt {
+    position: relative;
+    display: flex;
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
+.tt-scroll {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: auto;
+    outline: none;
+}
+
+.tt-scroll.tt-dragging,
+.tt-scroll.tt-dragging * {
+    cursor: grabbing;
+}
+
+/* As wide as its columns, at least as wide as the window; the header sets the width. */
+.tt-grid {
+    width: max-content;
+    min-width: 100%;
+}
+
+.tt-head {
+    position: sticky;
+    top: 0;
+    z-index: var(--layer-table-head);
+    display: grid;
+    grid-template-columns: var(--tt-columns);
+    height: var(--row-height);
+    /* Scrolled all the way right, the last header clears the column chooser. */
+    padding-right: var(--tt-filler-min);
+    background: var(--c-surface);
+    border-bottom: var(--border-width) solid var(--c-line);
+}
+
+.tt-hcell {
+    position: relative;
+    display: flex;
+    min-width: 0;
+    border-right: var(--border-width) solid var(--c-line);
+}
+
+/* Where a dragged header would land. */
+.tt-hcell.is-drop {
+    box-shadow: inset var(--drop-line) 0 0 var(--c-drop);
+}
+
+.tt-head-fill.is-drop {
+    box-shadow: inset var(--drop-line) 0 0 var(--c-drop);
+}
+
+.tt-hbutton {
+    display: flex;
+    flex: 1 1 auto;
+    align-items: center;
+    gap: var(--space-3);
+    min-width: 0;
+    padding: 0 var(--cell-pad-x);
+    border: 0;
+    background: transparent;
+    color: var(--c-text-muted);
+    font-size: var(--text-sm);
+    font-weight: var(--font-weight-strong);
+    text-align: left;
+    cursor: pointer;
+    user-select: none;
+    touch-action: none;
+}
+
+.tt-hbutton:hover {
+    background: var(--c-raised);
+    color: var(--c-text);
+}
+
+.tt-hbutton:focus-visible {
+    outline-offset: calc(-1 * var(--focus-width));
+}
+
+.tt-hcell.is-sorted .tt-hbutton {
+    color: var(--c-text);
+}
+
+.tt-hlabel {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+/* A small triangle drawn with borders, pointing the sort's way. */
+.tt-sort-mark {
+    flex: none;
+    width: 0;
+    height: 0;
+    border-left: var(--sort-mark) solid transparent;
+    border-right: var(--sort-mark) solid transparent;
+}
+
+.tt-sort-mark[data-dir="ascending"] {
+    border-bottom: var(--sort-mark) solid var(--c-accent-ink);
+}
+
+.tt-sort-mark[data-dir="descending"] {
+    border-top: var(--sort-mark) solid var(--c-accent-ink);
+}
+
+.tt-resize {
+    position: absolute;
+    top: 0;
+    right: calc(-1 * var(--resize-grip) / 2);
+    bottom: 0;
+    z-index: 1;
+    width: var(--resize-grip);
+    cursor: col-resize;
+    touch-action: none;
+}
+
+.tt-resize:hover {
+    background: var(--c-line-strong);
+}
+
+.tt-chooser {
+    position: absolute;
+    top: 0;
+    right: 0;
+    z-index: var(--layer-table-head);
+    width: var(--tt-filler-min);
+    height: var(--row-height);
+    border-radius: 0;
+    background: var(--c-surface);
+    border-bottom: var(--border-width) solid var(--c-line);
+    border-left: var(--border-width) solid var(--c-line);
+}
+
+/* The rows: absolutely placed by index, so only those in view need to exist. */
+.tt-body {
+    position: relative;
+    height: calc(var(--row-count) * var(--row-height));
+}
+
+.tt-row {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: calc(var(--row-index) * var(--row-height));
+    display: grid;
+    grid-template-columns: var(--tt-columns);
+    height: var(--row-height);
+    border-bottom: var(--border-width) solid var(--c-bg);
+    user-select: none;
+    cursor: default;
+}
+
+.tt-package {
+    background: var(--c-row-package);
+    font-weight: var(--font-weight-strong);
+}
+
+.tt-row:hover {
+    background: var(--c-row-hover);
+}
+
+.tt-row.is-selected {
+    background: var(--c-row-selected);
+}
+
+.tt-row.is-selected:hover {
+    background: var(--c-row-selected-hover);
+}
+
+/* The keyboard cursor: a ring inside the row, only while the table has focus. */
+.tt-row:focus {
+    outline: none;
+}
+
+.tt-row:focus-visible {
+    box-shadow: inset 0 0 0 var(--focus-width) var(--c-row-cursor);
+}
+
+.tt-row.is-disabled {
+    color: var(--c-text-disabled);
+}
+
+.tt-row.is-moving {
+    opacity: var(--moving-opacity);
+}
+
+.tt-row.is-drop-into {
+    box-shadow: inset 0 0 0 var(--drop-line) var(--c-drop);
+    background: var(--c-drop-soft);
+}
+
+.tt-cell {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    padding: 0 var(--cell-pad-x);
+    overflow: hidden;
+    white-space: nowrap;
+}
+
+.tt-num {
+    justify-content: flex-end;
+}
+
+.tt-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.tt-link .tt-c-name {
+    padding-left: calc(var(--cell-pad-x) + var(--tree-indent));
+}
+
+.tt-link .tt-cell {
+    font-weight: var(--font-weight-regular);
+}
+
+.tt-expander {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: var(--expander-size);
+    height: var(--expander-size);
+    margin-right: var(--space-2);
+    margin-left: calc(-1 * var(--space-2));
+    border-radius: var(--radius-control);
+    color: var(--c-text-muted);
+    cursor: pointer;
+    transition: transform var(--motion-fast) var(--motion-ease);
+}
+
+.tt-expander:hover {
+    background: var(--c-pressed);
+    color: var(--c-text);
+}
+
+.tt-expander.is-open {
+    transform: rotate(90deg);
+}
+
+.tt-rename {
+    flex: 1 1 auto;
+    min-width: 0;
+    height: calc(var(--row-height) - 2 * var(--space-1));
+    padding: 0 var(--space-3);
+    border: var(--border-width) solid var(--c-focus);
+    border-radius: var(--radius-control);
+    background: var(--c-raised);
+    font-weight: var(--font-weight-regular);
+}
+
+.tt-rename:focus-visible {
+    outline: none;
+}
+
+/* Status: tone colours and the transfer bar */
+.tt-status {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    min-width: 0;
+}
+
+.tt-status[data-tone="active"] {
+    color: var(--c-info);
+}
+
+.tt-status[data-tone="waiting"] {
+    color: var(--c-warn);
+}
+
+.tt-status[data-tone="done"] {
+    color: var(--c-ok);
+}
+
+.tt-status[data-tone="problem"] {
+    color: var(--c-danger);
+}
+
+.tt-status[data-tone="quiet"] {
+    color: var(--c-text-muted);
+}
+
+.tt-row.is-disabled .tt-status {
+    color: var(--c-text-disabled);
+}
+
+.tt-progress {
+    position: relative;
+    flex: none;
+    width: var(--progress-width);
+    height: var(--progress-height);
+    border-radius: var(--radius-pill);
+    background: var(--c-progress-track);
+    overflow: hidden;
+}
+
+.tt-progress-fill {
+    position: absolute;
+    inset: 0 auto 0 0;
+    width: var(--progress, 0%);
+    border-radius: inherit;
+    background: var(--c-progress-fill);
+}
+
+/* Size unknown: a third of the bar, to say it is moving without claiming how far. */
+.tt-progress.is-unknown .tt-progress-fill {
+    width: var(--progress-unknown-share);
+    opacity: var(--progress-unknown-opacity);
+}
+
+/* Where dragged rows land */
+.tt-drop-line {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: calc(var(--row-index) * var(--row-height) - var(--drop-line) / 2);
+    height: var(--drop-line);
+    background: var(--c-drop);
+    pointer-events: none;
+}
+
+.tt-drop-line[data-level="2"] {
+    left: calc(var(--cell-pad-x) + var(--tree-indent));
+}
+
+/* The menu */
+
+.menu {
+    position: fixed;
+    z-index: var(--layer-menu);
+    min-width: var(--menu-min-width);
+    max-width: var(--menu-max-width);
+    padding: var(--space-2);
+    border: var(--border-width) solid var(--c-line-strong);
+    border-radius: var(--radius-overlay);
+    background: var(--c-surface);
+    box-shadow: var(--shadow-overlay);
+    font-size: var(--text-md);
+    user-select: none;
+}
+
+/* A submenu opens beside its entry, or on the other side when it would not fit. */
+.menu-sub {
+    position: absolute;
+    top: calc(-1 * var(--space-2) - var(--border-width));
+    left: 100%;
+}
+
+.menu-sub.menu-flip {
+    left: auto;
+    right: 100%;
+}
+
+.menu-item {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-height: var(--menu-item-height);
+    padding: 0 var(--space-5) 0 var(--space-2);
+    border-radius: var(--radius-control);
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.menu-item:focus {
+    outline: none;
+    background: var(--c-raised);
+}
+
+.menu-item:focus-visible {
+    box-shadow: inset 0 0 0 var(--focus-width) var(--c-focus);
+}
+
+.menu-item[aria-disabled="true"] {
+    color: var(--c-text-disabled);
+    cursor: default;
+}
+
+.menu-item[aria-expanded="true"] {
+    background: var(--c-raised);
+}
+
+.menu-mark {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: var(--menu-mark-width);
+}
+
+/* A tick for a checked entry, a dot for the chosen one of a set. */
+.menu-item[aria-checked="true"] .menu-check::before {
+    content: "";
+    width: calc(var(--check-size) / 2);
+    height: var(--check-size);
+    margin-top: calc(-1 * var(--space-1));
+    border: solid currentColor;
+    border-width: 0 var(--focus-width) var(--focus-width) 0;
+    transform: rotate(45deg);
+}
+
+.menu-item[aria-checked="true"] .menu-radio::before {
+    content: "";
+    width: calc(var(--check-size) / 2);
+    height: calc(var(--check-size) / 2);
+    border-radius: var(--radius-pill);
+    background: currentColor;
+}
+
+.menu-label {
+    flex: 1 1 auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.menu-arrow {
+    display: inline-grid;
+    color: var(--c-text-muted);
+}
+
+.menu-separator {
+    height: var(--border-width);
+    margin: var(--space-2) var(--space-3);
+    background: var(--c-line);
+}
+
+/* The properties panel */
+
+.props {
+    flex: none;
+    border-top: var(--border-width) solid var(--c-line);
+    background: var(--c-surface);
+}
+
+.props-head {
+    margin: 0;
+    font-size: inherit;
+}
+
+.props-toggle {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    width: 100%;
+    min-height: var(--control-height);
+    padding: 0 var(--toolbar-pad-x);
+    border: 0;
+    background: transparent;
+    font-weight: var(--font-weight-strong);
+    text-align: left;
+    cursor: pointer;
+}
+
+.props-toggle:hover {
+    background: var(--c-raised);
+}
+
+.props-toggle:focus-visible {
+    outline-offset: calc(-1 * var(--focus-width));
+}
+
+.props-chevron {
+    display: inline-grid;
+    color: var(--c-text-muted);
+    transition: transform var(--motion-fast) var(--motion-ease);
+}
+
+.props.is-open .props-chevron {
+    transform: rotate(90deg);
+}
+
+.props-count {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    color: var(--c-text-muted);
+    font-weight: var(--font-weight-regular);
+}
+
+.props-body {
+    height: var(--props-height);
+    padding: var(--space-2) var(--toolbar-pad-x) var(--space-5);
+    overflow: auto;
+}
+
+.props-hint {
+    padding: var(--space-4) 0;
+    color: var(--c-text-muted);
+}
+
+.props-grid {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-3);
+    max-width: calc(var(--props-label-width) + var(--props-field-width) + var(--space-6));
+}
+
+.props-row {
+    display: grid;
+    grid-template-columns: var(--props-label-width) minmax(0, 1fr);
+    align-items: center;
+    gap: var(--space-6);
+}
+
+.props-label {
+    color: var(--c-text-muted);
+    font-size: var(--text-sm);
+}
+
+.props-control {
+    display: flex;
+    align-items: center;
+    gap: var(--space-4);
+    min-width: 0;
+}
+
+.props-control .text-input {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.props-control .text-input:focus-visible,
+.select:focus-visible {
+    outline-offset: 0;
+}
+
+.text-input[readonly] {
+    color: var(--c-text-muted);
+}
+
+.text-input::placeholder {
+    color: var(--c-text-muted);
+    font-style: italic;
+}
+
+.select {
+    min-height: var(--control-height);
+    padding: 0 var(--space-4);
+    border: var(--border-width) solid var(--c-line-strong);
+    border-radius: var(--radius-control);
+    background: var(--c-raised);
+    color: var(--c-text);
+    font: inherit;
+}
+
+.check-field {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-4);
+    cursor: pointer;
+}
+
+.check-field input {
+    width: var(--check-size);
+    height: var(--check-size);
+    margin: 0;
+    accent-color: var(--c-accent);
+}
+
+/* The remove confirmation */
+
+.confirm-counts {
+    justify-content: flex-start;
+    margin: var(--space-6) 0 var(--space-5);
+}
+
+.confirm .check-field {
+    margin-top: var(--space-2);
+}
+
+.button-danger {
+    background: var(--c-danger);
+    border-color: var(--c-danger);
+    color: var(--c-on-danger);
+    font-weight: var(--font-weight-strong);
+}
+
+.button-danger:hover:not(:disabled) {
+    background: var(--c-danger-hover);
+    border-color: var(--c-danger-hover);
+}

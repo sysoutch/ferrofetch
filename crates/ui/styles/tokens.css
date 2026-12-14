@@ -48,7 +48,7 @@
     --tool-size: 32px;
     --tab-height: 36px;
     --statusbar-height: 32px;
-    --row-height: 28px;           /* list rows (later tasks) */
+    --row-height: 28px;           /* list rows; the table reads it for its window maths */
     --toolbar-pad-y: var(--space-4);
     --toolbar-pad-x: var(--space-5);
     --icon-size: 16px;
@@ -81,12 +81,51 @@
     --legend-width: 14ch;         /* "Farbschema" and "Sprache" line up */
     --toast-stack-gap: var(--space-4);
 
+    /* The lists (tree table). Default column widths fit the German header and the
+       widest usual value ("1023.9 KB/s", "99d 23h", "Niedrigste"). */
+    --col-w-name: 360px;
+    --col-w-size: 88px;
+    --col-w-loaded: 88px;
+    --col-w-host: 170px;
+    --col-w-status: 210px;
+    --col-w-speed: 100px;
+    --col-w-eta: 92px;
+    --col-w-connections: 116px;   /* "Verbindungen" */
+    --col-w-priority: 104px;
+    --col-w-save-to: 260px;
+    --col-w-added: 150px;         /* "Hinzugefügt", a short date and time */
+    --col-w-finished: 150px;
+    --col-w-comment: 220px;
+    --col-min-width: 44px;        /* a dragged edge stops here */
+    --tt-filler-min: 40px;        /* room under the column chooser button */
+    --cell-pad-x: var(--space-4);
+    --tree-indent: 22px;          /* links stand one step in from their package */
+    --expander-size: 18px;
+    --progress-height: 4px;
+    --progress-width: 56px;
+    --resize-grip: 7px;           /* the grabbable strip at a header's right edge */
+    --drop-line: 2px;
+    --sort-mark: 4px;             /* half the width of the sort triangle */
+    --menu-min-width: 210px;      /* "Zu neuem Paket zusammenführen" fits */
+    --menu-max-width: 380px;
+    --menu-item-height: 28px;
+    --menu-mark-width: 18px;      /* the column for check and radio marks */
+    --props-height: 196px;
+    --props-label-width: 21ch;    /* "Nach dem Download entpacken" sits beside its box */
+    --props-field-width: 460px;
+    --check-size: 14px;
+    --moving-opacity: 0.55;       /* rows being dragged stay readable but step back */
+    --progress-unknown-share: 33%;
+    --progress-unknown-opacity: 0.6;
+
     /* Motion: quick, and only in answer to the user */
     --motion-fast: 120ms;
     --motion-ease: cubic-bezier(0.2, 0, 0, 1);
 
     /* Layers */
+    --layer-table-head: 2;
     --layer-toasts: 30;
+    --layer-menu: 40;
 }
 
 /* Dark ("graphite") is also what the window shows before the app has started,
@@ -123,6 +162,17 @@
     --mark-ground: #14213d;        /* the app icon's own colours */
     --mark-ink: #fca311;
     --shadow-overlay: 0 12px 32px var(--c-shadow);
+    --c-row-hover: #242a34;
+    --c-row-package: #20252e;      /* package rows stand a shade out from their links */
+    --c-row-selected: #2f3a4d;     /* steel-blue: selection is not the accent */
+    --c-row-selected-hover: #354258;
+    --c-row-cursor: var(--c-focus);
+    --c-progress-track: #333a47;
+    --c-progress-fill: var(--c-info);
+    --c-drop: var(--c-accent);
+    --c-drop-soft: rgb(240 167 58 / 0.18);
+    --c-on-danger: #1c2027;        /* 6.1:1 on --c-danger */
+    --c-danger-hover: #f48c86;
 }
 
 /* Light ("drafting steel"). Also the pre-start look when the OS asks for light. */
@@ -157,6 +207,17 @@
     --mark-ground: #14213d;
     --mark-ink: #fca311;
     --shadow-overlay: 0 12px 32px var(--c-shadow);
+    --c-row-hover: #e9ecf1;
+    --c-row-package: #eceef2;
+    --c-row-selected: #d4e0f4;
+    --c-row-selected-hover: #c9d8f0;
+    --c-row-cursor: var(--c-focus);
+    --c-progress-track: #d5dae2;
+    --c-progress-fill: var(--c-info);
+    --c-drop: #d88a12;
+    --c-drop-soft: rgb(240 167 58 / 0.22);
+    --c-on-danger: #ffffff;        /* 5.9:1 on --c-danger */
+    --c-danger-hover: #9c2c23;
 }
 
 /* Before the app sets data-theme, follow the OS for light too. */
@@ -186,6 +247,12 @@
     --mark-size: 18px;
     --graph-height: 16px;
     --graph-width: 150px;
+    --tree-indent: 18px;
+    --expander-size: 16px;
+    --progress-height: 3px;
+    --menu-item-height: 24px;
+    --props-height: 168px;
+    --check-size: 12px;
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -23,6 +23,10 @@ pub enum IconName {
     Success,
     Error,
     Warning,
+    /// Points right; turned down by CSS when its package is open.
+    Chevron,
+    Columns,
+    Eye,
 }
 
 /// Path data per icon. Filled shapes say so with `F:`; everything else is stroked.
@@ -63,6 +67,13 @@ fn shapes(name: IconName) -> &'static [&'static str] {
         IconName::Success => &["M8 1.8a6.2 6.2 0 1 0 0 12.4a6.2 6.2 0 1 0 0-12.4z", "M5.2 8.2l1.9 1.9 3.7-3.9"],
         IconName::Error => &["M8 1.8a6.2 6.2 0 1 0 0 12.4a6.2 6.2 0 1 0 0-12.4z", "M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"],
         IconName::Warning => &["M8 2.2L14.2 13H1.8z", "M8 6.4v3.2", "M8 11.2v.3"],
+        IconName::Chevron => &["M6 3.8L10.2 8L6 12.2"],
+        // Three columns of a table under a header rule.
+        IconName::Columns => &["M2.5 3h11v10h-11z", "M2.5 5.8h11", "M6.2 5.8V13M9.8 5.8V13"],
+        IconName::Eye => &[
+            "M1.8 8c1.6-2.9 3.7-4.3 6.2-4.3s4.6 1.4 6.2 4.3c-1.6 2.9-3.7 4.3-6.2 4.3S3.4 10.9 1.8 8z",
+            "M8 6.2a1.8 1.8 0 1 0 0 3.6a1.8 1.8 0 1 0 0-3.6z",
+        ],
     }
 }
 

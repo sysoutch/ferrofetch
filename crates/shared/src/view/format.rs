@@ -163,6 +163,15 @@ pub fn percent(done: u64, total: Option<u64>) -> Option<u8> {
     Some(pct as u8)
 }
 
+/// A percentage as text: `42%`, German `42 %` (with a narrow no-break space, so the
+/// sign never wraps away from its number).
+pub fn percent_text(pct: u8, language: Language) -> String {
+    match language {
+        Language::En => format!("{pct}%"),
+        Language::De => format!("{pct}\u{202f}%"),
+    }
+}
+
 /// Decimals giving three significant digits above KB, one decimal for KB.
 fn decimals_for(unit: usize, value: f64) -> u32 {
     if unit == KB_INDEX {
@@ -320,6 +329,12 @@ mod tests {
         assert_eq!(bytes(u64::MAX, De), "16,0 EB");
         assert_eq!(speed(MIB + MIB / 2, De), "1,5 MB/s");
         assert_eq!(speed(0, De), "");
+    }
+
+    #[test]
+    fn percent_text_per_language() {
+        assert_eq!(percent_text(42, En), "42%");
+        assert_eq!(percent_text(100, De), "100\u{202f}%");
     }
 
     #[test]

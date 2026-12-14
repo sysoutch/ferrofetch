@@ -10,6 +10,7 @@ pub mod prompts;
 pub mod run;
 pub mod settings;
 pub mod totals;
+pub mod ui_prefs;
 
 use ferrofetch_shared::view::snapshot_loads::SnapshotLoads;
 use ferrofetch_shared::EngineEvent;
@@ -26,6 +27,7 @@ pub use prompts::PromptStore;
 pub use run::RunStore;
 pub use settings::SettingsStore;
 pub use totals::TotalsStore;
+pub use ui_prefs::UiPrefs;
 
 /// All stores. Every field is a handle to signals, so this is `Copy`.
 #[derive(Clone, Copy)]
@@ -37,6 +39,8 @@ pub struct Stores {
     pub prompts: PromptStore,
     pub notices: NoticeStore,
     pub totals: TotalsStore,
+    /// The list views' column layout, sort and open packages.
+    pub ui: UiPrefs,
     /// Whether the first snapshot has arrived, or failed.
     pub load: RwSignal<LoadState>,
 }
@@ -58,6 +62,7 @@ pub fn init() -> Stores {
         prompts: PromptStore::new(),
         notices: NoticeStore::new(),
         totals,
+        ui: UiPrefs::new(),
         load: RwSignal::new(LoadState::Loading),
     };
     STORES.with(|cell| cell.set(Some(stores)));
