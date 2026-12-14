@@ -371,3 +371,19 @@ async fn loading_repairs_proxies_without_deleting_passwords() {
     assert_eq!(after, ids);
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_proxy_password_without_a_host_is_refused_and_nothing_is_stored() {
+    let data = TempDir::new().unwrap();
+    let secrets = Arc::new(MemorySecrets::default());
+    let engine = Engine::open(config(data.path(), secrets.clone())).await.unwrap();
+    for host in ["", "   "] {
+        let stored = engine.set_proxy_password(host.into(), 8080, Some("pw-never-shown".into())).await;
+        let error = stored.expect_err("no host, no entry to store under").to_string();
+        assert!(error.contains("host"), "{error}");
+        assert!(!error.contains("pw-never-shown"), "{error}");
+        assert!(engine.set_proxy_password(host.into(), 8080, None).await.is_err());
+    }
+    assert_eq!(secrets.get(&proxy_key("", 8080)), None, "nothing was stored");
+    engine.shutdown().await;
+}

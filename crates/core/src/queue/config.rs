@@ -13,6 +13,9 @@ use super::secrets_watch::PROBE_KEY;
 use crate::error::EngineError;
 use crate::storage::{proxy_key, remove_login, save_settings, set_login};
 
+/// What `set_proxy_password` answers for a proxy that has no host.
+const NO_PROXY_HOST: &str = "A proxy password needs the proxy's host: enter the host first.";
+
 impl Actor {
     /// Saves `new` if it is based on the current revision (see `Settings::revision`);
     /// the login list is kept as it is, since only `set_login` and `remove_login` change it.
@@ -138,6 +141,11 @@ impl Actor {
     /// the proxy's address as the clients look it up (`proxy_key`). A refused write or
     /// delete is an error for the caller, naming the entry, never the password.
     pub(super) async fn set_proxy_password(&mut self, host: String, port: u16, password: Option<String>) -> Result<(), EngineError> {
+        // A password is kept under its proxy's address; without a host there is none,
+        // and the entry would sit in the password store under a key nothing reads.
+        if host.trim().is_empty() {
+            return Err(EngineError(NO_PROXY_HOST.into()));
+        }
         let (clients, secrets) = (self.clients.clone(), self.secrets.clone());
         let connection = self.settings.connection.clone();
         let storing = password.is_some();
