@@ -1188,6 +1188,7 @@ async fn proxy_fallback_order() {
     refusing.bind("127.0.0.1:0".parse().unwrap()).unwrap();
     let closed = refusing.local_addr().unwrap().port();
     let entry = |port: u16, enabled: bool| ProxyEntry {
+        id: 0,
         enabled,
         kind: ProxyKind::Http,
         host: "127.0.0.1".into(),

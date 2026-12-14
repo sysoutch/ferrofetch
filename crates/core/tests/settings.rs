@@ -9,7 +9,7 @@ use ferrofetch_core::engine::{Engine, EngineConfig};
 use ferrofetch_core::plugins::Registry;
 use ferrofetch_core::storage::{proxy_key, MemorySecrets, SecretStore, StorageError};
 use ferrofetch_shared::{
-    default_user_agent, ProxyEntry, ProxyKind, Settings, MAX_CHUNKS_BOUNDS, MAX_DOWNLOADS_BOUNDS,
+    default_user_agent, EngineEvent, Notice, ProxyEntry, ProxyKind, Settings, MAX_CHUNKS_BOUNDS, MAX_DOWNLOADS_BOUNDS,
     SPEED_LIMIT_BOUNDS, TIMEOUT_BOUNDS,
 };
 use tempfile::TempDir;
@@ -99,6 +99,7 @@ async fn proxy_passwords_go_to_the_secret_store_only() {
     let engine = Engine::open(config(data.path(), secrets.clone())).await.unwrap();
     let mut s = engine.snapshot().await.settings;
     s.connection.proxies.push(ProxyEntry {
+        id: 0,
         enabled: true,
         kind: ProxyKind::Socks5,
         host: "proxy.example".into(),
@@ -177,6 +178,7 @@ async fn hand_edited_proxies_are_switched_off_when_unusable() {
     let data = TempDir::new().unwrap();
     let mut on_disk = Settings::default();
     let proxy = |host: &str, port: u16| ProxyEntry {
+        id: 0,
         enabled: true,
         kind: ProxyKind::Http,
         host: host.into(),
@@ -195,4 +197,115 @@ async fn hand_edited_proxies_are_switched_off_when_unusable() {
 #[test]
 fn a_proxy_key_ignores_case_and_blanks_as_the_credential_store_does() {
     assert_eq!(proxy_key(" Proxy.Example ", 8080), proxy_key("proxy.example", 8080));
+}
+
+// ------------------------------------------------ stored proxy passwords follow the list
+
+fn http_proxy(id: u64, host: &str, port: u16) -> ProxyEntry {
+    ProxyEntry { id, enabled: true, kind: ProxyKind::Http, host: host.into(), port, username: Some("u".into()) }
+}
+
+/// An engine whose settings hold `proxies`, with a password stored for each address.
+async fn with_proxies(data: &Path, secrets: Arc<dyn SecretStore>, store: &MemorySecrets, proxies: Vec<ProxyEntry>) -> Engine {
+    let engine = Engine::open(config_with(data, secrets)).await.unwrap();
+    let mut s = engine.snapshot().await.settings;
+    for p in &proxies {
+        store.set(&proxy_key(&p.host, p.port), "pw").unwrap();
+    }
+    s.connection.proxies = proxies;
+    engine.update_settings(s).await.unwrap();
+    engine
+}
+
+#[tokio::test]
+async fn removing_the_only_entry_at_an_address_deletes_its_password() {
+    let data = TempDir::new().unwrap();
+    let store = Arc::new(MemorySecrets::default());
+    let engine = with_proxies(data.path(), store.clone(), &store, vec![http_proxy(1, "a.example", 1), http_proxy(2, "b.example", 2)]).await;
+    let mut s = engine.snapshot().await.settings;
+    s.connection.proxies.retain(|p| p.id != 1);
+    engine.update_settings(s).await.unwrap();
+    assert_eq!(store.get(&proxy_key("a.example", 1)), None);
+    assert_eq!(store.get(&proxy_key("b.example", 2)).as_deref(), Some("pw"));
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn removing_one_of_two_entries_sharing_an_address_keeps_the_password() {
+    let data = TempDir::new().unwrap();
+    let store = Arc::new(MemorySecrets::default());
+    let engine = with_proxies(data.path(), store.clone(), &store, vec![http_proxy(1, "a.example", 1), http_proxy(2, "A.Example", 1)]).await;
+    let mut s = engine.snapshot().await.settings;
+    s.connection.proxies.retain(|p| p.id != 1);
+    engine.update_settings(s).await.unwrap();
+    assert_eq!(store.get(&proxy_key("a.example", 1)).as_deref(), Some("pw"));
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_address_edit_deletes_the_old_password() {
+    let data = TempDir::new().unwrap();
+    let store = Arc::new(MemorySecrets::default());
+    let engine = with_proxies(data.path(), store.clone(), &store, vec![http_proxy(1, "a.example", 1)]).await;
+    let mut s = engine.snapshot().await.settings;
+    s.connection.proxies[0].port = 2;
+    engine.update_settings(s).await.unwrap();
+    assert_eq!(store.get(&proxy_key("a.example", 1)), None);
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_update_deletes_nothing() {
+    let data = TempDir::new().unwrap();
+    let store = Arc::new(MemorySecrets::default());
+    let engine = with_proxies(data.path(), store.clone(), &store, vec![http_proxy(1, "a.example", 1)]).await;
+    let mut stale = engine.snapshot().await.settings;
+    stale.revision -= 1;
+    stale.connection.proxies.clear();
+    assert!(engine.update_settings(stale).await.is_err());
+    assert_eq!(store.get(&proxy_key("a.example", 1)).as_deref(), Some("pw"));
+    assert_eq!(engine.snapshot().await.settings.connection.proxies.len(), 1);
+    engine.shutdown().await;
+}
+
+/// Lets writes through but refuses deletes, so the deletion after an update fails.
+#[derive(Default)]
+struct NoDeletes(MemorySecrets);
+
+impl SecretStore for NoDeletes {
+    fn get(&self, key: &str) -> Option<String> {
+        self.0.get(key)
+    }
+    fn set(&self, key: &str, password: &str) -> ferrofetch_core::storage::Result<()> {
+        self.0.set(key, password)
+    }
+    fn delete(&self, key: &str) -> ferrofetch_core::storage::Result<()> {
+        Err(StorageError::Secret(format!("entry \"{key}\": access denied")))
+    }
+}
+
+#[tokio::test]
+async fn a_failed_deletion_keeps_the_update_and_says_which_address() {
+    let data = TempDir::new().unwrap();
+    let store = Arc::new(NoDeletes::default());
+    let engine = Engine::open(config_with(data.path(), store.clone())).await.unwrap();
+    let mut s = engine.snapshot().await.settings;
+    s.connection.proxies = vec![http_proxy(1, "a.example", 1)];
+    engine.update_settings(s).await.unwrap();
+    store.set(&proxy_key("a.example", 1), "pw-kept").unwrap();
+    let mut rx = engine.subscribe();
+    let mut s = engine.snapshot().await.settings;
+    s.connection.proxies.clear();
+    engine.update_settings(s).await.unwrap();
+    assert!(engine.snapshot().await.settings.connection.proxies.is_empty(), "the update stands");
+    let mut warning = None;
+    while let Ok(event) = rx.try_recv() {
+        if let EngineEvent::Notice(Notice::Warning { text }) = event {
+            warning = Some(text);
+        }
+    }
+    let warning = warning.expect("a warning names the entry left behind");
+    assert!(warning.contains("a.example:1"), "{warning}");
+    assert!(!warning.contains("pw-kept"));
+    engine.shutdown().await;
 }

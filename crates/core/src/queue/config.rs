@@ -3,7 +3,9 @@
 
 use std::sync::Arc;
 
-use ferrofetch_shared::{normalize_settings, EngineEvent, Settings, SETTINGS_CHANGED_MEANWHILE};
+use ferrofetch_shared::{
+    normalize_settings, stale_proxy_passwords, EngineEvent, Notice, Settings, SETTINGS_CHANGED_MEANWHILE,
+};
 
 use super::actor::Actor;
 use super::grabber::checker_for;
@@ -14,7 +16,11 @@ impl Actor {
     /// Saves `new` if it is based on the current revision (see `Settings::revision`);
     /// the login list is kept as it is, since only `set_login` and `remove_login` change it.
     /// Values out of range are brought into range first (`normalize_settings`); a
-    /// download folder that is not a full path keeps the current one.
+    /// download folder that is not a full path keeps the current one. Stored proxy
+    /// passwords that no entry uses after the update (`stale_proxy_passwords`: a proxy
+    /// removed, an address edited) are deleted as part of applying it, so a refused or
+    /// failed update deletes nothing; a deletion that fails leaves the update in force
+    /// and says which address is left in the credential store.
     pub(super) async fn update_settings(&mut self, mut new: Settings) -> Result<(), EngineError> {
         if new.revision != self.settings.revision {
             return Err(EngineError(SETTINGS_CHANGED_MEANWHILE.into()));
@@ -26,6 +32,7 @@ impl Actor {
         new.login_hosts = self.settings.login_hosts.clone();
         new.revision = self.settings.revision + 1;
         let connection_changed = new.connection != self.settings.connection;
+        let stale = stale_proxy_passwords(&self.settings.connection.proxies, &new.connection.proxies);
         let check_limits = (new.grabber.check_parallel, new.grabber.check_per_host);
         if check_limits != (self.settings.grabber.check_parallel, self.settings.grabber.check_per_host) {
             // Checks already running finish under the old limits; new ones use these.
@@ -33,6 +40,7 @@ impl Actor {
         }
         self.settings = Arc::new(new);
         self.save_settings_file().await;
+        self.delete_proxy_passwords(stale).await;
         if connection_changed {
             let (clients, secrets) = (self.clients.clone(), self.secrets.clone());
             let connection = self.settings.connection.clone();
@@ -50,6 +58,34 @@ impl Actor {
         // Raised limits start more transfers now; lowered ones let running ones finish.
         self.schedule();
         Ok(())
+    }
+
+    /// Deletes the stored passwords of proxy addresses no entry uses any more, off the
+    /// runtime (the credential store may block). Each one that cannot be deleted is a
+    /// warning naming its address.
+    async fn delete_proxy_passwords(&mut self, stale: Vec<ferrofetch_shared::ProxyAddress>) {
+        if stale.is_empty() {
+            return;
+        }
+        let secrets = self.secrets.clone();
+        let failed = tokio::task::spawn_blocking(move || {
+            stale
+                .into_iter()
+                .filter(|address| secrets.delete(&proxy_key(&address.host, address.port)).is_err())
+                .collect::<Vec<_>>()
+        })
+        .await;
+        let failed = match failed {
+            Ok(failed) => failed.into_iter().map(|a| a.to_string()).collect(),
+            Err(e) => vec![e.to_string()],
+        };
+        for address in failed {
+            let text = format!(
+                "The stored password of the proxy {address} could not be deleted; it stays in the credential store."
+            );
+            self.warn(text.clone());
+            self.emit(EngineEvent::Notice(Notice::Warning { text }));
+        }
     }
 
     /// An error (naming the entry, never the password) when the credential store refuses
@@ -99,20 +135,35 @@ impl Actor {
     pub(super) async fn set_proxy_password(&mut self, host: String, port: u16, password: Option<String>) -> Result<(), EngineError> {
         let (clients, secrets) = (self.clients.clone(), self.secrets.clone());
         let connection = self.settings.connection.clone();
+        let storing = password.is_some();
         let result = tokio::task::spawn_blocking(move || {
             let key = proxy_key(&host, port);
             let stored = match &password {
                 Some(password) => secrets.set(&key, password),
                 None => secrets.delete(&key),
             };
-            stored.map_err(|e| e.to_string())?;
-            clients.replace(&connection, secrets.as_ref())
+            // The store's error names the entry, never the password.
+            stored.map_err(|e| ProxySecretError::Store(e.to_string()))?;
+            clients.replace(&connection, secrets.as_ref()).map_err(ProxySecretError::Refresh)
         })
         .await;
-        match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(EngineError(format!("The proxy password could not be changed: {e}"))),
-            Err(e) => Err(EngineError(format!("The proxy password could not be changed: {e}"))),
+        // Two different outcomes: nothing changed, or the store changed and only the
+        // proxies in use could not be set up again.
+        match (result, storing) {
+            (Ok(Ok(())), _) => Ok(()),
+            (Ok(Err(ProxySecretError::Store(e))), true) => {
+                Err(EngineError(format!("The proxy password was not stored: {e}")))
+            }
+            (Ok(Err(ProxySecretError::Store(e))), false) => {
+                Err(EngineError(format!("The stored proxy password was not removed: {e}")))
+            }
+            (Ok(Err(ProxySecretError::Refresh(e))), true) => Err(EngineError(format!(
+                "The proxy password was stored, but the connection settings could not be refreshed: {e}"
+            ))),
+            (Ok(Err(ProxySecretError::Refresh(e))), false) => Err(EngineError(format!(
+                "The stored proxy password was removed, but the connection settings could not be refreshed: {e}"
+            ))),
+            (Err(e), _) => Err(EngineError(format!("The proxy password could not be changed: {e}"))),
         }
     }
 
@@ -125,4 +176,12 @@ impl Actor {
             Err(e) => self.warn(format!("The settings could not be saved: {e}")),
         }
     }
+}
+
+/// Where a proxy password change stopped.
+enum ProxySecretError {
+    /// The credential store refused it: nothing changed.
+    Store(String),
+    /// Stored (or removed), but the proxies could not be set up again.
+    Refresh(String),
 }

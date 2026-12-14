@@ -151,6 +151,7 @@ mod tests {
     #[test]
     fn enabled_proxies_become_clients_in_order() {
         let entry = |host: &str, port, enabled| ProxyEntry {
+            id: 0,
             enabled,
             kind: ProxyKind::Http,
             host: host.into(),
