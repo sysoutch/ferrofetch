@@ -10,6 +10,7 @@ pub mod grabber_counts;
 pub mod list_edit;
 pub mod open_prompts;
 pub mod prompt_memory;
+pub mod proxy_secret;
 pub mod recent_folders;
 pub mod removal;
 pub mod rows;

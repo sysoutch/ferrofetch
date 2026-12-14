@@ -47,24 +47,53 @@ pub fn stale_proxy_passwords(before: &[ProxyEntry], after: &[ProxyEntry]) -> Vec
     stale
 }
 
-/// An id no entry of `list` has: one above the largest.
-pub fn next_proxy_id(list: &[ProxyEntry]) -> u64 {
-    list.iter().map(|p| p.id).max().unwrap_or(0) + 1
+/// The largest proxy id: ids pass through JavaScript in the front end, whose numbers
+/// hold whole numbers exactly only up to 2^53 - 1.
+pub const MAX_PROXY_ID: u64 = (1 << 53) - 1;
+
+/// An id that may be kept: 1 to `MAX_PROXY_ID`.
+fn usable_id(id: u64) -> bool {
+    (1..=MAX_PROXY_ID).contains(&id)
 }
 
-/// Gives every entry a distinct non-zero id; an entry with none (0) or with one an
-/// earlier entry already has gets the next free one. Ids already distinct stay.
+/// A new id no entry of `lists` has and above `seen` (the largest id ever handed out
+/// or seen, so an id is not reused while an old entry may still come back). When no id
+/// is left above, the smallest one no list uses.
+pub fn next_proxy_id(lists: &[&[ProxyEntry]], seen: u64) -> u64 {
+    let used = || lists.iter().flat_map(|list| list.iter().map(|p| p.id));
+    let highest = used()
+        .filter(|id| usable_id(*id))
+        .chain([seen.min(MAX_PROXY_ID)])
+        .max();
+    match highest.unwrap_or(0).checked_add(1) {
+        Some(next) if usable_id(next) => next,
+        // Nothing left above: the smallest id no list uses (there are far fewer entries
+        // than ids, so one is always found).
+        _ => (1..=MAX_PROXY_ID)
+            .find(|id| used().all(|u| u != *id))
+            .unwrap_or(MAX_PROXY_ID),
+    }
+}
+
+/// Gives every entry a distinct id between 1 and `MAX_PROXY_ID`; an entry with none,
+/// with one out of range or with one an earlier entry already has gets a new one.
+/// Ids already fine stay. Never panics, whatever the ids are.
 pub(super) fn assign_proxy_ids(list: &mut [ProxyEntry]) {
     let mut seen: Vec<u64> = Vec::with_capacity(list.len());
     let mut needs_id = Vec::new();
     for (index, proxy) in list.iter().enumerate() {
-        if proxy.id == 0 || seen.contains(&proxy.id) {
+        if !usable_id(proxy.id) || seen.contains(&proxy.id) {
             needs_id.push(index);
         } else {
             seen.push(proxy.id);
         }
     }
-    for (id, index) in (next_proxy_id(list)..).zip(needs_id) {
+    // Those to replace must not count as taken, so they are cleared first.
+    for &index in &needs_id {
+        list[index].id = 0;
+    }
+    for index in needs_id {
+        let id = next_proxy_id(&[list], 0);
         list[index].id = id;
     }
 }
@@ -133,8 +162,60 @@ mod tests {
         let mut again = list.clone();
         assign_proxy_ids(&mut again);
         assert_eq!(again, list, "a repaired list stays as it is");
-        assert_eq!(next_proxy_id(&list), 9);
-        assert_eq!(next_proxy_id(&[]), 1);
+        assert_eq!(next_proxy_id(&[&list], 0), 9);
+        assert_eq!(next_proxy_id(&[], 0), 1);
+    }
+
+    #[test]
+    fn ids_out_of_range_are_replaced_without_panicking() {
+        let mut list = vec![
+            with_id(u64::MAX, "a"),
+            with_id(MAX_PROXY_ID, "b"),
+            with_id(MAX_PROXY_ID + 1, "c"),
+            with_id(0, "d"),
+        ];
+        assign_proxy_ids(&mut list);
+        let got = ids(&list);
+        assert_eq!(got[1], MAX_PROXY_ID, "the largest usable id stays");
+        assert!(
+            got.iter().all(|id| (1..=MAX_PROXY_ID).contains(id)),
+            "{got:?}"
+        );
+        let mut distinct = got.clone();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), got.len(), "{got:?}");
+        // With the largest id taken, the next one is the smallest free one.
+        assert_eq!(
+            next_proxy_id(&[&[with_id(MAX_PROXY_ID, "x"), with_id(1, "y")]], 0),
+            2
+        );
+        assert_eq!(
+            next_proxy_id(&[], u64::MAX),
+            1,
+            "a broken mark cannot overflow"
+        );
+    }
+
+    #[test]
+    fn an_id_is_not_reused_while_its_entry_may_come_back() {
+        // Entry 3 was removed locally, but the removal is not confirmed yet.
+        let confirmed = vec![with_id(1, "a"), with_id(2, "b"), with_id(3, "c")];
+        let local = vec![with_id(1, "a"), with_id(2, "b")];
+        let new_id = next_proxy_id(&[&local, &confirmed], 3);
+        assert_eq!(new_id, 4);
+        // Even when every list has forgotten 3, the page's mark still has it.
+        assert_eq!(next_proxy_id(&[&local], 3), 4);
+        // The removal is dropped: entry 3 is back. The add and its host edit, applied on
+        // that list, touch only the new entry.
+        let mut back = confirmed.clone();
+        back.push(ProxyEntry {
+            id: new_id,
+            ..entry("", 8080)
+        });
+        assert!(edit_proxy(&mut back, new_id, |p| p.host = "new.example".into()));
+        assert_eq!(back[2], with_id(3, "c"), "the restored entry is untouched");
+        assert_eq!(back[3].host, "new.example");
     }
 
     #[test]
