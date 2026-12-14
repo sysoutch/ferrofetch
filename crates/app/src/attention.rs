@@ -54,7 +54,7 @@ pub fn on_event(app: &AppHandle, event: &EngineEvent) {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .wants_window(event, hidden);
     if wants {
-        window::show(app);
+        window::show(app, window::ShowBy::App);
     }
 }
 

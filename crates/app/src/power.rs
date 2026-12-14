@@ -62,7 +62,10 @@ pub trait PowerExecutor: Send + Sync {
 }
 
 /// The executor of this build: the real commands only in a release build that is not
-/// a test build.
+/// a test build. Integration tests (`crates/app/tests/*.rs`) link the library without
+/// `cfg(test)`, so in release this is the real one there: such tests must never build
+/// the when-finished control with this default; they pass `RecordingPower` (or their
+/// own fake) through `OnFinishControl::with_executor`.
 pub fn executor() -> Arc<dyn PowerExecutor> {
     #[cfg(all(not(debug_assertions), not(test)))]
     {

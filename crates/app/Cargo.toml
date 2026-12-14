@@ -12,6 +12,9 @@ name = "ferrofetch_app_lib"
 [[bin]]
 name = "ferrofetch"
 path = "src/main.rs"
+# No test harness for the binary: built with `cargo test --release` it would link the
+# release library without `cfg(test)`, which holds the real when-finished executor.
+test = false
 
 [dependencies]
 ferrofetch-core = { version = "0.1.0", path = "../core" }
@@ -26,8 +29,9 @@ tauri-plugin-single-instance = "2.5.5"
 tokio = { version = "1.54.2", features = ["rt", "sync", "fs", "io-util", "macros", "time"] }
 
 [target."cfg(windows)".dependencies]
-# Only to ask Windows where its system folder is (the when-finished commands).
-windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation"] }
+# To ask Windows where its system folder is (the when-finished commands), and to show
+# the window without activating it (a question or the countdown while in the tray).
+windows-sys = { version = "0.61", features = ["Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"

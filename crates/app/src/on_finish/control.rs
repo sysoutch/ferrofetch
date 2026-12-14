@@ -119,8 +119,9 @@ fn start_countdown(app: &AppHandle, control: &OnFinishControl, action: PowerActi
         action,
         cancel: cancel_tx,
     });
-    // A window hidden in the tray could not be cancelled from.
-    window::show(app);
+    // A window hidden in the tray could not be cancelled from: it comes back as a
+    // flashing taskbar button, without taking the keyboard from what the user types in.
+    window::show(app, window::ShowBy::App);
     let executor = Arc::clone(&control.executor);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {

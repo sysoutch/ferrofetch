@@ -59,7 +59,7 @@ pub fn run() {
         .manage(AttentionState::default())
         // Must be the first plugin: a second launch has to be caught before anything else starts.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            window::show(app);
+            window::show(app, window::ShowBy::User);
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 let Some(state) = app.try_state::<AppState>() else {
