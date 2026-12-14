@@ -167,7 +167,7 @@ const FIRST_PROMPT_ID: u64 = 1;
 
 impl Actor {
     pub fn new(parts: ActorParts) -> Actor {
-        let actor = Actor {
+        let mut actor = Actor {
             grabber: GrabberState::new(&parts.settings),
             verifications: Verifications::default(),
             extractions: Extractions::default(),
@@ -207,6 +207,7 @@ impl Actor {
             warnings: parts.warnings,
         };
         actor.apply_speed_limit();
+        actor.resolve_stored_folders();
         actor
     }
 

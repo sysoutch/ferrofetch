@@ -70,7 +70,13 @@ mod tests {
 
     /// Public `Engine` items that are not commands: they build or end the engine, or
     /// hand out the event receiver, or exist for the engine's own tests.
-    const NOT_COMMANDS: &[&str] = &["open", "subscribe", "shutdown", "abort_for_tests"];
+    const NOT_COMMANDS: &[&str] = &[
+        "open",
+        "subscribe",
+        "shutdown",
+        "abort_for_tests",
+        "fail_list_saves_for_tests",
+    ];
 
     /// What the shell offers beyond the engine.
     const SHELL_COMMANDS: &[&str] = &[

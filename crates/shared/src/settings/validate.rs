@@ -10,6 +10,7 @@ use serde_json::Value;
 use super::keys::{choices, default_of};
 use super::proxies::assign_proxy_ids;
 use super::{default_user_agent, Settings};
+use crate::paths::{is_absolute_folder, path_style, PathStyle};
 
 /// The smallest and largest value a number setting may take, both included.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,7 +90,8 @@ pub enum SettingProblem {
     TooLong(usize),
     /// Only plain characters (letters, digits, punctuation, spaces) are allowed.
     NotPlainText,
-    /// A folder must be a full path such as `D:\Downloads`.
+    /// A folder must be a full path of the system the engine runs on (`D:\Downloads`,
+    /// `/home/me/Downloads`).
     NotAbsolute,
     /// A host name cannot contain spaces.
     HasSpaces,
@@ -111,7 +113,8 @@ impl fmt::Display for SettingProblem {
                 "Only letters, digits, punctuation and spaces are allowed."
             ),
             SettingProblem::NotAbsolute => {
-                write!(f, "The folder must be a full path, such as D:\\Downloads.")
+                let example = path_style().unwrap_or(PathStyle::native()).example();
+                write!(f, "The folder must be a full path, such as {example}.")
             }
             SettingProblem::HasSpaces => write!(f, "A host name cannot contain spaces."),
         }
@@ -166,27 +169,20 @@ fn check_text(key: &str, text: &str) -> Result<(), SettingProblem> {
     }
 }
 
-/// A full Windows path: a drive with a separator (`D:\x`, `d:/x`) or a network share
-/// (`\\server\share`). Empty is refused: the engine would quietly keep the folder it has.
+/// A full folder path in the style of the system the engine runs on (`paths`). Empty
+/// is refused: the engine would quietly keep the folder it has.
 fn check_folder(text: &str) -> Result<(), SettingProblem> {
+    check_folder_as(text, path_style())
+}
+
+fn check_folder_as(text: &str, style: Option<PathStyle>) -> Result<(), SettingProblem> {
     if text.is_empty() {
         return Err(SettingProblem::Empty);
     }
     if text.chars().any(char::is_control) {
         return Err(SettingProblem::NotPlainText);
     }
-    let is_separator = |c: char| c == '\\' || c == '/';
-    let mut chars = text.chars();
-    let drive = matches!(
-        (chars.next(), chars.next(), chars.next()),
-        (Some(letter), Some(':'), Some(sep)) if letter.is_ascii_alphabetic() && is_separator(sep)
-    );
-    let mut chars = text.chars();
-    let share = matches!(
-        (chars.next(), chars.next(), chars.next()),
-        (Some(a), Some(b), Some(name)) if is_separator(a) && is_separator(b) && !is_separator(name)
-    );
-    if drive || share {
+    if is_absolute_folder(text, style) {
         Ok(())
     } else {
         Err(SettingProblem::NotAbsolute)
@@ -339,17 +335,35 @@ mod tests {
             Err(SettingProblem::Empty),
             "a page cannot empty it: the engine would silently keep the old one"
         );
-        assert_eq!(check_setting(dir, &json!("D:\\Downloads")), Ok(()));
-        assert_eq!(check_setting(dir, &json!("d:/x")), Ok(()));
-        assert_eq!(check_setting(dir, &json!("\\\\server\\share\\dl")), Ok(()));
+        let full = PathStyle::native().example();
+        assert_eq!(check_setting(dir, &json!(full)), Ok(()));
         assert_eq!(
             check_setting(dir, &json!("Downloads")),
             Err(SettingProblem::NotAbsolute)
         );
-        assert_eq!(
-            check_setting(dir, &json!("D:relative")),
-            Err(SettingProblem::NotAbsolute)
-        );
+    }
+
+    #[test]
+    fn a_folder_is_checked_in_the_style_of_the_system() {
+        let (win, unix) = (Some(PathStyle::Windows), Some(PathStyle::Unix));
+        for path in ["D:\\Downloads", "d:/x", "\\\\server\\share\\dl"] {
+            assert_eq!(check_folder_as(path, win), Ok(()), "{path}");
+            assert_eq!(check_folder_as(path, unix), Err(SettingProblem::NotAbsolute), "{path}");
+        }
+        for path in ["/home/me/Downloads", "/mnt/disk two"] {
+            assert_eq!(check_folder_as(path, unix), Ok(()), "{path}");
+            assert_eq!(check_folder_as(path, win), Err(SettingProblem::NotAbsolute), "{path}");
+        }
+        for style in [win, unix, None] {
+            assert_eq!(check_folder_as("Downloads", style), Err(SettingProblem::NotAbsolute));
+            assert_eq!(check_folder_as("D:relative", style), Err(SettingProblem::NotAbsolute));
+            assert_eq!(check_folder_as("", style), Err(SettingProblem::Empty));
+            assert_eq!(check_folder_as("/x\ny", style), Err(SettingProblem::NotPlainText));
+        }
+        // The page before the shell has said which system it is: either style passes,
+        // and the engine has the last word.
+        assert_eq!(check_folder_as("D:\\Downloads", None), Ok(()));
+        assert_eq!(check_folder_as("/home/me", None), Ok(()));
     }
 
     #[test]
@@ -446,7 +460,7 @@ mod tests {
         custom.general.max_downloads = 20;
         custom.general.max_retries = 0;
         custom.general.speed_limit_bps = Some(2048);
-        custom.general.download_dir = "E:\\dl".into();
+        custom.general.download_dir = PathStyle::native().example().into();
         custom.connection.user_agent = "Mozilla/5.0".into();
         let before = custom.clone();
         normalize_settings(&mut custom);

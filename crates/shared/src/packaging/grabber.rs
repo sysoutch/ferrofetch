@@ -3,6 +3,7 @@
 
 use url::Url;
 
+use crate::paths::resolve_save_folder;
 use crate::{AddLinksRequest, IntakeChoices, LinkInfo, Priority, Settings};
 
 use super::grouping::package_name_for;
@@ -122,9 +123,12 @@ pub fn place(
         ext,
         date,
     };
-    let save_to = expand_placeholders(&folder_template, &values)
-        .trim()
-        .to_string();
+    // Never relative: a typed or rule folder that is not a full path is a folder
+    // inside the download folder (`resolve_save_folder`).
+    let save_to = resolve_save_folder(
+        &expand_placeholders(&folder_template, &values),
+        &settings.general.download_dir,
+    );
 
     let chosen = (overrides.priority != Priority::Default).then_some(overrides.priority);
     Placement {

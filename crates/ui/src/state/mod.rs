@@ -16,7 +16,7 @@ pub mod totals;
 pub mod ui_prefs;
 
 use ferrofetch_shared::view::snapshot_loads::SnapshotLoads;
-use ferrofetch_shared::{Countdown, EngineEvent};
+use ferrofetch_shared::{set_page_path_style, AppInfo, Countdown, EngineEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::cell::{Cell, RefCell};
@@ -51,6 +51,9 @@ pub struct Stores {
     pub load: RwSignal<LoadState>,
     /// The when-finished countdown the shell is running, if any.
     pub countdown: RwSignal<Option<Countdown>>,
+    /// What the shell says about itself (version, data folder, path style); `None`
+    /// until it has answered.
+    pub app_info: RwSignal<Option<AppInfo>>,
 }
 
 thread_local! {
@@ -74,6 +77,7 @@ pub fn init() -> Stores {
         recent_folders: RecentFolders::new(),
         load: RwSignal::new(LoadState::Loading),
         countdown: RwSignal::new(None),
+        app_info: RwSignal::new(None),
     };
     STORES.with(|cell| cell.set(Some(stores)));
     stores.totals.start_idle_sampler();
@@ -121,6 +125,19 @@ pub fn connect() {
             .set(countdown.is_running().then_some(countdown));
     }));
     request_load();
+    load_app_info();
+}
+
+/// Asks the shell once what it is. Until it answers, a typed folder passes in either
+/// path style and the engine has the last word; an answer that never comes only means
+/// that stays so.
+fn load_app_info() {
+    spawn_local(async move {
+        if let Ok(info) = backend::app_info().await {
+            set_page_path_style(info.path_style);
+            stores().app_info.set(Some(info));
+        }
+    });
 }
 
 /// The Retry button of the failed-start screen.

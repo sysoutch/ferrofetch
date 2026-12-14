@@ -19,6 +19,16 @@ pub use validate::{
     TIMEOUT_BOUNDS,
 };
 
+/// The settings revision every run of the engine starts with.
+pub const FIRST_REVISION: u64 = 0;
+
+/// The revision after one more change to settings at `revision`. Checked: a counter
+/// that could not go up starts over instead of overflowing (out of reach in practice,
+/// since it starts at `FIRST_REVISION` each run).
+pub fn next_revision(revision: u64) -> u64 {
+    revision.checked_add(1).unwrap_or(FIRST_REVISION)
+}
+
 const DEFAULT_MAX_DOWNLOADS: u32 = 3;
 const DEFAULT_MAX_PER_HOST: u32 = 2;
 const DEFAULT_MAX_CHUNKS: u32 = 4;
@@ -293,6 +303,8 @@ pub struct Settings {
     /// save from the UI, a login added or removed, a learned archive password, the
     /// download folder filled in at first start). A save based on an older revision is
     /// refused (`SETTINGS_CHANGED_MEANWHILE`), so it cannot undo a change it never saw.
+    /// A counter of one run: the engine starts it at `FIRST_REVISION` every time it
+    /// loads the settings, whatever the file holds.
     pub revision: u64,
     pub general: GeneralSettings,
     pub connection: ConnectionSettings,

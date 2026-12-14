@@ -6,7 +6,7 @@ use std::hash::Hash;
 use std::time::Duration;
 
 use ferrofetch_shared::view::sort::{self, Column};
-use ferrofetch_shared::{normalize_settings, proxy_address, stale_proxy_passwords};
+use ferrofetch_shared::{normalize_settings, proxy_address, stale_proxy_passwords, PathStyle};
 use ferrofetch_shared::{
     AppInfo, Availability, EngineEvent, ExtractState, LinkId, LinkInfo, LinkPatch, LinkState,
     ListKind, LoginHost, MoveTarget, Notice, PackageId, PackageInfo, PackagePatch, Priority,
@@ -341,6 +341,8 @@ impl Model {
                 serde_json::to_value(AppInfo {
                     version: env!("CARGO_PKG_VERSION").into(),
                     data_dir: "(browser mock, nothing is saved)".into(),
+                    // The demo lists and their download folder are Windows paths.
+                    path_style: PathStyle::Windows,
                 })
                 .map_err(|e| e.to_string())?,
                 Vec::new(),

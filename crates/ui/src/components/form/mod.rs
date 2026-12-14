@@ -12,7 +12,9 @@ pub mod rule_test;
 use std::sync::Arc;
 
 use ferrofetch_shared::view::amounts::{parse_whole, AmountProblem};
-use ferrofetch_shared::{check_setting, key_value, set_key, SettingProblem, Settings};
+use ferrofetch_shared::{
+    check_setting, key_value, path_style, set_key, PathStyle, SettingProblem, Settings,
+};
 use leptos::prelude::*;
 use serde_json::Value;
 
@@ -60,7 +62,12 @@ pub fn problem_text(problem: &SettingProblem) -> String {
         SettingProblem::Empty => t(Key::ProblemEmpty).to_string(),
         SettingProblem::TooLong(max) => format!("{} {max}", t(Key::ProblemTooLong)),
         SettingProblem::NotPlainText => t(Key::ProblemNotPlain).to_string(),
-        SettingProblem::NotAbsolute => t(Key::ProblemNotAbsolute).to_string(),
+        SettingProblem::NotAbsolute => {
+            // An example in the style of the system the engine runs on (Windows' until
+            // the shell has said which that is).
+            let example = path_style().unwrap_or(PathStyle::Windows).example();
+            format!("{} {example}", t(Key::ProblemNotAbsolute))
+        }
         SettingProblem::HasSpaces => t(Key::ProblemHasSpaces).to_string(),
     }
 }

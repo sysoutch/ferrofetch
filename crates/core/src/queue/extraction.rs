@@ -627,7 +627,7 @@ impl Actor {
         }
         let mut settings = (*self.settings).clone();
         settings.extraction.passwords.push(password);
-        settings.revision += 1;
+        settings.revision = ferrofetch_shared::next_revision(settings.revision);
         self.settings = Arc::new(settings);
         self.save_settings_file().await;
         self.emit(EngineEvent::SettingsChanged(Box::new((*self.settings).clone())));

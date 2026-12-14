@@ -1,5 +1,6 @@
 //! Commands the front end sends to the engine.
 
+use crate::paths::PathStyle;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::ids::{LinkId, PackageId};
@@ -120,6 +121,9 @@ pub struct AppInfo {
     pub version: String,
     /// Where the list database and the settings file live.
     pub data_dir: String,
+    /// How the system the engine runs on writes paths; the page checks typed folders
+    /// against it (`set_page_path_style`).
+    pub path_style: PathStyle,
 }
 
 /// Every command the front end may invoke: one per public `Engine` method (same name,

@@ -6,8 +6,8 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use ferrofetch_shared::{
-    ExtractState, LinkId, LinkPatch, LinkState, ListKind, MoveTarget, PackageId, PackageInfo,
-    PackagePatch, Priority, Selection,
+    resolve_save_folder, ExtractState, LinkId, LinkPatch, LinkState, ListKind, MoveTarget, PackageId,
+    PackageInfo, PackagePatch, Priority, Selection,
 };
 
 use super::actor::{unix_now, Actor};
@@ -180,13 +180,35 @@ impl Actor {
         }
     }
 
+    /// Once, when the lists are loaded: a package stored with a folder that is not a
+    /// full path (lists saved before folders were resolved) gets the folder it resolves
+    /// to now, and that is saved, so a later change of the download folder does not
+    /// move it again.
+    pub(super) fn resolve_stored_folders(&mut self) {
+        let download_dir = self.settings.general.download_dir.clone();
+        let packages: Vec<PackageId> = self.model.all_packages().collect();
+        for id in packages {
+            let Some(p) = self.model.package_mut(id) else { continue };
+            let resolved = resolve_save_folder(&p.save_to, &download_dir);
+            if resolved != p.save_to {
+                p.save_to = resolved;
+                self.touch_package(id);
+            }
+        }
+    }
+
     /// A new folder takes the package's files along (a running transfer continues from
     /// the moved `.part`). The patch applies as a whole once the files are in place; if
     /// any cannot move, none of it applies.
-    pub(super) fn update_package(&mut self, patch: PackagePatch, reply: Reply) {
+    pub(super) fn update_package(&mut self, mut patch: PackagePatch, reply: Reply) {
         let id = patch.id;
         if self.model.package(id).is_none() {
             return self.reply(reply);
+        }
+        // The folder field is free text: what is not a full path is a folder inside
+        // the download folder, and an emptied field is the download folder.
+        if let Some(save_to) = patch.save_to.as_mut() {
+            *save_to = resolve_save_folder(save_to, &self.settings.general.download_dir);
         }
         let plan: Vec<Relocation> = match &patch.save_to {
             Some(save_to) => {

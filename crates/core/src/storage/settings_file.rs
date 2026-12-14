@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
-use ferrofetch_shared::Settings;
+use ferrofetch_shared::{Settings, FIRST_REVISION};
 
 use super::{Result, StorageError};
 
@@ -35,7 +35,10 @@ pub fn load_settings(data_dir: &Path) -> Result<LoadedSettings> {
             return Err(StorageError::Io(format!("cannot read {}: {e}", path.display())));
         }
     };
-    if let Ok(settings) = serde_json::from_slice(&bytes) {
+    if let Ok(mut settings) = serde_json::from_slice::<Settings>(&bytes) {
+        // The revision counts the changes of one run; what an earlier run (or an
+        // editor) left in the file says nothing about this one.
+        settings.revision = FIRST_REVISION;
         return Ok(LoadedSettings { settings, warning: None });
     }
     // Plain rename: on Windows it replaces an older `.bad` atomically, so

@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use ferrofetch_shared::{
-    normalize_settings, stale_proxy_passwords, EngineEvent, Notice, Settings, SETTINGS_CHANGED_MEANWHILE,
+    next_revision, normalize_settings, stale_proxy_passwords, EngineEvent, Notice, Settings, SETTINGS_CHANGED_MEANWHILE,
 };
 
 use super::actor::Actor;
@@ -30,7 +30,7 @@ impl Actor {
             new.general.download_dir.clone_from(&self.settings.general.download_dir);
         }
         new.login_hosts = self.settings.login_hosts.clone();
-        new.revision = self.settings.revision + 1;
+        new.revision = next_revision(self.settings.revision);
         let connection_changed = new.connection != self.settings.connection;
         let stale = stale_proxy_passwords(&self.settings.connection.proxies, &new.connection.proxies);
         let check_limits = (new.grabber.check_parallel, new.grabber.check_per_host);
@@ -120,7 +120,7 @@ impl Actor {
         .await;
         match result {
             Ok(Ok(mut settings)) => {
-                settings.revision = self.settings.revision + 1;
+                settings.revision = next_revision(self.settings.revision);
                 self.settings = Arc::new(settings);
                 self.save_settings_file().await;
                 self.emit(EngineEvent::SettingsChanged(Box::new((*self.settings).clone())));

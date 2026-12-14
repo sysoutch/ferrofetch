@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use ferrofetch_shared::{
-    normalize_settings, AddLinksRequest, EngineEvent, LinkId, LinkPatch, ListKind, MoveTarget, PackagePatch,
+    next_revision, normalize_settings, AddLinksRequest, EngineEvent, LinkId, LinkPatch, ListKind, MoveTarget, PackagePatch,
     Priority, PromptAnswer, RemoveMode, RunState, Selection, Settings, Snapshot,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
@@ -79,7 +79,7 @@ impl Engine {
         if settings.general.download_dir.trim().is_empty() {
             settings.general.download_dir = cfg.default_download_dir.display().to_string();
             // A change like any other: a save built on the settings before it is refused.
-            settings.revision += 1;
+            settings.revision = next_revision(settings.revision);
             let (dir, s) = (cfg.data_dir.clone(), settings.clone());
             if let Err(e) = blocking(move || save_settings(&dir, &s)).await? {
                 warnings.push(e.to_string());
