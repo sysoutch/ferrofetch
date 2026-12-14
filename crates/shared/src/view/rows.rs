@@ -266,7 +266,7 @@ pub fn link_matches(link: &LinkInfo, needle: &str) -> bool {
 }
 
 /// Whether `needle` is in the package's own name or comment.
-fn package_matches(pkg: &PackageInfo, needle: &str) -> bool {
+pub fn package_matches(pkg: &PackageInfo, needle: &str) -> bool {
     contains_any(&[&pkg.name, &pkg.comment], needle)
 }
 

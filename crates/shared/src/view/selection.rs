@@ -32,6 +32,19 @@ pub enum ListAction {
     SplitToNewPackage,
     /// Open file: a link row the user selected.
     OpenFile,
+    /// Link Grabber: add to downloads (and add and start). Each link moves or stays
+    /// by its own check, so only the shown links are sent.
+    Confirm,
+    /// Link Grabber: check again, each link on its own.
+    Recheck,
+    /// Link Grabber: read a web page link for the files it links to.
+    ScanPage,
+    /// Link Grabber: take a web page link as the file to download.
+    DownloadAnyway,
+    /// Link Grabber: the folder of a package.
+    SetSaveFolder,
+    /// Link Grabber: the archive password of a package.
+    SetPassword,
 }
 
 /// How an action treats a selected package whose links a search partly hides.
@@ -49,10 +62,10 @@ impl ListAction {
     pub fn scope(self) -> ActionScope {
         use ListAction::*;
         match self {
-            ForceStart | Stop | Enable | Disable | Retry | Reset | Remove | CopyUrl => {
-                ActionScope::ShownLinks
-            }
-            Move | Priority | Rename | OpenFolder | ExtractNow | Merge => ActionScope::Package,
+            ForceStart | Stop | Enable | Disable | Retry | Reset | Remove | CopyUrl | Confirm
+            | Recheck | ScanPage | DownloadAnyway => ActionScope::ShownLinks,
+            Move | Priority | Rename | OpenFolder | ExtractNow | Merge | SetSaveFolder
+            | SetPassword => ActionScope::Package,
             SplitToNewPackage | OpenFile => ActionScope::SelectedLinkRows,
         }
     }
@@ -570,12 +583,32 @@ mod tests {
             links: vec![],
         };
         for action in [
-            ForceStart, Stop, Enable, Disable, Retry, Reset, Remove, CopyUrl,
+            ForceStart,
+            Stop,
+            Enable,
+            Disable,
+            Retry,
+            Reset,
+            Remove,
+            CopyUrl,
+            Confirm,
+            Recheck,
+            ScanPage,
+            DownloadAnyway,
         ] {
             assert_eq!(action.scope(), ActionScope::ShownLinks, "{action:?}");
             assert_eq!(s.selection_for(action, &visible), shown, "{action:?}");
         }
-        for action in [Move, Priority, Rename, OpenFolder, ExtractNow, Merge] {
+        for action in [
+            Move,
+            Priority,
+            Rename,
+            OpenFolder,
+            ExtractNow,
+            Merge,
+            SetSaveFolder,
+            SetPassword,
+        ] {
             assert_eq!(action.scope(), ActionScope::Package, "{action:?}");
             assert_eq!(s.selection_for(action, &visible), whole, "{action:?}");
         }

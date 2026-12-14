@@ -1,5 +1,6 @@
 //! Sort keys for the list columns, so a column sort in the UI can become the real order.
 
+use ferrofetch_shared::view::sort::availability_rank;
 use ferrofetch_shared::{LinkInfo, LinkState, PackageInfo};
 
 use super::Model;
@@ -10,6 +11,8 @@ pub(crate) enum Column {
     Size,
     Host,
     Status,
+    /// The Link Grabber's check result, most downloadable first.
+    Availability,
     Speed,
     Eta,
     Loaded,
@@ -28,6 +31,7 @@ impl Column {
             "name" => Column::Name,
             "size" => Column::Size,
             "host" => Column::Host,
+            "availability" => Column::Availability,
             "status" => Column::Status,
             "speed" => Column::Speed,
             "eta" => Column::Eta,
@@ -98,6 +102,7 @@ pub(crate) fn link_key(link: &LinkInfo, package: &PackageInfo, column: Column) -
         Column::Size => number(link.size),
         Column::Host => text(&link.host),
         Column::Status => number(Some(status_rank(&link.state))),
+        Column::Availability => number(Some(availability_rank(link.availability))),
         Column::Speed => number(Some(link.speed_bps)),
         Column::Eta => number(link.eta_secs),
         Column::Loaded => number(Some(link.bytes_loaded)),
@@ -124,6 +129,7 @@ pub(crate) fn package_key(model: &Model, p: &PackageInfo, column: Column) -> Key
         Column::Size => number(all(|l| l.size.map(i128::from)).map(|v| v.iter().sum::<i128>())),
         Column::Host => text(links.first().map_or("", |l| l.host.as_str())),
         Column::Status => number(links.iter().map(|l| status_rank(&l.state)).min()),
+        Column::Availability => number(links.iter().map(|l| availability_rank(l.availability)).min()),
         Column::Speed => sum(|l| l.speed_bps),
         Column::Eta => number(links.iter().filter_map(|l| l.eta_secs).max()),
         Column::Loaded => sum(|l| l.bytes_loaded),
@@ -153,5 +159,51 @@ mod tests {
         assert_eq!(compare(&unknown, &small, false), Ordering::Greater);
         assert_eq!(Column::parse("colour"), None);
         assert_eq!(Column::parse("save_to"), Some(Column::SaveTo));
+    }
+
+    #[test]
+    fn availability_is_a_column() {
+        assert_eq!(Column::parse("availability"), Some(Column::Availability));
+        let mut link = ferrofetch_shared::LinkInfo {
+            id: ferrofetch_shared::LinkId(1),
+            package_id: ferrofetch_shared::PackageId(1),
+            url: "https://a.example/x".into(),
+            name: "x".into(),
+            host: "a.example".into(),
+            size: None,
+            state: LinkState::Queued,
+            availability: ferrofetch_shared::Availability::Offline,
+            enabled: true,
+            priority: Default::default(),
+            resumable: None,
+            checksum: None,
+            bytes_loaded: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            connections: 0,
+            added_at: 0,
+            finished_at: None,
+            comment: String::new(),
+            pending_intake: None,
+        };
+        let package = PackageInfo {
+            id: ferrofetch_shared::PackageId(1),
+            list: ferrofetch_shared::ListKind::Grabber,
+            name: "p".into(),
+            save_to: "C:/dl".into(),
+            comment: String::new(),
+            priority: Default::default(),
+            archive_password: None,
+            auto_extract: false,
+            extract_state: Default::default(),
+            links: vec![link.id],
+            added_at: 0,
+            finish_announced: false,
+            extracted: Vec::new(),
+        };
+        let offline = link_key(&link, &package, Column::Availability);
+        link.availability = ferrofetch_shared::Availability::Online;
+        let online = link_key(&link, &package, Column::Availability);
+        assert_eq!(compare(&online, &offline, true), Ordering::Less);
     }
 }

@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{LinkInfo, LinkState, PackageInfo, Priority};
+use crate::{Availability, LinkInfo, LinkState, PackageInfo, Priority};
 
 /// A column of the tree table. Serialises to the name `sort_list` accepts.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -17,6 +17,8 @@ pub enum Column {
     Size,
     Host,
     Status,
+    /// The Link Grabber's check result.
+    Availability,
     Speed,
     Eta,
     Loaded,
@@ -30,12 +32,13 @@ pub enum Column {
 
 impl Column {
     /// Every column, in their default order.
-    pub const ALL: [Column; 13] = [
+    pub const ALL: [Column; 14] = [
         Column::Name,
         Column::Size,
         Column::Loaded,
         Column::Host,
         Column::Status,
+        Column::Availability,
         Column::Speed,
         Column::Eta,
         Column::Connections,
@@ -53,6 +56,7 @@ impl Column {
             Column::Size => "size",
             Column::Host => "host",
             Column::Status => "status",
+            Column::Availability => "availability",
             Column::Speed => "speed",
             Column::Eta => "eta",
             Column::Loaded => "loaded",
@@ -109,6 +113,18 @@ pub fn status_rank(state: &LinkState) -> u8 {
     }
 }
 
+/// What can be downloaded first: online, unknown, web page, offline, unsupported (the
+/// order the Link Grabber's filter panel lists them in).
+pub fn availability_rank(a: Availability) -> u8 {
+    match a {
+        Availability::Online => 0,
+        Availability::Unknown => 1,
+        Availability::WebPage => 2,
+        Availability::Offline => 3,
+        Availability::Unsupported => 4,
+    }
+}
+
 /// Lowest first, as the engine ranks priorities.
 fn priority_rank(p: Priority) -> u8 {
     p as u8
@@ -129,6 +145,7 @@ pub fn link_key(link: &LinkInfo, save_to: &str, col: Column) -> SortKey {
         Column::Size => number(link.size),
         Column::Host => text(&link.host),
         Column::Status => number(Some(status_rank(&link.state))),
+        Column::Availability => number(Some(availability_rank(link.availability))),
         Column::Speed => number(Some(link.speed_bps)),
         Column::Eta => number(link.eta_secs),
         Column::Loaded => number(Some(link.bytes_loaded)),
@@ -156,6 +173,12 @@ pub fn package_key(p: &PackageInfo, links: &[&LinkInfo], col: Column) -> SortKey
         ),
         Column::Host => text(links.first().map_or("", |l| l.host.as_str())),
         Column::Status => number(links.iter().map(|l| status_rank(&l.state)).min()),
+        Column::Availability => number(
+            links
+                .iter()
+                .map(|l| availability_rank(l.availability))
+                .min(),
+        ),
         Column::Speed => sum(|l| l.speed_bps),
         Column::Eta => number(links.iter().filter_map(|l| l.eta_secs).max()),
         Column::Loaded => sum(|l| l.bytes_loaded),
@@ -252,6 +275,9 @@ mod tests {
         a.comment = "z".into();
         b.comment = "a".into();
         c.comment = "m".into();
+        a.availability = Availability::Offline;
+        b.availability = Availability::Online;
+        c.availability = Availability::Unknown;
         let links = [a, b, c];
         for col in Column::ALL {
             if col == Column::SaveTo {
@@ -318,6 +344,15 @@ mod tests {
         assert_eq!(
             package_key(&pa, &a, Column::Finished),
             SortKey::Number(Some(9))
+        );
+        // Availability: the package's most downloadable link.
+        let mut l21 = link(21, 2);
+        l21.availability = Availability::WebPage;
+        let mut l22 = link(22, 2);
+        l22.availability = Availability::Offline;
+        assert_eq!(
+            package_key(&pb, &[&l21, &l22], Column::Availability),
+            SortKey::Number(Some(2))
         );
         // Save to is the package's own folder.
         assert_eq!(
