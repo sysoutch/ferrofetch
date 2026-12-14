@@ -111,14 +111,16 @@ impl TableState {
             if needle.trim().is_empty() {
                 return flatten(&order, &pkgs, &expanded, &|_| true);
             }
-            // While searching, link content is read tracked so a rename is found; the
-            // memo only passes a different row list on.
+            // While searching, the links' text is followed through the search
+            // revision (and the map, for links added or removed), never the links
+            // themselves: a progress tick does not re-run this.
+            lists.search_revision.track();
             lists.links.with(|links| {
                 let visible = |id: LinkId| {
                     links
                         .get(&id)
                         .and_then(|signal| {
-                            signal.try_with(|link| {
+                            signal.try_with_untracked(|link| {
                                 pkgs.get(&link.package_id)
                                     .is_some_and(|p| matches_search(link, p, &needle))
                             })

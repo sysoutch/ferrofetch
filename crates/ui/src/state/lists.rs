@@ -32,6 +32,10 @@ pub struct Lists {
     pub links: RwSignal<HashMap<LinkId, RwSignal<LinkInfo>>>,
     /// Package order of each list, as the engine reports it.
     pub order: PerList<RwSignal<Vec<PackageId>>>,
+    /// Goes up whenever a link's searchable text (name, host, URL, comment) changes.
+    /// The search follows this instead of the links themselves, so a progress tick
+    /// never re-runs it.
+    pub search_revision: RwSignal<u64>,
 }
 
 impl Lists {
@@ -43,6 +47,7 @@ impl Lists {
                 grabber: RwSignal::new(Vec::new()),
                 downloads: RwSignal::new(Vec::new()),
             },
+            search_revision: RwSignal::new(0),
         }
     }
 
@@ -75,10 +80,12 @@ impl Lists {
 
         let mut old_links = self.links.get_untracked();
         let mut new_links = HashMap::with_capacity(links.len());
+        let mut text_changed = false;
         for info in links {
             let id = info.id;
             let signal = match old_links.remove(&id) {
                 Some(signal) => {
+                    text_changed |= signal.with_untracked(|old| !same_search_text(old, &info));
                     set_if_changed(signal, info);
                     signal
                 }
@@ -89,6 +96,9 @@ impl Lists {
 
         self.packages.set(new_packages);
         self.links.set(new_links);
+        if text_changed {
+            self.bump_search_revision();
+        }
         set_if_changed(self.order.grabber, grabber);
         set_if_changed(self.order.downloads, downloads);
         dispose_later(old_packages.into_values().collect());
@@ -130,12 +140,21 @@ impl Lists {
 
     pub fn upsert_links(&self, links: Vec<LinkInfo>) {
         let mut added = Vec::new();
+        let mut text_changed = false;
         for info in links {
             let existing = self.links.with_untracked(|m| m.get(&info.id).copied());
             match existing {
-                Some(signal) => set_if_changed(signal, info),
+                Some(signal) => {
+                    if signal.with_untracked(|old| !same_search_text(old, &info)) {
+                        text_changed = true;
+                    }
+                    set_if_changed(signal, info);
+                }
                 None => added.push(info),
             }
+        }
+        if text_changed {
+            self.bump_search_revision();
         }
         if !added.is_empty() {
             self.links.update(|map| {
@@ -212,6 +231,17 @@ impl Lists {
             })
         })
     }
+}
+
+impl Lists {
+    fn bump_search_revision(&self) {
+        self.search_revision.update(|r| *r = r.wrapping_add(1));
+    }
+}
+
+/// Whether two versions of a link read the same to the search.
+fn same_search_text(a: &LinkInfo, b: &LinkInfo) -> bool {
+    a.name == b.name && a.host == b.host && a.url == b.url && a.comment == b.comment
 }
 
 fn set_if_changed<T: PartialEq + Send + Sync + 'static>(signal: RwSignal<T>, value: T) {
