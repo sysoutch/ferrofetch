@@ -253,6 +253,14 @@ impl Engine {
         self.call(|r| Command::RemoveLogin(host, r)).await
     }
 
+    /// Unpacks the archives of the selected packages (and of the packages of selected
+    /// links) now, whether or not auto-extract is on and whether or not they were
+    /// unpacked before. A package with no complete archive among its finished files is
+    /// left alone.
+    pub async fn extract_now(&self, sel: Selection) {
+        self.call(|r| Command::ExtractNow(sel, r)).await
+    }
+
     pub async fn answer_prompt(&self, id: u64, answer: PromptAnswer) {
         self.call(|r| Command::AnswerPrompt(id, answer, r)).await
     }

@@ -11,6 +11,7 @@ mod config;
 mod confirm;
 mod control;
 mod dirty;
+mod extraction;
 mod grabber;
 mod grouper;
 mod holds;
@@ -70,6 +71,7 @@ pub(crate) enum Command {
     ScanPage(LinkId, Reply),
     DownloadAnyway(LinkId, Reply),
     Recheck(Selection, Reply),
+    ExtractNow(Selection, Reply),
     Shutdown(Reply),
 }
 
@@ -96,6 +98,10 @@ pub(crate) enum Internal {
     ChecksumFile { link: LinkId, token: u64, text: Result<String, String> },
     /// A finished file was hashed against the checksum it is expected to have.
     Verified { link: LinkId, token: u64, outcome: checksums::VerifyOutcome },
+    /// The archive being unpacked by extraction run `run` is `percent` done.
+    ExtractProgress { run: u64, percent: u8 },
+    /// Extraction run `run` has ended (unpacked, failed, or stopped).
+    Extracted { run: u64, report: extraction::ExtractReport },
 }
 
 pub(crate) enum Msg {

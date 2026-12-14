@@ -20,6 +20,7 @@ use url::Url;
 
 use super::checksums::Verifications;
 use super::dirty::Dirty;
+use super::extraction::Extractions;
 use super::grabber::GrabberState;
 use super::holds::{self, Holds, Touch};
 use super::relocate::PendingMove;
@@ -96,6 +97,8 @@ pub(crate) struct Actor {
     pub(super) grabber: GrabberState,
     /// Checksum files being read and files being verified after their download.
     pub(super) verifications: Verifications,
+    /// Packages waiting to be unpacked, being unpacked, or waiting for a password.
+    pub(super) extractions: Extractions,
     pub(super) run_state: RunState,
     /// Whether this run started anything, so stopping on an empty queue is not
     /// announced as "all finished".
@@ -112,7 +115,7 @@ pub(crate) struct Actor {
     file_jobs: Vec<watch::Receiver<()>>,
     /// Set on shutdown: copies across volumes stop between blocks.
     pub(super) file_cancel: Arc<AtomicBool>,
-    shutting_down: bool,
+    pub(super) shutting_down: bool,
     pub(super) waiting: HashMap<LinkId, Waiting>,
     /// Attempt number the next run of a link continues with, after a retry wait.
     pub(super) retry_attempt: HashMap<LinkId, u32>,
@@ -158,6 +161,7 @@ impl Actor {
         let actor = Actor {
             grabber: GrabberState::new(&parts.settings),
             verifications: Verifications::default(),
+            extractions: Extractions::default(),
             model: parts.model,
             settings: Arc::new(parts.settings),
             data_dir: parts.data_dir,
@@ -238,6 +242,9 @@ impl Actor {
         match msg {
             Msg::Command(Command::Shutdown(reply)) => return Flow::Exit(Some(reply)),
             Msg::Command(cmd) => {
+                // An extraction of what the command changes stops first; the command
+                // then waits for it like for any file work.
+                self.yield_extractions(&cmd);
                 let prompt_link = match &cmd {
                     Command::AnswerPrompt(id, ..) => self.prompts.get(id).map(|p| p.link),
                     _ => None,
@@ -252,14 +259,14 @@ impl Actor {
                 }
             }
             Msg::Internal(internal) => {
-                self.internal(internal);
+                self.internal(internal).await;
                 self.unpark().await;
             }
         }
         Flow::Continue
     }
 
-    fn internal(&mut self, msg: Internal) {
+    async fn internal(&mut self, msg: Internal) {
         match msg {
             Internal::Renamed { link, run, name } => self.on_renamed(link, run, name),
             Internal::Ended { link, run, outcome } => self.on_ended(link, run, outcome),
@@ -271,6 +278,8 @@ impl Actor {
             Internal::Scanned { link, gen, found } => self.on_scanned(link, gen, found),
             Internal::ChecksumFile { link, token, text } => self.on_checksum_file(link, token, text),
             Internal::Verified { link, token, outcome } => self.on_verified(link, token, outcome),
+            Internal::ExtractProgress { run, percent } => self.on_extract_progress(run, percent),
+            Internal::Extracted { run, report } => self.on_extracted(run, report).await,
         }
     }
 
@@ -281,6 +290,7 @@ impl Actor {
         }
         let parked = std::mem::take(&mut self.parked);
         for (touch, cmd) in parked {
+            self.yield_extractions(&cmd);
             let behind = self.parked.iter().any(|(p, _)| p.overlaps(&touch));
             if self.holds.blocks(&touch) || behind {
                 self.parked.push((touch, cmd));
@@ -368,6 +378,10 @@ impl Actor {
             }
             Command::Recheck(sel, reply) => {
                 self.recheck(sel);
+                self.reply(reply);
+            }
+            Command::ExtractNow(sel, reply) => {
+                self.extract_now(sel);
                 self.reply(reply);
             }
             // Handled by the loop before any command is run.
@@ -521,6 +535,7 @@ impl Actor {
         // Commands and reports call this as their last step. A package they completed
         // is announced before the idle check below can announce the whole run as done.
         self.judge_affected();
+        self.pump_extractions();
         if matches!(self.run_state, RunState::Running | RunState::Paused) {
             let mut per_host: HashMap<String, usize> = HashMap::new();
             for r in self.running.values() {
@@ -831,10 +846,11 @@ impl Actor {
         self.package_finished(package, name);
     }
 
-    /// Every enabled link of the package is finished or skipped, at least one finished.
-    /// Task 10 starts extraction here.
-    fn package_finished(&mut self, _package: PackageId, name: String) {
+    /// Every enabled link of the package is finished or skipped, at least one finished:
+    /// announced, and its archives queued for unpacking (see `extraction.rs`).
+    fn package_finished(&mut self, package: PackageId, name: String) {
         self.emit(EngineEvent::Notice(Notice::PackageFinished { name }));
+        self.extract_finished(package);
     }
 
     fn start_wait(&mut self, id: LinkId, run: u64, wait: Duration, attempt: u32) {
@@ -956,6 +972,7 @@ impl Actor {
     async fn shutdown(&mut self, rx: &mut UnboundedReceiver<Msg>) {
         self.shutting_down = true;
         self.file_cancel.store(true, Ordering::SeqCst);
+        self.stop_extractions();
         let ids: Vec<LinkId> = self.running.keys().copied().collect();
         self.stop_runs(&ids, Intent::Requeue, LinkState::Queued);
         self.set_run_state(RunState::Stopped);
@@ -975,7 +992,7 @@ impl Actor {
             while let Ok(msg) = rx.try_recv() {
                 read_any = true;
                 match msg {
-                    Msg::Internal(internal) => self.internal(internal),
+                    Msg::Internal(internal) => self.internal(internal).await,
                     // Arrived after the shutdown: not run, the caller sees the engine closed.
                     Msg::Command(_) => {}
                 }

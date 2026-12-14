@@ -949,3 +949,664 @@ async fn rar_password_secret_fixture() {
     let outcome = unpack(&set, &d.out, &["wrong", "secret"], false).await.unwrap();
     assert_eq!(outcome.password_used.as_deref(), Some("secret"));
 }
+
+// ================================================================ the engine
+
+mod engine {
+    use super::*;
+
+    use std::sync::Arc;
+
+    use ferrofetch_core::engine::{Engine, EngineConfig};
+    use ferrofetch_core::plugins::Registry;
+    use ferrofetch_core::storage::MemorySecrets;
+    use ferrofetch_shared::{
+        AddLinksRequest, EngineEvent, ExtractState, ExtractTarget, LinkInfo, LinkState, ListKind, Notice,
+        PackageInfo, Priority, PromptAnswer, PromptKind, RemoveMode, Selection, Settings, Snapshot, UserPrompt,
+    };
+    use ferrofetch_testserver::{Behaviour, TestServer};
+    use tokio::sync::broadcast::error::RecvError;
+    use tokio::sync::broadcast::Receiver;
+
+    pub(super) struct H {
+        pub engine: Engine,
+        pub rx: Receiver<EngineEvent>,
+        pub server: TestServer,
+        pub data: TempDir,
+        pub downloads: PathBuf,
+    }
+
+    fn config(data: &Path, downloads: &Path) -> EngineConfig {
+        EngineConfig {
+            data_dir: data.to_path_buf(),
+            default_download_dir: downloads.to_path_buf(),
+            secrets: Arc::new(MemorySecrets::default()),
+            retry_scale_ms: Some(10),
+            registry: Arc::new(Registry::with_builtin()),
+        }
+    }
+
+    pub(super) async fn harness() -> H {
+        let data = TempDir::new().unwrap();
+        let downloads = data.path().join("downloads");
+        let engine = Engine::open(config(&data.path().join("engine"), &downloads)).await.unwrap();
+        let rx = engine.subscribe();
+        let h = H { engine, rx, server: TestServer::start().await, data, downloads };
+        h.settings(|s| {
+            s.general.max_chunks = 1;
+            // Links go straight to Downloads once checked.
+            s.grabber.auto_add = true;
+        })
+        .await;
+        h
+    }
+
+    impl H {
+        pub async fn settings(&self, f: impl FnOnce(&mut Settings)) {
+            let mut s = self.engine.snapshot().await.settings;
+            f(&mut s);
+            self.engine.update_settings(s).await;
+        }
+
+        /// Serves `bytes` as `/name`; the downloaded file is `name`.
+        pub fn serve(&self, name: &str, bytes: Vec<u8>) -> String {
+            self.server.add_file(&format!("/{name}"), bytes, Behaviour::default())
+        }
+
+        /// Adds the files as one package in Downloads; returns it with its links.
+        pub async fn add(
+            &mut self,
+            package: &str,
+            urls: &[String],
+            password: Option<&str>,
+            auto_extract: Option<bool>,
+        ) -> (PackageInfo, Vec<LinkInfo>) {
+            let req = AddLinksRequest {
+                text: urls.join("\n"),
+                save_to: None,
+                package_name: Some(package.to_string()),
+                archive_password: password.map(str::to_string),
+                priority: Priority::Default,
+                auto_extract,
+                auto_start: false,
+            };
+            self.engine.add_links(req).await.unwrap();
+            let wanted: Vec<String> = urls.to_vec();
+            let snap = self
+                .until("the links in Downloads", |s| {
+                    wanted.iter().all(|u| {
+                        s.links.iter().any(|l| {
+                            &l.url == u
+                                && s.packages.iter().any(|p| p.id == l.package_id && p.list == ListKind::Downloads)
+                        })
+                    })
+                })
+                .await;
+            let p = snap
+                .packages
+                .iter()
+                .find(|p| p.name == package && p.list == ListKind::Downloads)
+                .unwrap()
+                .clone();
+            let links = p.links.iter().map(|id| snap.links.iter().find(|l| l.id == *id).unwrap().clone()).collect();
+            (p, links)
+        }
+
+        /// The first snapshot for which `f` holds, checked again after every event.
+        pub async fn until(&mut self, what: &str, f: impl Fn(&Snapshot) -> bool) -> Snapshot {
+            let deadline = tokio::time::Instant::now() + WAIT;
+            loop {
+                let snap = self.engine.snapshot().await;
+                if f(&snap) {
+                    return snap;
+                }
+                match tokio::time::timeout_at(deadline, self.rx.recv()).await {
+                    Ok(Ok(_)) | Ok(Err(RecvError::Lagged(_))) => {}
+                    Ok(Err(RecvError::Closed)) => panic!("event stream closed waiting for {what}"),
+                    Err(_) => panic!("timed out waiting for {what}; packages: {:?}", states(&snap)),
+                }
+            }
+        }
+
+        pub fn target(&self, name: &str) -> PathBuf {
+            self.downloads.join(name)
+        }
+    }
+
+    fn states(snap: &Snapshot) -> Vec<(String, ExtractState, Vec<LinkState>)> {
+        snap.packages
+            .iter()
+            .map(|p| {
+                let links = snap.links.iter().filter(|l| l.package_id == p.id).map(|l| l.state.clone()).collect();
+                (p.name.clone(), p.extract_state.clone(), links)
+            })
+            .collect()
+    }
+
+    fn package<'a>(snap: &'a Snapshot, p: &PackageInfo) -> &'a PackageInfo {
+        snap.packages.iter().find(|x| x.id == p.id).expect("package in snapshot")
+    }
+
+    fn state(snap: &Snapshot, p: &PackageInfo) -> ExtractState {
+        package(snap, p).extract_state.clone()
+    }
+
+    fn ended(snap: &Snapshot, p: &PackageInfo) -> bool {
+        matches!(state(snap, p), ExtractState::Done | ExtractState::Failed { .. })
+    }
+
+    fn pkgs(ps: &[&PackageInfo]) -> Selection {
+        Selection { packages: ps.iter().map(|p| p.id).collect(), links: vec![] }
+    }
+
+    fn links(ls: &[&LinkInfo]) -> Selection {
+        Selection { packages: vec![], links: ls.iter().map(|l| l.id).collect() }
+    }
+
+    /// Next event matching `f`, skipping others; fails after `WAIT`.
+    async fn wait_for(rx: &mut Receiver<EngineEvent>, mut f: impl FnMut(&EngineEvent) -> bool) -> EngineEvent {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                match rx.recv().await {
+                    Ok(e) if f(&e) => return e,
+                    Ok(_) | Err(RecvError::Lagged(_)) => {}
+                    Err(RecvError::Closed) => panic!("event stream closed"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for an event")
+    }
+
+    async fn next_prompt(rx: &mut Receiver<EngineEvent>) -> UserPrompt {
+        match wait_for(rx, |e| matches!(e, EngineEvent::Prompt(_))).await {
+            EngineEvent::Prompt(p) => p,
+            _ => unreachable!(),
+        }
+    }
+
+    /// The extract states the event stream reported for `p`, in order, until `stop`.
+    async fn extract_states_until(
+        rx: &mut Receiver<EngineEvent>,
+        p: &PackageInfo,
+        stop: impl Fn(&ExtractState) -> bool,
+    ) -> Vec<ExtractState> {
+        let mut seen: Vec<ExtractState> = Vec::new();
+        wait_for(rx, |e| {
+            if let EngineEvent::PackagesUpserted(ps) = e {
+                for x in ps.iter().filter(|x| x.id == p.id) {
+                    if seen.last() != Some(&x.extract_state) {
+                        seen.push(x.extract_state.clone());
+                    }
+                }
+            }
+            seen.last().is_some_and(&stop)
+        })
+        .await;
+        seen
+    }
+
+    /// Waits for `Done` and checks the way there: idle while downloading, then only
+    /// `Extracting`. Returns the states from the first `Extracting` on.
+    async fn extracting_then_done(rx: &mut Receiver<EngineEvent>, p: &PackageInfo) -> Vec<ExtractState> {
+        let seen = extract_states_until(rx, p, |s| *s == ExtractState::Done).await;
+        let from: Vec<ExtractState> = seen.iter().skip_while(|s| **s == ExtractState::Idle).cloned().collect();
+        assert!(matches!(from.first(), Some(ExtractState::Extracting { .. })), "{seen:?}");
+        assert!(
+            from[..from.len() - 1].iter().all(|s| matches!(s, ExtractState::Extracting { .. })),
+            "{seen:?}"
+        );
+        from
+    }
+
+    fn warnings(events: &[EngineEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                EngineEvent::Notice(Notice::Warning { text }) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Every event already waiting in `rx`.
+    fn drain(rx: &mut Receiver<EngineEvent>) -> Vec<EngineEvent> {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            out.push(e);
+        }
+        out
+    }
+
+    fn no_temp_files(dir: &Path) {
+        let left: Vec<String> =
+            tree(dir).into_iter().map(|(n, _)| n).filter(|n| n.ends_with(EXTRACT_TEMP_SUFFIX)).collect();
+        assert!(left.is_empty(), "temporary files left: {left:?}");
+    }
+
+    fn small() -> Vec<(String, Vec<u8>)> {
+        vec![("inside/one.txt".into(), b"one".to_vec()), ("two.bin".into(), data(5000, 2))]
+    }
+
+    fn big() -> Vec<(String, Vec<u8>)> {
+        vec![("first.txt".into(), b"first".to_vec()), ("huge.bin".into(), data(EXTRACT_BLOCK * 4, 6))]
+    }
+
+    fn damaged(mut bytes: Vec<u8>) -> Vec<u8> {
+        let at = bytes.len() / 2;
+        bytes[at..at + 64].iter_mut().for_each(|b| *b ^= 0x5a);
+        bytes
+    }
+
+    // ------------------------------------------------------------ the brief's tests
+
+    #[tokio::test]
+    async fn package_extracts_when_all_links_finish() {
+        let mut h = harness().await;
+        let urls = vec![h.serve("a.zip", zip_bytes(&small(), None)), h.serve("readme.txt", b"read me".to_vec())];
+        let (p, _) = h.add("pack", &urls, None, None).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        let seen = extracting_then_done(&mut rx, &p).await;
+        let percents: Vec<u8> = seen
+            .iter()
+            .filter_map(|s| match s {
+                ExtractState::Extracting { percent } => Some(*percent),
+                _ => None,
+            })
+            .collect();
+        assert!(percents.windows(2).all(|w| w[0] < w[1]), "{percents:?}");
+        assert_eq!(std::fs::read(h.target("inside/one.txt")).unwrap(), b"one");
+        assert_eq!(std::fs::read(h.target("two.bin")).unwrap(), data(5000, 2));
+        let snap = h.engine.snapshot().await;
+        assert_eq!(package(&snap, &p).extracted, vec!["a.zip".to_string()]);
+        // Kept: delete_archives is off by default.
+        assert!(h.target("a.zip").exists());
+        no_temp_files(&h.downloads);
+    }
+
+    #[tokio::test]
+    async fn subfolder_per_archive_target() {
+        let mut h = harness().await;
+        h.settings(|s| s.extraction.target = ExtractTarget::SubfolderPerArchive).await;
+        let urls = vec![
+            h.serve("Movie.Pack.part1.rar", std::fs::read(fixture("unrar-crate-version.rar")).unwrap()),
+            h.serve("b.7z", sevenz_bytes(&small(), None)),
+        ];
+        // An existing folder of that name is used, not a new unique one.
+        std::fs::create_dir_all(h.target("b")).unwrap();
+        let (p, _) = h.add("pack", &urls, None, None).await;
+        h.engine.start().await;
+        h.until("done", |s| ended(s, &p)).await;
+        assert_eq!(state(&h.engine.snapshot().await, &p), ExtractState::Done);
+        assert_eq!(std::fs::read(h.target("Movie.Pack/VERSION")).unwrap(), b"unrar-0.4.0");
+        assert_eq!(std::fs::read(h.target("b/inside/one.txt")).unwrap(), b"one");
+        assert!(!h.target("inside").exists() && !h.target("VERSION").exists());
+    }
+
+    #[tokio::test]
+    async fn delete_archives_after_success() {
+        let mut h = harness().await;
+        h.settings(|s| s.extraction.delete_archives = true).await;
+        let parts = {
+            let tmp = TempDir::new().unwrap();
+            let paths = write_pieces(tmp.path(), "a.7z", &sevenz_bytes(&small(), None), 2);
+            paths.iter().map(|p| std::fs::read(p).unwrap()).collect::<Vec<_>>()
+        };
+        let urls = vec![h.serve("a.7z.001", parts[0].clone()), h.serve("a.7z.002", parts[1].clone())];
+        let (p, l) = h.add("pack", &urls, None, None).await;
+        h.engine.start().await;
+        h.until("done", |s| ended(s, &p)).await;
+        let snap = h.engine.snapshot().await;
+        assert_eq!(state(&snap, &p), ExtractState::Done);
+        assert!(h.target("two.bin").exists());
+        assert!(!h.target("a.7z.001").exists() && !h.target("a.7z.002").exists(), "every part is deleted");
+        for link in &l {
+            let now = snap.links.iter().find(|x| x.id == link.id).unwrap();
+            assert_eq!(now.state, LinkState::Finished, "the links stay");
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_archives_not_after_failure() {
+        let mut h = harness().await;
+        h.settings(|s| s.extraction.delete_archives = true).await;
+        let urls = vec![h.serve("bad.zip", damaged(zip_bytes(&big(), None)))];
+        let (p, _) = h.add("pack", &urls, None, None).await;
+        h.engine.start().await;
+        h.until("failed", |s| ended(s, &p)).await;
+        assert!(matches!(state(&h.engine.snapshot().await, &p), ExtractState::Failed { .. }));
+        assert!(h.target("bad.zip").exists());
+        no_temp_files(&h.downloads);
+    }
+
+    #[tokio::test]
+    async fn needs_password_prompts_and_continues() {
+        let mut h = harness().await;
+        let urls = vec![h.serve("s.zip", zip_bytes(&small(), Some("secret")))];
+        let (p, _) = h.add("pack", &urls, None, None).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        let UserPrompt { id, kind } = next_prompt(&mut rx).await;
+        assert_eq!(kind, PromptKind::ArchivePassword { archive: "s.zip".into() });
+        assert_eq!(state(&h.engine.snapshot().await, &p), ExtractState::NeedsPassword { prompt_id: id });
+        h.engine.answer_prompt(id, PromptAnswer::Password("secret".into())).await;
+        wait_for(&mut rx, |e| *e == EngineEvent::PromptClosed(id)).await;
+        let snap = h.until("done", |s| ended(s, &p)).await;
+        assert_eq!(state(&snap, &p), ExtractState::Done);
+        assert_eq!(std::fs::read(h.target("inside/one.txt")).unwrap(), b"one");
+        assert_eq!(snap.settings.extraction.passwords, vec!["secret".to_string()]);
+        let changed = drain(&mut rx).into_iter().any(|e| {
+            matches!(e, EngineEvent::SettingsChanged(s) if s.extraction.passwords == ["secret".to_string()])
+        });
+        assert!(changed, "the new password is announced with the settings");
+    }
+
+    #[tokio::test]
+    async fn package_password_is_tried_first() {
+        let mut h = harness().await;
+        h.settings(|s| s.extraction.passwords = vec!["saved-1".into(), "saved-2".into()]).await;
+        let urls = vec![h.serve("s.zip", zip_bytes(&small(), Some("pkgpw")))];
+        let (p, _) = h.add("pack", &urls, Some("pkgpw"), None).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        h.until("done", |s| ended(s, &p)).await;
+        let snap = h.engine.snapshot().await;
+        assert_eq!(state(&snap, &p), ExtractState::Done);
+        assert!(!drain(&mut rx).iter().any(|e| matches!(e, EngineEvent::Prompt(_))), "no question");
+        // Only a password the user typed in answer to the question joins the saved list.
+        assert_eq!(snap.settings.extraction.passwords, vec!["saved-1".to_string(), "saved-2".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn extraction_disabled_per_package_and_globally() {
+        for global in [false, true] {
+            let mut h = harness().await;
+            h.settings(|s| s.extraction.enabled = global).await;
+            let urls = vec![h.serve("a.zip", zip_bytes(&small(), None))];
+            // Globally off: the package takes the global default; globally on: off for
+            // this package only.
+            let per_package = if global { Some(false) } else { Some(true) };
+            let (p, _) = h.add("pack", &urls, None, per_package).await;
+            let mut rx = h.engine.subscribe();
+            h.engine.start().await;
+            wait_for(&mut rx, |e| matches!(e, EngineEvent::Notice(Notice::PackageFinished { .. }))).await;
+            // An extraction starts in the same step that announces the package.
+            let snap = h.engine.snapshot().await;
+            assert_eq!(state(&snap, &p), ExtractState::Idle, "global {global}");
+            assert!(package(&snap, &p).extracted.is_empty());
+            assert!(!h.target("two.bin").exists());
+        }
+    }
+
+    // ------------------------------------------------------------ beyond the brief
+
+    #[tokio::test]
+    async fn a_repeated_package_finished_does_not_unpack_again() {
+        let mut h = harness().await;
+        let urls = vec![h.serve("a.zip", zip_bytes(&small(), None)), h.serve("b.txt", b"b".to_vec())];
+        let (p, l) = h.add("pack", &urls, None, None).await;
+        h.engine.start().await;
+        h.until("done", |s| ended(s, &p)).await;
+        std::fs::remove_file(h.target("two.bin")).unwrap();
+        let mut rx = h.engine.subscribe();
+        // A finished link disabled and enabled again: the package is announced again.
+        h.engine.set_enabled(links(&[&l[0]]), false).await;
+        h.engine.set_enabled(links(&[&l[0]]), true).await;
+        wait_for(&mut rx, |e| matches!(e, EngineEvent::Notice(Notice::PackageFinished { .. }))).await;
+        let snap = h.engine.snapshot().await;
+        assert_eq!(state(&snap, &p), ExtractState::Done);
+        assert!(!h.target("two.bin").exists(), "not unpacked again");
+        let extracting = drain(&mut rx).iter().any(|e| {
+            matches!(e, EngineEvent::PackagesUpserted(ps)
+                if ps.iter().any(|x| x.id == p.id && matches!(x.extract_state, ExtractState::Extracting { .. })))
+        });
+        assert!(!extracting);
+    }
+
+    #[tokio::test]
+    async fn extract_now_unpacks_again_and_works_with_auto_extract_off() {
+        let mut h = harness().await;
+        let urls = vec![h.serve("a.zip", zip_bytes(&small(), None))];
+        let (p, l) = h.add("pack", &urls, None, Some(false)).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        wait_for(&mut rx, |e| matches!(e, EngineEvent::Notice(Notice::PackageFinished { .. }))).await;
+        assert_eq!(state(&h.engine.snapshot().await, &p), ExtractState::Idle);
+        // Selected by its link.
+        h.engine.extract_now(links(&[&l[0]])).await;
+        h.until("done", |s| ended(s, &p)).await;
+        assert_eq!(std::fs::read(h.target("inside/one.txt")).unwrap(), b"one");
+        assert_eq!(package(&h.engine.snapshot().await, &p).extracted, vec!["a.zip".to_string()]);
+        // Already listed: unpacked again all the same.
+        std::fs::remove_file(h.target("inside/one.txt")).unwrap();
+        let mut rx = h.engine.subscribe();
+        h.engine.extract_now(pkgs(&[&p])).await;
+        extract_states_until(&mut rx, &p, |s| *s == ExtractState::Done).await;
+        assert_eq!(std::fs::read(h.target("inside/one.txt")).unwrap(), b"one");
+    }
+
+    #[tokio::test]
+    async fn extract_now_does_nothing_without_a_complete_archive() {
+        let mut h = harness().await;
+        let urls = vec![h.serve("a.txt", b"a".to_vec()), h.serve("x.part2.rar", b"not the first part".to_vec())];
+        let (p, _) = h.add("pack", &urls, None, Some(false)).await;
+        h.engine.start().await;
+        h.until("finished", |s| s.links.iter().all(|l| l.state == LinkState::Finished)).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.extract_now(pkgs(&[&p])).await;
+        // The command's own events are out when it returns.
+        assert_eq!(state(&h.engine.snapshot().await, &p), ExtractState::Idle);
+        assert!(!drain(&mut rx).iter().any(|e| matches!(e, EngineEvent::PackagesUpserted(_))));
+    }
+
+    #[tokio::test]
+    async fn a_reset_part_is_forgotten_and_its_download_unpacks_again() {
+        let mut h = harness().await;
+        let urls = vec![h.serve("a.zip", zip_bytes(&small(), None))];
+        let (p, l) = h.add("pack", &urls, None, None).await;
+        h.engine.start().await;
+        h.until("done", |s| ended(s, &p)).await;
+        std::fs::remove_file(h.target("two.bin")).unwrap();
+        h.engine.reset(links(&[&l[0]])).await;
+        let snap = h.engine.snapshot().await;
+        assert!(package(&snap, &p).extracted.is_empty());
+        assert_eq!(state(&snap, &p), ExtractState::Idle);
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        extracting_then_done(&mut rx, &p).await;
+        assert_eq!(std::fs::read(h.target("two.bin")).unwrap(), data(5000, 2));
+        assert_eq!(package(&h.engine.snapshot().await, &p).extracted, vec!["a.zip".to_string()]);
+    }
+
+    /// Starts the package's extraction and holds it with part of `huge.bin` written.
+    async fn held(h: &mut H, name: &str) -> (PackageInfo, Vec<LinkInfo>, fault::HoldGuard) {
+        let hold = fault::hold_after_first_block(&h.target(name));
+        let urls = vec![h.serve(name, zip_bytes(&big(), None))];
+        let (p, l) = h.add(name, &urls, None, None).await;
+        h.engine.start().await;
+        reached(&hold).await;
+        assert!(matches!(state(&h.engine.snapshot().await, &p), ExtractState::Extracting { .. }));
+        let names: Vec<String> = names_in(&h.downloads);
+        assert!(names.iter().any(|n| n.ends_with(EXTRACT_TEMP_SUFFIX)), "{names:?}");
+        assert!(!h.target("huge.bin").exists());
+        (p, l, hold)
+    }
+
+    #[tokio::test]
+    async fn a_reset_mid_extraction_cancels_it_and_leaves_no_partial_file() {
+        let mut h = harness().await;
+        let (p, l, _hold) = held(&mut h, "c.zip").await;
+        // Returns once the extraction has stopped and the reset is done.
+        h.engine.reset(links(&[&l[0]])).await;
+        let snap = h.engine.snapshot().await;
+        assert_eq!(state(&snap, &p), ExtractState::Idle);
+        assert!(!h.target("huge.bin").exists());
+        no_temp_files(&h.downloads);
+        assert!(!h.target("c.zip").exists(), "the reset deleted the archive");
+    }
+
+    #[tokio::test]
+    async fn remove_of_a_package_being_extracted_stops_it_and_completes() {
+        let mut h = harness().await;
+        let (p, _, _hold) = held(&mut h, "c.zip").await;
+        h.engine.remove(pkgs(&[&p]), RemoveMode::WithFiles).await;
+        let snap = h.engine.snapshot().await;
+        assert!(snap.packages.iter().all(|x| x.id != p.id));
+        assert!(!h.target("c.zip").exists());
+        assert!(!h.target("huge.bin").exists());
+        no_temp_files(&h.downloads);
+    }
+
+    #[tokio::test]
+    async fn other_commands_are_not_held_up_by_a_running_extraction() {
+        let mut h = harness().await;
+        let (p, _, hold) = held(&mut h, "c.zip").await;
+        // Commands about the package that do not touch its files, and other work.
+        h.engine.set_priority(pkgs(&[&p]), Priority::Higher).await;
+        let other = vec![h.serve("other.bin", data(1000, 1))];
+        let (_, o) = h.add("other", &other, None, Some(false)).await;
+        h.engine.start().await;
+        h.until("the other download", |s| s.links.iter().any(|l| l.id == o[0].id && l.state == LinkState::Finished))
+            .await;
+        assert!(matches!(state(&h.engine.snapshot().await, &p), ExtractState::Extracting { .. }));
+        drop(hold);
+        h.until("done", |s| ended(s, &p)).await;
+        assert_eq!(std::fs::read(h.target("huge.bin")).unwrap(), data(EXTRACT_BLOCK * 4, 6));
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_extraction_returns_and_the_package_is_idle_at_the_next_open() {
+        let mut h = harness().await;
+        let (p, _, _hold) = held(&mut h, "c.zip").await;
+        tokio::time::timeout(WAIT, h.engine.shutdown()).await.expect("shutdown returns");
+        assert!(!h.target("huge.bin").exists());
+        no_temp_files(&h.downloads);
+        let engine = Engine::open(config(&h.data.path().join("engine"), &h.downloads)).await.unwrap();
+        let snap = engine.snapshot().await;
+        assert_eq!(state(&snap, &p), ExtractState::Idle);
+        assert!(package(&snap, &p).extracted.is_empty());
+        engine.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_wrong_password_answer_asks_again() {
+        let mut h = harness().await;
+        let urls = vec![h.serve("s.zip", zip_bytes(&small(), Some("secret")))];
+        let (p, _) = h.add("pack", &urls, None, None).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        let first = next_prompt(&mut rx).await;
+        h.engine.answer_prompt(first.id, PromptAnswer::Password("nope".into())).await;
+        wait_for(&mut rx, |e| *e == EngineEvent::PromptClosed(first.id)).await;
+        let second = next_prompt(&mut rx).await;
+        assert!(second.id > first.id);
+        assert_eq!(second.kind, PromptKind::ArchivePassword { archive: "s.zip".into() });
+        assert_eq!(state(&h.engine.snapshot().await, &p), ExtractState::NeedsPassword { prompt_id: second.id });
+        h.engine.answer_prompt(second.id, PromptAnswer::Password("secret".into())).await;
+        let snap = h.until("done", |s| ended(s, &p)).await;
+        assert_eq!(state(&snap, &p), ExtractState::Done);
+        // The wrong one is not remembered.
+        assert_eq!(snap.settings.extraction.passwords, vec!["secret".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn cancel_on_the_password_prompt_fails_that_archive_only() {
+        let mut h = harness().await;
+        let urls = vec![
+            h.serve("locked.zip", zip_bytes(&small(), Some("secret"))),
+            h.serve("open.7z", sevenz_bytes(&big(), None)),
+        ];
+        let (p, _) = h.add("pack", &urls, None, None).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        let prompt = next_prompt(&mut rx).await;
+        h.engine.answer_prompt(prompt.id, PromptAnswer::Cancel).await;
+        let snap = h.until("ended", |s| ended(s, &p)).await;
+        let ExtractState::Failed { reason } = state(&snap, &p) else { panic!("{:?}", state(&snap, &p)) };
+        assert!(reason.contains("locked.zip") && reason.to_lowercase().contains("password"), "{reason}");
+        assert_eq!(std::fs::read(h.target("huge.bin")).unwrap(), data(EXTRACT_BLOCK * 4, 6));
+        assert!(!h.target("two.bin").exists());
+        assert_eq!(package(&snap, &p).extracted, vec!["open.7z".to_string()]);
+        let warned = warnings(&drain(&mut rx));
+        assert!(warned.iter().any(|w| w.contains("pack") && w.contains("locked.zip")), "{warned:?}");
+    }
+
+    #[tokio::test]
+    async fn one_failing_archive_fails_the_package_and_the_other_files_stay() {
+        let mut h = harness().await;
+        let urls = vec![
+            h.serve("bad.zip", damaged(zip_bytes(&big(), None))),
+            h.serve("good.7z", sevenz_bytes(&small(), None)),
+        ];
+        let (p, _) = h.add("pack", &urls, None, None).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        let snap = h.until("ended", |s| ended(s, &p)).await;
+        let ExtractState::Failed { reason } = state(&snap, &p) else { panic!("{:?}", state(&snap, &p)) };
+        assert!(reason.contains("bad.zip"), "{reason}");
+        assert_eq!(std::fs::read(h.target("inside/one.txt")).unwrap(), b"one");
+        assert_eq!(package(&snap, &p).extracted, vec!["good.7z".to_string()]);
+        let warned = warnings(&drain(&mut rx));
+        assert!(
+            warned.iter().any(|w| w.contains("pack") && w.contains("bad.zip") && w.contains("damaged")),
+            "{warned:?}"
+        );
+        no_temp_files(&h.downloads);
+    }
+
+    #[tokio::test]
+    async fn delete_archives_is_skipped_when_entries_were_unsafe() {
+        let mut h = harness().await;
+        h.settings(|s| s.extraction.delete_archives = true).await;
+        let urls = vec![h.serve("slip.zip", zip_bytes(&with_escapes(), None))];
+        let (p, _) = h.add("pack", &urls, None, None).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        let snap = h.until("ended", |s| ended(s, &p)).await;
+        // Unsafe entries do not fail the extraction.
+        assert_eq!(state(&snap, &p), ExtractState::Done);
+        assert!(h.target("slip.zip").exists(), "kept: something in it was refused");
+        assert_eq!(std::fs::read(h.target("ok.txt")).unwrap(), b"fine");
+        let warned = warnings(&drain(&mut rx));
+        let about: Vec<&String> = warned.iter().filter(|w| w.contains("slip.zip")).collect();
+        assert_eq!(about.len(), 1, "one warning: {warned:?}");
+        assert!(about[0].contains(&ESCAPES.len().to_string()), "{warned:?}");
+        assert!(about[0].contains("../evil.txt"), "{warned:?}");
+    }
+
+    #[tokio::test]
+    async fn removing_a_package_closes_its_password_question() {
+        let mut h = harness().await;
+        let urls = vec![h.serve("s.zip", zip_bytes(&small(), Some("secret")))];
+        let (p, _) = h.add("pack", &urls, None, None).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        let prompt = next_prompt(&mut rx).await;
+        h.engine.remove(pkgs(&[&p]), RemoveMode::ListOnly).await;
+        assert!(drain(&mut rx).contains(&EngineEvent::PromptClosed(prompt.id)));
+        // A late answer changes nothing.
+        h.engine.answer_prompt(prompt.id, PromptAnswer::Password("secret".into())).await;
+        assert!(!h.target("two.bin").exists());
+        assert!(h.engine.snapshot().await.settings.extraction.passwords.is_empty());
+    }
+
+    #[tokio::test]
+    async fn packages_are_unpacked_one_at_a_time() {
+        let mut h = harness().await;
+        let (first, _, hold) = held(&mut h, "c.zip").await;
+        let urls = vec![h.serve("d.7z", sevenz_bytes(&small(), None))];
+        let (second, _) = h.add("second", &urls, None, None).await;
+        h.engine.start().await;
+        h.until("second downloaded", |s| {
+            s.links.iter().filter(|l| l.package_id == second.id).all(|l| l.state == LinkState::Finished)
+        })
+        .await;
+        // Waits behind the first.
+        assert_eq!(state(&h.engine.snapshot().await, &second), ExtractState::Idle);
+        drop(hold);
+        h.until("both done", |s| ended(s, &first) && ended(s, &second)).await;
+        assert!(h.target("inside/one.txt").exists());
+        assert!(h.target("huge.bin").exists());
+    }
+}

@@ -10,6 +10,7 @@ use super::passwords::{decodes, Probe};
 use super::runner::{corrupt, Runner, Target};
 use super::split::Volumes;
 use super::{ArchiveSet, ExtractError};
+use crate::constants::SEVENZ_MEMORY_LIMIT_KB;
 
 /// `FILE_ATTRIBUTE_REPARSE_POINT`: a Windows symlink or junction stored in the archive.
 const WINDOWS_REPARSE_POINT: u32 = 0x400;
@@ -23,7 +24,7 @@ const UNIX_SYMLINK: u32 = 0o120000;
 fn open(set: &ArchiveSet, password: Option<&str>) -> Result<ArchiveReader<Volumes>, Error> {
     let volumes = Volumes::open(&set.parts).map_err(|e| Error::Other(e.to_string().into()))?;
     let password = password.map(Password::from).unwrap_or_else(Password::empty);
-    ArchiveReader::new(volumes, password)
+    ArchiveReader::new_with_memory_limit(volumes, password, SEVENZ_MEMORY_LIMIT_KB)
 }
 
 /// Names of the entries whose data is encrypted.

@@ -148,5 +148,10 @@ pub const EXTRACT_TEMP_SUFFIX: &str = ".ffextract";
 /// Numbered alternatives tried when an entry's temporary name is taken by another file.
 pub const EXTRACT_TEMP_ATTEMPTS: u32 = 100;
 
+/// Most memory a 7z decoder (its dictionary or model) may ask for, in KiB. 7-Zip's
+/// largest presets use 1.5 GiB; a crafted header asking for more is refused instead of
+/// being allocated.
+pub const SEVENZ_MEMORY_LIMIT_KB: usize = 2 * 1024 * 1024;
+
 /// Names of unsafe entries listed in the warning about them; the rest are only counted.
 pub const UNSAFE_NAMES_SHOWN: usize = 5;

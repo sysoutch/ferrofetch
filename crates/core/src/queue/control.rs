@@ -130,6 +130,7 @@ impl Actor {
             self.drop_wait(id);
             self.exists_answer.remove(&id);
             self.host_answer.remove(&id);
+            self.forget_unpacked(id);
             if self.cancel_run(id, Intent::Discard) {
                 running.push(id);
             }

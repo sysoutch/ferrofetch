@@ -49,6 +49,8 @@ impl Actor {
     /// run; skip settles it. Host question: a text answer queues the link and goes to the
     /// plugin on its next run. Cancel, or an answer that does not fit the question, stops it.
     pub(super) fn answer_prompt(&mut self, id: u64, answer: PromptAnswer) {
+        // A password question about an archive is the extraction's own.
+        let Some(answer) = self.answer_archive_prompt(id, answer) else { return };
         let Some(OpenPrompt { link, about }) = self.prompts.remove(&id) else { return };
         let asked = self
             .model

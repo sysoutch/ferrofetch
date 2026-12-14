@@ -70,7 +70,7 @@ impl Actor {
         }
     }
 
-    async fn save_settings_file(&mut self) {
+    pub(super) async fn save_settings_file(&mut self) {
         let (dir, settings) = (self.data_dir.clone(), self.settings.clone());
         let saved = tokio::task::spawn_blocking(move || save_settings(&dir, &settings)).await;
         match saved {
