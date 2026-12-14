@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use ferrofetch_shared::{FileExistsPolicy, LinkId, PromptAnswer, Settings};
+use ferrofetch_shared::{Checksum, FileExistsPolicy, LinkId, PromptAnswer, Settings};
 use futures::FutureExt;
 use tokio::sync::mpsc::WeakUnboundedSender;
 use tokio::sync::watch;
@@ -78,6 +78,8 @@ pub(crate) struct Job {
     pub run: u64,
     pub url: String,
     pub target: PathBuf,
+    /// The link's checksum when the run started; the finished file must match it.
+    pub expected: Option<Checksum>,
     pub exists: ExistsChoice,
     /// 0 for a first try; retries count up so the policy's waits keep growing.
     pub attempt: u32,
@@ -249,7 +251,7 @@ async fn build_request(
     };
     let DownloadTarget { url, mut headers, cookies } = ready;
     headers.extend(cookie_header(&cookies));
-    Ok(DownloadRequest { url, headers, target, max_chunks, basic_auth, expected: None })
+    Ok(DownloadRequest { url, headers, target, max_chunks, basic_auth, expected: job.expected.clone() })
 }
 
 /// The stored login for `host`. The credential store may block, so it is read off the runtime.

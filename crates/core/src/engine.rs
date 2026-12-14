@@ -133,16 +133,40 @@ impl Engine {
         })
     }
 
+    /// Every link in `req.text` that is in neither list yet goes into the Grabber at
+    /// once, checking (or unsupported, never checked); returns then. Checks run in the
+    /// background; afterwards the links are filtered, packaged and wait to be confirmed
+    /// (or move on by themselves with auto add, or auto start). Fails only when the text
+    /// holds no link at all.
     pub async fn add_links(&self, req: AddLinksRequest) -> Result<()> {
         self.ask(|r| Command::AddLinks(req, r))
             .await
             .unwrap_or_else(|| Err(EngineError("The engine has shut down.".into())))
     }
 
-    /// Grabber packages to the end of the Downloads list; an empty selection takes all.
+    /// Selected Grabber links (a package: all its links; an empty selection: the whole
+    /// Grabber) that can be downloaded go to Downloads, joining the package of the same
+    /// name and folder there. Offline, web page, unsupported and still checking links stay.
     pub async fn confirm(&self, sel: Selection) -> Result<()> {
         self.call(|r| Command::Confirm(sel, r)).await;
         Ok(())
+    }
+
+    /// For a Grabber link that is a web page: the file links on the page replace it in
+    /// its package (checked like pasted links). Returns at once; with none found it stays
+    /// and a warning says so.
+    pub async fn scan_page(&self, link: LinkId) {
+        self.call(|r| Command::ScanPage(link, r)).await
+    }
+
+    /// For a Grabber link that is a web page: the page itself is the download.
+    pub async fn download_anyway(&self, link: LinkId) {
+        self.call(|r| Command::DownloadAnyway(link, r)).await
+    }
+
+    /// The selected Grabber links are checked again.
+    pub async fn recheck(&self, sel: Selection) {
+        self.call(|r| Command::Recheck(sel, r)).await
     }
 
     pub async fn start(&self) {

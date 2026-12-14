@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferrofetch_shared::{
-    EngineEvent, LinkId, LinkInfo, LinkState, ListKind, Notice, PackageId, RunState, Settings,
-    Snapshot,
+    Checksum, EngineEvent, LinkId, LinkInfo, LinkState, ListKind, Notice, PackageId, RunState,
+    Settings, Snapshot,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, WeakUnboundedSender};
 use tokio::sync::watch;
@@ -18,7 +18,9 @@ use tokio::time::{interval, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
+use super::checksums::Verifications;
 use super::dirty::Dirty;
+use super::grabber::GrabberState;
 use super::holds::{self, Holds, Touch};
 use super::relocate::PendingMove;
 use super::progress::{self, LinkProgress, SpeedMeter};
@@ -52,6 +54,8 @@ pub(super) struct Running {
     pub progress: Arc<LinkProgress>,
     pub meter: SpeedMeter,
     pub intent: Option<Intent>,
+    /// The checksum the run verifies against; one learned later is checked at its end.
+    pub expected: Option<Checksum>,
     /// Closes when the transfer task is gone (its sender is dropped).
     pub ended: watch::Receiver<()>,
 }
@@ -87,7 +91,11 @@ pub(crate) struct Actor {
     retry_base_ms: Option<u64>,
     /// Host plugins: each run asks the link's plugin what to download, and the
     /// scheduler applies the plugin's limits for the host.
-    registry: Arc<Registry>,
+    pub(super) registry: Arc<Registry>,
+    /// Link checks and page scans running for the Grabber, and the pastes they belong to.
+    pub(super) grabber: GrabberState,
+    /// Checksum files being read and files being verified after their download.
+    pub(super) verifications: Verifications,
     pub(super) run_state: RunState,
     /// Whether this run started anything, so stopping on an empty queue is not
     /// announced as "all finished".
@@ -148,6 +156,8 @@ const FIRST_PROMPT_ID: u64 = 1;
 impl Actor {
     pub fn new(parts: ActorParts) -> Actor {
         let actor = Actor {
+            grabber: GrabberState::new(&parts.settings),
+            verifications: Verifications::default(),
             model: parts.model,
             settings: Arc::new(parts.settings),
             data_dir: parts.data_dir,
@@ -192,6 +202,7 @@ impl Actor {
         let mut progress = ticker(PROGRESS_INTERVAL_MS);
         let mut flush = ticker(STORE_FLUSH_MS);
         let mut countdown = ticker(COUNTDOWN_INTERVAL_MS);
+        self.recheck_unknown();
         loop {
             let flow = tokio::select! {
                 msg = rx.recv() => match msg {
@@ -256,6 +267,10 @@ impl Actor {
             Internal::Cleaned { release, failed, reply } => self.on_cleaned(release, failed, reply),
             Internal::ReadyToMove { job } => self.on_ready_to_move(job),
             Internal::Relocated { job, result } => self.on_relocated(job, result),
+            Internal::Checked(reports) => self.on_checked(reports),
+            Internal::Scanned { link, gen, found } => self.on_scanned(link, gen, found),
+            Internal::ChecksumFile { link, token, text } => self.on_checksum_file(link, token, text),
+            Internal::Verified { link, token, outcome } => self.on_verified(link, token, outcome),
         }
     }
 
@@ -281,7 +296,7 @@ impl Actor {
                 let _ = reply.send(self.snapshot());
             }
             Command::AddLinks(req, reply) => {
-                let result = self.add_links_direct(req);
+                let result = self.add_links(req);
                 self.publish();
                 let _ = reply.send(result);
             }
@@ -341,6 +356,18 @@ impl Actor {
             }
             Command::AnswerPrompt(id, answer, reply) => {
                 self.answer_prompt(id, answer);
+                self.reply(reply);
+            }
+            Command::ScanPage(link, reply) => {
+                self.scan_page(link);
+                self.reply(reply);
+            }
+            Command::DownloadAnyway(link, reply) => {
+                self.download_anyway(link);
+                self.reply(reply);
+            }
+            Command::Recheck(sel, reply) => {
+                self.recheck(sel);
                 self.reply(reply);
             }
             // Handled by the loop before any command is run.
@@ -568,7 +595,7 @@ impl Actor {
         }
         let Some(target) = self.model.target_of(id) else { return };
         let Some(link) = self.model.link(id) else { return };
-        let (url, host) = (link.url.clone(), link.host.clone());
+        let (url, host, expected) = (link.url.clone(), link.host.clone(), link.checksum.clone());
         let exists = self
             .exists_answer
             .remove(&id)
@@ -587,6 +614,7 @@ impl Actor {
             run,
             url,
             target: target.clone(),
+            expected: expected.clone(),
             exists,
             attempt,
             policy: self.retry_policy(),
@@ -611,6 +639,7 @@ impl Actor {
                 progress: live,
                 meter: SpeedMeter::new(),
                 intent: None,
+                expected,
                 ended: ended_rx,
             },
         );
@@ -670,7 +699,7 @@ impl Actor {
             self.touch_link(id);
             match (r.intent, outcome) {
                 (Some(Intent::Discard), _) => {}
-                (_, Outcome::Finished) => self.link_finished(id),
+                (_, Outcome::Finished) => self.run_finished(id, r.expected.clone()),
                 // The cancel already set the state; a failure while stopping changes nothing.
                 (Some(_), _) => {}
                 (None, Outcome::Failed(e)) => self.settle(id, LinkState::Failed { reason: e.to_string() }),
@@ -691,7 +720,7 @@ impl Actor {
         }
     }
 
-    fn link_finished(&mut self, id: LinkId) {
+    pub(super) fn link_finished(&mut self, id: LinkId) {
         if let Some(link) = self.model.link_mut(id) {
             if link.size.is_none() {
                 link.size = Some(link.bytes_loaded);

@@ -15,7 +15,7 @@ mod state_file;
 mod worker;
 mod writer;
 
-pub use checksum::{checksum_from_headers, checksum_from_url, parse_checksum_file, verify};
+pub use checksum::{checksum_from_headers, checksum_from_url, is_checksum_file, parse_checksum_file, verify};
 pub use download::{run_download, DownloadRequest, ProgressSink};
 pub use exists::{next_free_name, ExistsDecision};
 pub use filename::{file_name_from_response, sanitize_file_name};

@@ -1,0 +1,439 @@
+//! The link grabber on the engine task: pasted links land in the Grabber list at once
+//! (checking, or unsupported), are checked off the engine task, then filtered, run
+//! through the packagizer and grouped into packages, and wait there to be confirmed.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use ferrofetch_shared::{
+    AddLinksRequest, Availability, ExtractState, LinkId, LinkInfo, LinkState, ListKind, PackageId,
+    PackageInfo, Priority, Settings,
+};
+use url::Url;
+
+use super::actor::{unix_now, Actor};
+use super::grouper::{insert_in_order, Grouper};
+use crate::constants::NO_LINKS_FOUND;
+use crate::error::EngineError;
+use crate::links::{find_urls, normalize_for_dedupe, Checker};
+use crate::packaging::{is_filtered, place, LocalDate, Overrides, Placement};
+use crate::plugins::CheckResult;
+use crate::transfer::{file_name_from_response, sanitize_file_name};
+
+/// One paste (or one page scan) whose links are still being checked.
+#[derive(Clone)]
+pub(super) struct Intake {
+    pub overrides: Overrides,
+    /// The page the links were found on; `None`: each link is its own source.
+    pub source: Option<String>,
+    /// The package the links go into (a scanned page's); `None`: grouped by name.
+    pub home: Option<PackageId>,
+    /// Today when the links were added, for `<date:...>`.
+    pub date: LocalDate,
+}
+
+impl Intake {
+    pub fn new(overrides: Overrides, source: Option<String>, home: Option<PackageId>) -> Intake {
+        Intake { overrides, source, home, date: LocalDate::today() }
+    }
+}
+
+struct OpenIntake {
+    intake: Intake,
+    /// Links of it whose check has not reported yet.
+    pending: usize,
+    /// Packages to confirm and start once every link of it is checked (auto start).
+    start: Vec<PackageId>,
+}
+
+/// A check or page scan running for a link.
+struct Pending {
+    gen: u64,
+    intake: Option<u64>,
+}
+
+/// The grabber's part of the engine task's state.
+pub(super) struct GrabberState {
+    pub checker: Arc<Checker>,
+    pending: HashMap<LinkId, Pending>,
+    intakes: HashMap<u64, OpenIntake>,
+    next_gen: u64,
+    next_intake: u64,
+}
+
+impl GrabberState {
+    pub fn new(settings: &Settings) -> GrabberState {
+        GrabberState {
+            checker: Arc::new(checker_for(settings)),
+            pending: HashMap::new(),
+            intakes: HashMap::new(),
+            next_gen: 0,
+            next_intake: 0,
+        }
+    }
+
+    fn open(&mut self, intake: Intake) -> u64 {
+        self.next_intake += 1;
+        self.intakes.insert(self.next_intake, OpenIntake { intake, pending: 0, start: Vec::new() });
+        self.next_intake
+    }
+
+    fn intake(&self, id: Option<u64>) -> Option<&Intake> {
+        id.and_then(|i| self.intakes.get(&i)).map(|o| &o.intake)
+    }
+
+    /// A new check or scan of `link`; the generation its report must carry. One started
+    /// while another runs replaces it (the old report is then ignored) and keeps its paste.
+    pub fn begin(&mut self, link: LinkId, intake: Option<u64>) -> u64 {
+        self.next_gen += 1;
+        let carried = self.pending.remove(&link).and_then(|p| p.intake);
+        let intake = match (intake, carried) {
+            (Some(new), _) => {
+                if let Some(open) = self.intakes.get_mut(&new) {
+                    open.pending += 1;
+                }
+                // Cannot happen (a new paste never meets a running check), but a paste
+                // must never wait for a link that left it.
+                if let Some(old) = carried {
+                    self.finish_one(old);
+                }
+                Some(new)
+            }
+            (None, carried) => carried,
+        };
+        self.pending.insert(link, Pending { gen: self.next_gen, intake });
+        self.next_gen
+    }
+
+    /// The report of generation `gen` for `link` is the current one: it ends the check.
+    /// `Some(paste)` if so, `None` for a stale report.
+    pub fn take_report(&mut self, link: LinkId, gen: u64) -> Option<Option<u64>> {
+        if self.pending.get(&link)?.gen != gen {
+            return None;
+        }
+        self.pending.remove(&link).map(|p| p.intake)
+    }
+
+    /// Ends whatever runs for `link` without waiting for its report.
+    pub fn cancel(&mut self, link: LinkId) {
+        if let Some(Some(intake)) = self.pending.remove(&link).map(|p| p.intake) {
+            self.finish_one(intake);
+        }
+    }
+
+    pub fn finish_one(&mut self, intake: u64) {
+        if let Some(open) = self.intakes.get_mut(&intake) {
+            open.pending = open.pending.saturating_sub(1);
+        }
+    }
+
+    /// Packages to start of every paste whose links are all checked; those pastes are
+    /// forgotten.
+    fn finished(&mut self) -> Vec<PackageId> {
+        let done: Vec<u64> = self.intakes.iter().filter(|(_, o)| o.pending == 0).map(|(id, _)| *id).collect();
+        let mut start = Vec::new();
+        for id in done {
+            if let Some(open) = self.intakes.remove(&id) {
+                start.extend(open.start);
+            }
+        }
+        start
+    }
+}
+
+/// The checker the settings ask for: so many checks at once, so many per host.
+pub(super) fn checker_for(settings: &Settings) -> Checker {
+    let g = &settings.grabber;
+    Checker::new(g.check_parallel as usize, g.check_per_host as usize)
+}
+
+/// Only links whose check found them (or could not tell) can be downloaded.
+pub(super) fn movable(link: &LinkInfo) -> bool {
+    matches!(link.availability, Availability::Online | Availability::Unknown) && link.state != LinkState::Checking
+}
+
+impl Actor {
+    pub(super) fn add_links(&mut self, req: AddLinksRequest) -> Result<(), EngineError> {
+        let urls = find_urls(&req.text);
+        if urls.is_empty() {
+            return Err(EngineError(NO_LINKS_FOUND.into()));
+        }
+        self.take_in(urls, Intake::new(Overrides::from_request(&req), None, None));
+        self.after_grabber_change(Vec::new());
+        Ok(())
+    }
+
+    /// Puts the links not yet in either list into the Grabber at once, checking (or
+    /// unsupported, which is never checked), and starts their checks. Returns how many
+    /// were new.
+    pub(super) fn take_in(&mut self, urls: Vec<Url>, intake: Intake) -> usize {
+        let mut known = self.known_links();
+        let fresh: Vec<Url> = urls.into_iter().filter(|u| known.insert(normalize_for_dedupe(u))).collect();
+        if fresh.is_empty() {
+            return 0;
+        }
+        let count = fresh.len();
+        let paste = self.grabber.open(intake.clone());
+        let now = unix_now();
+        let mut grouper = Grouper::new(&self.model, ListKind::Grabber);
+        let mut checks = Vec::new();
+        let mut unsupported = Vec::new();
+        for url in fresh {
+            let id = self.model.new_link_id();
+            let supported = self.registry.find(&url).is_some();
+            let link = grabber_link(id, &url, now, supported);
+            self.place_new(link, &intake, &mut grouper);
+            if supported {
+                let gen = self.grabber.begin(id, Some(paste));
+                checks.push((id, gen, url));
+            } else {
+                unsupported.push(id);
+            }
+        }
+        // Nothing to wait for: an unsupported link is as checked as it will get.
+        let mut auto_add = Vec::new();
+        for id in unsupported {
+            self.finish_link(id, Some(paste), &mut grouper, &mut auto_add);
+        }
+        self.spawn_checks(checks);
+        // Unsupported links are never auto added; the list stays empty.
+        debug_assert!(auto_add.is_empty());
+        count
+    }
+
+    /// Normalised keys of every link in either list, for telling duplicates apart.
+    fn known_links(&self) -> HashSet<String> {
+        self.model
+            .links_in(ListKind::Grabber)
+            .chain(self.model.links_in(ListKind::Downloads))
+            .filter_map(|l| Url::parse(&l.url).ok())
+            .map(|u| normalize_for_dedupe(&u))
+            .collect()
+    }
+
+    /// A new link's first place: its package as far as the URL tells.
+    fn place_new(&mut self, link: LinkInfo, intake: &Intake, grouper: &mut Grouper) {
+        let source = intake.source.clone().unwrap_or_else(|| link.url.clone());
+        let placement = place(&link, &source, &intake.overrides, &self.settings, intake.date);
+        let package = self.target_package(intake.home, &placement, grouper);
+        let id = link.id;
+        let name = grouper.take_name(&self.model, package, &link.name);
+        self.model.insert_link(LinkInfo { package_id: package, name, ..link });
+        if let Some(p) = self.model.package_mut(package) {
+            insert_in_order(&mut p.links, id);
+        }
+        self.touch_link(id);
+        self.touch_package(package);
+    }
+
+    /// `home` if it is still a Grabber package, else the Grabber package of the same name
+    /// and folder, else a new one at the end of the Grabber list.
+    fn target_package(&mut self, home: Option<PackageId>, placement: &Placement, grouper: &mut Grouper) -> PackageId {
+        let home = home.filter(|h| self.model.package(*h).is_some_and(|p| p.list == ListKind::Grabber));
+        if let Some(found) = home.or_else(|| grouper.find(&placement.package_name, &placement.save_to)) {
+            return found;
+        }
+        let id = self.model.new_package_id();
+        let package = PackageInfo {
+            id,
+            list: ListKind::Grabber,
+            name: placement.package_name.clone(),
+            save_to: placement.save_to.clone(),
+            comment: String::new(),
+            priority: placement.package_priority,
+            archive_password: placement.archive_password.clone(),
+            auto_extract: placement.auto_extract,
+            extract_state: ExtractState::Idle,
+            links: Vec::new(),
+            added_at: unix_now(),
+            finish_announced: false,
+        };
+        grouper.add_package(&package);
+        let end = self.model.list(ListKind::Grabber).len();
+        self.model.insert_package(package, end);
+        self.touch_package(id);
+        self.touch_list(ListKind::Grabber);
+        id
+    }
+
+    /// Check reports: the facts go to the links, which are then filtered and packaged.
+    pub(super) fn on_checked(&mut self, reports: Vec<super::checks::CheckReport>) {
+        let mut grouper = Grouper::new(&self.model, ListKind::Grabber);
+        let mut auto_add = Vec::new();
+        for report in reports {
+            let Some(paste) = self.grabber.take_report(report.link, report.gen) else { continue };
+            if self.model.link(report.link).is_some() {
+                self.apply_check(report.link, report.result, &mut grouper);
+                self.finish_link(report.link, paste, &mut grouper, &mut auto_add);
+            }
+            if let Some(paste) = paste {
+                self.grabber.finish_one(paste);
+            }
+        }
+        self.after_grabber_change(auto_add);
+    }
+
+    /// Name, size, availability, resumability and checksum as the check found them. The
+    /// link is checked now; a check never fails a link.
+    fn apply_check(&mut self, id: LinkId, result: CheckResult, grouper: &mut Grouper) {
+        let Some(link) = self.model.link(id) else { return };
+        let (package, old_name) = (link.package_id, link.name.clone());
+        let in_grabber = self.model.package(package).is_some_and(|p| p.list == ListKind::Grabber);
+        // A plugin is outside code: its name is made safe like any name from a server.
+        let wanted = sanitize_file_name(&result.name);
+        let name = if wanted == old_name {
+            old_name
+        } else if in_grabber {
+            grouper.release_name(&self.model, package, &old_name);
+            grouper.take_name(&self.model, package, &wanted)
+        } else {
+            // Moved to Downloads while checking (rare): unique among its new siblings.
+            let others: HashSet<String> =
+                self.model.links_of(package).filter(|l| l.id != id).map(|l| l.name.to_lowercase()).collect();
+            crate::packaging::unique_name(&wanted, |n| others.contains(&n.to_lowercase()))
+        };
+        let Some(link) = self.model.link_mut(id) else { return };
+        link.name = name;
+        link.size = result.size.or(link.size);
+        link.availability = result.availability;
+        link.resumable = result.resumable;
+        // A checksum already known (from a checksum file) is not lost to a check
+        // that found none.
+        link.checksum = result.checksum.or(link.checksum.take());
+        if link.state == LinkState::Checking {
+            link.state = LinkState::Queued;
+        }
+        self.touch_link(id);
+        // A Downloads link was waiting for this check before it could run.
+        if !in_grabber {
+            self.affect(package);
+        }
+    }
+
+    /// After its check: filter rules drop the link; a new link then gets its packagizer
+    /// settings and package; with auto add on it is queued to move to Downloads.
+    fn finish_link(&mut self, id: LinkId, paste: Option<u64>, grouper: &mut Grouper, auto_add: &mut Vec<LinkId>) {
+        let Some(link) = self.model.link(id) else { return };
+        // Confirmed or moved meanwhile: the list's own rules apply there.
+        if !self.model.package(link.package_id).is_some_and(|p| p.list == ListKind::Grabber) {
+            return;
+        }
+        let intake = self.grabber.intake(paste).cloned();
+        let source = intake.as_ref().and_then(|i| i.source.clone()).unwrap_or_else(|| link.url.clone());
+        if is_filtered(&self.settings.filters, link, &source) {
+            self.drop_grabber_link(id, grouper);
+            return;
+        }
+        if let Some(intake) = intake {
+            let placement = place(link, &source, &intake.overrides, &self.settings, intake.date);
+            let target = self.target_package(intake.home, &placement, grouper);
+            self.move_within_grabber(id, target, grouper);
+            if let Some(link) = self.model.link_mut(id) {
+                link.enabled = placement.enabled;
+                link.priority = placement.link_priority;
+                self.touch_link(id);
+            }
+            if placement.auto_start {
+                if let Some(open) = paste.and_then(|p| self.grabber.intakes.get_mut(&p)) {
+                    if !open.start.contains(&target) {
+                        open.start.push(target);
+                    }
+                }
+            }
+        }
+        if self.settings.grabber.auto_add && self.model.link(id).is_some_and(movable) {
+            auto_add.push(id);
+        }
+    }
+
+    /// Puts a Grabber link into another Grabber package; a package left empty goes.
+    fn move_within_grabber(&mut self, id: LinkId, target: PackageId, grouper: &mut Grouper) {
+        let Some(link) = self.model.link(id) else { return };
+        let (from, name) = (link.package_id, link.name.clone());
+        if from == target {
+            return;
+        }
+        grouper.release_name(&self.model, from, &name);
+        self.leave_package(id, from, grouper);
+        let name = grouper.take_name(&self.model, target, &name);
+        if let Some(link) = self.model.link_mut(id) {
+            link.package_id = target;
+            link.name = name;
+        }
+        if let Some(p) = self.model.package_mut(target) {
+            insert_in_order(&mut p.links, id);
+        }
+        self.touch_link(id);
+        self.touch_package(target);
+    }
+
+    /// Takes `id` out of the order of `package` (it stays in the model); an emptied
+    /// package is removed.
+    fn leave_package(&mut self, id: LinkId, package: PackageId, grouper: &mut Grouper) {
+        let Some(p) = self.model.package_mut(package) else { return };
+        p.links.retain(|l| *l != id);
+        if p.links.is_empty() {
+            grouper.forget_package(package);
+            self.drop_package(package);
+        } else {
+            self.touch_package(package);
+        }
+    }
+
+    /// Removes a Grabber link from the list (and from the store).
+    pub(super) fn drop_grabber_link(&mut self, id: LinkId, grouper: &mut Grouper) {
+        let Some(link) = self.model.link(id) else { return };
+        let (package, name) = (link.package_id, link.name.clone());
+        grouper.release_name(&self.model, package, &name);
+        self.grabber.cancel(id);
+        self.leave_package(id, package, grouper);
+        self.model.remove_link(id);
+        self.forget_link(id);
+    }
+
+    /// The last step of every grabber change: links checked for auto add go to
+    /// Downloads, pastes that are fully checked and asked to start are confirmed and
+    /// started, and the scheduler runs.
+    pub(super) fn after_grabber_change(&mut self, auto_add: Vec<LinkId>) {
+        let start = self.grabber.finished();
+        if !auto_add.is_empty() {
+            self.move_to_downloads(auto_add);
+        }
+        if start.is_empty() {
+            self.schedule();
+            return;
+        }
+        let links: Vec<LinkId> = start
+            .iter()
+            .filter(|p| self.model.package(**p).is_some_and(|p| p.list == ListKind::Grabber))
+            .flat_map(|p| self.model.links_of(*p).map(|l| l.id).collect::<Vec<_>>())
+            .collect();
+        self.move_to_downloads(links);
+        self.start();
+    }
+}
+
+/// A link as pasted: named after its URL, checking unless no plugin handles it.
+fn grabber_link(id: LinkId, url: &Url, now: i64, supported: bool) -> LinkInfo {
+    LinkInfo {
+        id,
+        package_id: PackageId(0),
+        url: url.to_string(),
+        name: file_name_from_response(url, None),
+        host: url.host_str().unwrap_or_default().to_ascii_lowercase(),
+        size: None,
+        state: if supported { LinkState::Checking } else { LinkState::Queued },
+        availability: if supported { Availability::Unknown } else { Availability::Unsupported },
+        enabled: true,
+        priority: Priority::Default,
+        resumable: None,
+        checksum: crate::transfer::checksum_from_url(url),
+        bytes_loaded: 0,
+        speed_bps: 0,
+        eta_secs: None,
+        connections: 0,
+        added_at: now,
+        finished_at: None,
+        comment: String::new(),
+    }
+}

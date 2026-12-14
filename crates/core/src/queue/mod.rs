@@ -4,16 +4,22 @@
 
 mod actions;
 mod actor;
+mod checks;
+mod checksums;
 mod client;
 mod config;
+mod confirm;
 mod control;
 mod dirty;
+mod grabber;
+mod grouper;
 mod holds;
 mod model;
 mod persist;
 mod progress;
 mod prompts;
 mod relocate;
+mod scan;
 mod scheduler;
 mod sort;
 mod transfer;
@@ -61,6 +67,9 @@ pub(crate) enum Command {
     SetLogin { host: String, user: String, password: String, reply: Reply },
     RemoveLogin(String, Reply),
     AnswerPrompt(u64, PromptAnswer, Reply),
+    ScanPage(LinkId, Reply),
+    DownloadAnyway(LinkId, Reply),
+    Recheck(Selection, Reply),
     Shutdown(Reply),
 }
 
@@ -78,6 +87,15 @@ pub(crate) enum Internal {
     ReadyToMove { job: u64 },
     /// The files of a location change were moved (or could not be).
     Relocated { job: u64, result: relocate::MoveResult },
+    /// Link checks that have ended since the last report, gathered so a paste of
+    /// thousands of links is not one message (and one save, one event) per link.
+    Checked(Vec<checks::CheckReport>),
+    /// A page was read for file links (or could not be).
+    Scanned { link: LinkId, gen: u64, found: Result<Vec<url::Url>, String> },
+    /// A finished checksum file was read from disk.
+    ChecksumFile { link: LinkId, token: u64, text: Result<String, String> },
+    /// A finished file was hashed against the checksum it is expected to have.
+    Verified { link: LinkId, token: u64, outcome: checksums::VerifyOutcome },
 }
 
 pub(crate) enum Msg {

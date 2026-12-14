@@ -104,8 +104,9 @@ impl Harness {
 
     /// Adds the URLs as one package and returns it with its links in list order.
     async fn add(&self, package: &str, urls: &[String]) -> (PackageInfo, Vec<LinkInfo>) {
-        self.engine
-            .add_links(AddLinksRequest {
+        add_direct(
+            self,
+            AddLinksRequest {
                 text: urls.join("\n"),
                 save_to: None,
                 package_name: Some(package.to_string()),
@@ -113,9 +114,9 @@ impl Harness {
                 priority: Priority::Default,
                 auto_extract: None,
                 auto_start: false,
-            })
-            .await
-            .unwrap();
+            },
+        )
+        .await;
         let snap = self.engine.snapshot().await;
         let p = snap.packages.iter().rev().find(|p| p.name == package).unwrap().clone();
         let links = p.links.iter().map(|id| link_in(&snap, *id).clone()).collect();
@@ -130,6 +131,28 @@ impl Harness {
     fn target(&self, name: &str) -> PathBuf {
         self.downloads.join(name)
     }
+}
+
+/// Puts the links of `req` (one URL per line) straight into the Downloads list, as these
+/// tests need them: with `auto_add` on, the grabber moves each link there as soon as its
+/// check is done. Returns once every one of them is in Downloads.
+async fn add_direct(h: &Harness, req: AddLinksRequest) {
+    if !h.engine.snapshot().await.settings.grabber.auto_add {
+        h.settings(|s| s.grabber.auto_add = true).await;
+    }
+    let wanted: Vec<String> =
+        req.text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+    let mut rx = h.engine.subscribe();
+    h.engine.add_links(req).await.unwrap();
+    until_on(&h.engine, &mut rx, "the added links in Downloads", |s| {
+        wanted.iter().all(|url| {
+            s.links.iter().any(|l| {
+                &l.url == url
+                    && s.packages.iter().any(|p| p.id == l.package_id && p.list == ListKind::Downloads)
+            })
+        })
+    })
+    .await;
 }
 
 async fn until_on(
@@ -535,7 +558,10 @@ async fn sort_list_reorders_packages_and_links() {
     let (_, l) = h
         .add("beta", &[h.file("/big.bin", 300, 1, None), h.file("/small.bin", 100, 2, None)])
         .await;
-    let unknown = h.file("/unknown.bin", 200, 3, None);
+    // Served without a length or ranges and refusing HEAD, so its check cannot learn
+    // the size either (an empty HEAD answer would carry a length of 0).
+    let chunked = Behaviour { content_length: false, ranges: false, head_allowed: false, ..Behaviour::default() };
+    let unknown = h.server.add_file("/unknown.bin", pattern_bytes(200, 3), chunked);
     h.add("alpha", &[h.file("/z.bin", 50, 4, None), h.file("/m.bin", 60, 5, None)]).await;
     h.add("gamma", &[unknown]).await;
     // Sizes become known by downloading; "unknown.bin" is disabled and stays unknown.
@@ -694,7 +720,9 @@ fn stored_link(id: u64, package: u64) -> LinkInfo {
         host: "127.0.0.1".into(),
         size: None,
         state: LinkState::Queued,
-        availability: Availability::Unknown,
+        // Checked before it was saved: a Grabber link of unknown availability would be
+        // checked again at startup, and cannot be confirmed while that runs.
+        availability: Availability::Online,
         enabled: true,
         priority: Priority::Default,
         resumable: None,
@@ -729,8 +757,10 @@ fn stored_package(id: u64, list: ListKind, links: &[u64]) -> PackageInfo {
 #[tokio::test]
 async fn failed_link_has_reason_and_retry_works() {
     let mut h = harness().await;
-    let missing = format!("http://127.0.0.1:{}/later.bin", h.server.port());
+    // There when checked (so it reaches Downloads), gone when downloaded.
+    let missing = h.file("/later.bin", 1_000, 1, None);
     let (_, l) = h.add("pk", &[missing]).await;
+    h.server.remove("/later.bin");
     let mut rx = h.engine.subscribe();
     h.engine.start().await;
     let notice = wait_for(&mut rx, |e| matches!(e, EngineEvent::Notice(Notice::PackageFailed { .. }))).await;
@@ -1035,6 +1065,10 @@ async fn proxy_fallback_order() {
         username: None,
     };
     let unused = TestServer::start_proxy().await;
+    // Added (and so checked) before the proxies are set: the proxies then see only the
+    // downloads, which is what is counted here.
+    let list = urls(&h, &["a.bin", "b.bin"], 20_000, None);
+    h.add("p", &list).await;
     h.settings(|s| {
         s.connection.proxies = vec![
             entry(unused.port(), false),
@@ -1044,8 +1078,6 @@ async fn proxy_fallback_order() {
         ]
     })
     .await;
-    let list = urls(&h, &["a.bin", "b.bin"], 20_000, None);
-    h.add("p", &list).await;
     h.engine.start().await;
     h.until("finished", all_finished).await;
     assert_eq!(std::fs::read(h.target("a.bin")).unwrap(), pattern_bytes(20_000, 1));
@@ -1202,7 +1234,12 @@ async fn links_sharing_a_target_never_run_together() {
     })
     .await;
     let url = h.file("/same.bin", 60_000, 5, Some(60_000));
-    let (_, l) = h.add("twice", &[url.clone(), url]).await;
+    // The grabber keeps one link per URL and unique names within a package, so the
+    // second is the same file by another URL (the query is not part of the server's
+    // path), in another package saved to the same folder.
+    let (_, first) = h.add("twice", &[url.clone()]).await;
+    let (_, second) = h.add("twice again", &[format!("{url}?again")]).await;
+    let l = [first[0].clone(), second[0].clone()];
     let mut rx = h.engine.subscribe();
     h.engine.start().await;
     let mut seen = HashMap::new();
@@ -1291,8 +1328,9 @@ async fn moving_a_partial_link_into_another_folder_moves_part_and_state() {
     assert!(part(&old).exists() && part_state(&old).exists());
 
     let other = h.downloads.join("other");
-    h.engine
-        .add_links(AddLinksRequest {
+    add_direct(
+        &h,
+        AddLinksRequest {
             text: h.file("/q.bin", 1_000, 7, None),
             save_to: Some(other.display().to_string()),
             package_name: Some("q".into()),
@@ -1300,9 +1338,9 @@ async fn moving_a_partial_link_into_another_folder_moves_part_and_state() {
             priority: Priority::Default,
             auto_extract: None,
             auto_start: false,
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await;
     let q = package_named(&h.engine.snapshot().await, "q").id;
     h.engine.move_items(links(&[&l[0]]), MoveTarget::IntoPackage { package: q, index: 0 }).await;
     let new = other.join("m.bin");
@@ -1366,8 +1404,9 @@ async fn reset_and_remove_after_a_folder_change_use_the_new_location() {
 
 /// Adds the URLs as one package saved to `folder`.
 async fn add_in(h: &Harness, package: &str, urls: &[String], folder: &Path) -> (PackageInfo, Vec<LinkInfo>) {
-    h.engine
-        .add_links(AddLinksRequest {
+    add_direct(
+        h,
+        AddLinksRequest {
             text: urls.join("\n"),
             save_to: Some(folder.display().to_string()),
             package_name: Some(package.to_string()),
@@ -1375,9 +1414,9 @@ async fn add_in(h: &Harness, package: &str, urls: &[String], folder: &Path) -> (
             priority: Priority::Default,
             auto_extract: None,
             auto_start: false,
-        })
-        .await
-        .unwrap();
+        },
+    )
+    .await;
     let snap = h.engine.snapshot().await;
     let p = package_named(&snap, package).clone();
     let links = p.links.iter().map(|id| link_in(&snap, *id).clone()).collect();
@@ -1955,8 +1994,10 @@ async fn removing_or_disabling_the_blocking_link_announces_the_package() {
     let mut h = harness().await;
     for (name, disable) in [("by remove", false), ("by disable", true)] {
         let good = h.file(&format!("/{}-ok.bin", disable), 3_000, 1, None);
-        let missing = format!("http://127.0.0.1:{}/{}-missing.bin", h.server.port(), disable);
+        // There when checked (so it reaches Downloads), gone when downloaded.
+        let missing = h.file(&format!("/{}-missing.bin", disable), 1_000, 2, None);
         let (_, l) = h.add(name, &[good, missing]).await;
+        h.server.remove(&format!("/{}-missing.bin", disable));
         let mut rx = h.engine.subscribe();
         h.engine.start().await;
         let notices = notices_until_stopped(&mut rx).await;
@@ -2284,8 +2325,11 @@ async fn enabling_a_finished_link_announces_the_package_again_once() {
 async fn removing_several_blocking_links_at_once_announces_once() {
     let h = harness().await;
     let good = h.file("/ok.bin", 3_000, 1, None);
-    let missing = |n: u8| format!("http://127.0.0.1:{}/missing-{n}.bin", h.server.port());
+    // There when checked (so they reach Downloads), gone when downloaded.
+    let missing = |n: u8| h.file(&format!("/missing-{n}.bin"), 1_000, n, None);
     let (_, l) = h.add("pk", &[missing(1), good, missing(2)]).await;
+    h.server.remove("/missing-1.bin");
+    h.server.remove("/missing-2.bin");
     let mut rx = h.engine.subscribe();
     h.engine.start().await;
     assert_eq!(finished_names_until_stopped(&mut rx).await, [""; 0]);
@@ -2629,13 +2673,44 @@ async fn plugin_failure_fails_the_link_with_its_text() {
     assert_eq!(plugin.calls("/s/g.bin").len(), 1, "a 403 is not retried");
 }
 
+/// Closes the harness's engine, writes one Downloads package holding `url` into its
+/// list, and opens the engine again with `registry`. Returns the saved link.
+async fn saved_download(h: &mut Harness, url: &str, registry: Registry) -> LinkInfo {
+    h.engine.shutdown().await;
+    let dir = h.data.path().join("engine");
+    let name = url.rsplit('/').next().unwrap_or_default().to_string();
+    let link = LinkInfo { url: url.to_string(), name, ..stored_link(1, 1) };
+    let package = PackageInfo {
+        save_to: h.downloads.display().to_string(),
+        ..stored_package(1, ListKind::Downloads, &[1])
+    };
+    let store = Store::open(&dir).unwrap();
+    let changes = ChangeSet {
+        upsert_links: vec![link.clone()],
+        upsert_packages: vec![(package, 0)],
+        ..ChangeSet::default()
+    };
+    store.save_batch(&changes).unwrap();
+    drop(store);
+    let mut cfg = config(&dir, &h.downloads, h.secrets.clone());
+    cfg.retry_scale_ms = Some(TEST_RETRY_MS);
+    cfg.registry = Arc::new(registry);
+    h.engine = Engine::open(cfg).await.unwrap();
+    h.rx = h.engine.subscribe();
+    link
+}
+
 #[tokio::test]
 async fn link_no_plugin_handles_fails_with_reason() {
     // Only the scripted plugin: a plain link has no plugin, as an ftp link would not.
     let plugin = ScriptPlugin::new(HostRules::default());
     let mut h = harness_full(TEST_RETRY_MS, Registry::with(vec![plugin.clone()])).await;
     let plain = h.file("/plain.bin", 1_000, 1, None);
-    let (_, l) = h.add("p", &[plain]).await;
+    // The grabber never moves a link no plugin handles to Downloads (it stays there as
+    // unsupported, see tests/grabber.rs). One saved in Downloads earlier, by a version
+    // that had a plugin for it, is what reaches the scheduler; so that list is written
+    // directly and the engine opened on it.
+    let l = [saved_download(&mut h, &plain, Registry::with(vec![plugin.clone()])).await];
     h.engine.start().await;
     let snap = h.until("engine stopped", |s| s.run_state == RunState::Stopped).await;
     let LinkState::Failed { reason } = state_of(&snap, l[0].id) else {

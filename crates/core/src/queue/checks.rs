@@ -1,0 +1,161 @@
+//! The work behind the grabber that must not run on the engine task: online checks of
+//! new links and reading a page for file links. Each runs in its own task and reports
+//! back with the generation it was started with, so a report for a link that was checked
+//! again, removed or changed meanwhile is recognised and dropped.
+
+use std::collections::{HashMap, HashSet};
+use std::panic::AssertUnwindSafe;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrofetch_shared::{Availability, LinkId, Settings};
+use futures::stream::{FuturesUnordered, StreamExt};
+use futures::FutureExt;
+use tokio::sync::mpsc::WeakUnboundedSender;
+use url::Url;
+
+use super::actor::Actor;
+use super::{Clients, Internal, Msg};
+use crate::constants::CHECK_REPORT_MS;
+use crate::links::Checker;
+use crate::plugins::{CheckResult, PluginContext, Registry};
+use crate::storage::{lookup_login, SecretStore};
+use crate::transfer::{checksum_from_url, file_name_from_response};
+
+/// One ended check.
+pub(crate) struct CheckReport {
+    pub link: LinkId,
+    pub gen: u64,
+    pub result: CheckResult,
+}
+
+/// What a check task needs from the engine, taken when it is started.
+struct Tools {
+    checker: Arc<Checker>,
+    registry: Arc<Registry>,
+    clients: Arc<Clients>,
+    settings: Arc<Settings>,
+    secrets: Arc<dyn SecretStore>,
+    report: WeakUnboundedSender<Msg>,
+}
+
+impl Actor {
+    /// Checks each `(link, generation, url)` in one task, within the checker's limits.
+    pub(super) fn spawn_checks(&self, items: Vec<(LinkId, u64, Url)>) {
+        if items.is_empty() {
+            return;
+        }
+        let tools = self.tools();
+        self.spawn(run_checks(items, tools));
+    }
+
+    /// Reads the page `url` for file links with its plugin.
+    pub(super) fn spawn_scan(&self, link: LinkId, gen: u64, url: Url) {
+        let tools = self.tools();
+        self.spawn(async move {
+            let found = scan(&tools, &url).await;
+            send(&tools.report, Internal::Scanned { link, gen, found });
+        });
+    }
+
+    fn tools(&self) -> Tools {
+        Tools {
+            checker: self.grabber.checker.clone(),
+            registry: self.registry.clone(),
+            clients: self.clients.clone(),
+            settings: self.settings.clone(),
+            secrets: self.secrets.clone(),
+            report: self.me.clone(),
+        }
+    }
+}
+
+async fn run_checks(items: Vec<(LinkId, u64, Url)>, tools: Tools) {
+    let hosts: HashSet<String> = items.iter().filter_map(|(_, _, u)| u.host_str().map(str::to_string)).collect();
+    let logins = logins_for(&tools, hosts).await;
+    let client = tools.clients.pick().await;
+    let mut running: FuturesUnordered<_> = items
+        .into_iter()
+        .map(|(link, gen, url)| {
+            let cx = PluginContext {
+                client: client.clone(),
+                basic_auth: url.host_str().and_then(|h| logins.get(h)).cloned(),
+            };
+            let (checker, registry) = (tools.checker.clone(), tools.registry.clone());
+            async move {
+                // A plugin that panics must still end the check, or the link would show
+                // "checking" for good.
+                let result = AssertUnwindSafe(checker.check(&registry, &cx, &url))
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| unknown(&url));
+                CheckReport { link, gen, result }
+            }
+        })
+        .collect();
+    let mut ended = Vec::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(CHECK_REPORT_MS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            next = running.next() => match next {
+                Some(report) => ended.push(report),
+                None => break,
+            },
+            _ = tick.tick() => {
+                if !ended.is_empty() {
+                    send(&tools.report, Internal::Checked(std::mem::take(&mut ended)));
+                }
+            }
+        }
+    }
+    if !ended.is_empty() {
+        send(&tools.report, Internal::Checked(ended));
+    }
+}
+
+/// The page's file links, or why they could not be read.
+async fn scan(tools: &Tools, url: &Url) -> Result<Vec<Url>, String> {
+    let Some(plugin) = tools.registry.find(url) else {
+        return Err(format!("This type of link is not supported ({}://)", url.scheme()));
+    };
+    let host = url.host_str().unwrap_or_default().to_string();
+    let logins = logins_for(tools, HashSet::from([host.clone()])).await;
+    let cx = PluginContext { client: tools.clients.pick().await, basic_auth: logins.get(&host).cloned() };
+    match AssertUnwindSafe(plugin.crawl(&cx, url)).catch_unwind().await {
+        Ok(Ok(found)) => Ok(found),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("Reading the page stopped unexpectedly".into()),
+    }
+}
+
+/// Stored logins for the hosts that have one. The credential store may block, so it is
+/// read off the runtime, once for all hosts of a paste.
+async fn logins_for(tools: &Tools, hosts: HashSet<String>) -> HashMap<String, (String, String)> {
+    let (settings, secrets) = (tools.settings.clone(), tools.secrets.clone());
+    tokio::task::spawn_blocking(move || {
+        hosts
+            .into_iter()
+            .filter_map(|h| lookup_login(&settings, secrets.as_ref(), &h).map(|login| (h, login)))
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// What is known without an answer: the name in the URL.
+fn unknown(url: &Url) -> CheckResult {
+    CheckResult {
+        name: file_name_from_response(url, None),
+        size: None,
+        availability: Availability::Unknown,
+        resumable: None,
+        checksum: checksum_from_url(url),
+    }
+}
+
+fn send(report: &WeakUnboundedSender<Msg>, msg: Internal) {
+    if let Some(tx) = report.upgrade() {
+        let _ = tx.send(Msg::Internal(msg));
+    }
+}

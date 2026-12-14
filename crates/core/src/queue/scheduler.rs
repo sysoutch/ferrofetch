@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use ferrofetch_shared::{LinkId, LinkInfo, LinkState, ListKind, Priority};
 
 use super::Model;
+use crate::transfer::is_checksum_file;
 
 /// Slot limits; zero from a hand-edited settings file is read as one, or nothing would
 /// ever start.
@@ -40,21 +41,25 @@ pub(crate) struct Busy<'a> {
 pub(crate) type HostCap<'a> = dyn Fn(&LinkInfo) -> Option<usize> + 'a;
 
 /// Among enabled `Queued` links of the Downloads list, highest effective priority first
-/// (`max(link, package)`), ties by list order, while a total slot and a slot for the
+/// (`max(link, package)`), ties by list order (a package's checksum files before its
+/// other links), while a total slot and a slot for the
 /// link's host are free, and no other transfer writes the same file. A host's slots are
 /// the lower of `limits.max_per_host` and its own limit from `host_cap`. A link that
 /// cannot start is passed over, not waited for.
 pub(crate) fn pick(model: &Model, busy: Busy<'_>, limits: Limits, host_cap: &HostCap<'_>) -> Vec<LinkId> {
-    let mut candidates: Vec<(Priority, &LinkInfo)> = model
+    let mut candidates: Vec<(Priority, usize, bool, &LinkInfo)> = model
         .links_in(ListKind::Downloads)
         .filter(|l| l.enabled && l.state == LinkState::Queued && !(busy.blocked)(l.id))
         .map(|l| {
-            let package = model.package(l.package_id).map_or(Priority::Default, |p| p.priority);
-            (l.priority.max(package), l)
+            let package = model.package(l.package_id);
+            let priority = l.priority.max(package.map_or(Priority::Default, |p| p.priority));
+            let place = package.and_then(|p| model.position(p.id)).unwrap_or(usize::MAX);
+            (priority, place, is_checksum_file(&l.name), l)
         })
         .collect();
-    // Stable: equal priorities keep list order.
-    candidates.sort_by_key(|c| std::cmp::Reverse(c.0));
+    // Stable: equal keys keep list order. Within a package and priority, its checksum
+    // files go first, so their entries are known before the files they describe start.
+    candidates.sort_by_key(|c| (std::cmp::Reverse(c.0), c.1, !c.2));
 
     let mut total = busy.total;
     let mut per_host: HashMap<&str, usize> =
@@ -64,7 +69,7 @@ pub(crate) fn pick(model: &Model, busy: Busy<'_>, limits: Limits, host_cap: &Hos
     // every queued link of a long list would cost a URL parse each.
     let mut host_limit: HashMap<&str, usize> = HashMap::new();
     let mut picked = Vec::new();
-    for (_, link) in candidates {
+    for (_, _, _, link) in candidates {
         if total >= limits.max_downloads {
             break;
         }

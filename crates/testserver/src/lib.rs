@@ -63,6 +63,7 @@ impl TestServer {
             fail_remaining: b.fail_first,
             content: Content::File { bytes: Arc::new(bytes), behaviour: b },
             hits: 0,
+            requests: 0,
             in_flight: 0,
             max_parallel: 0,
             served: 0,
@@ -77,6 +78,7 @@ impl TestServer {
         let entry = Entry {
             content: Content::Page(html.to_string()),
             hits: 0,
+            requests: 0,
             in_flight: 0,
             max_parallel: 0,
             served: 0,
@@ -97,6 +99,11 @@ impl TestServer {
         }
     }
 
+    /// Stops serving the path: from now on it answers 404, as if the file was deleted.
+    pub fn remove(&self, path: &str) {
+        self.shared.lock().unwrap().entries.remove(&normalise(path));
+    }
+
     /// Changes the served bytes (simulates the remote file changing).
     pub fn replace_file(&self, path: &str, bytes: Vec<u8>) {
         let mut inner = self.shared.lock().unwrap();
@@ -111,6 +118,12 @@ impl TestServer {
     pub fn hits(&self, path: &str) -> u32 {
         let inner = self.shared.lock().unwrap();
         inner.entries.get(&normalise(path)).map_or(0, |e| e.hits)
+    }
+
+    /// Requests of any method seen for the path, HEAD included.
+    pub fn requests(&self, path: &str) -> u32 {
+        let inner = self.shared.lock().unwrap();
+        inner.entries.get(&normalise(path)).map_or(0, |e| e.requests)
     }
 
     /// Body bytes sent for GETs of the path, counted as each piece leaves for the client.

@@ -119,3 +119,16 @@ pub const MAX_HOST_WAIT_SECS: u32 = 24 * 60 * 60;
 
 /// Ids of unreadable list rows named in the startup warning; the rest are only counted.
 pub const SKIPPED_IDS_SHOWN: usize = 5;
+
+/// Longest a finished link check waits to be reported with others that end soon after.
+/// A paste of thousands of links then reaches the list in a few batches instead of one
+/// event and one save per link, and a single link still shows its result at once.
+pub const CHECK_REPORT_MS: u64 = 100;
+
+/// Most of a checksum file (`.sfv`, `.md5` ...) that is read. Real ones list a few
+/// hundred files in a few kB; anything beyond is not a checksum file worth holding in
+/// memory.
+pub const MAX_CHECKSUM_FILE_BYTES: u64 = 1024 * 1024;
+
+/// What `add_links` says when the text holds no link at all.
+pub const NO_LINKS_FOUND: &str = "No links were found in the text.";

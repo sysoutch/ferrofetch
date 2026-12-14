@@ -6,11 +6,17 @@ use std::sync::Arc;
 use ferrofetch_shared::{EngineEvent, Settings};
 
 use super::actor::Actor;
+use super::grabber::checker_for;
 use crate::storage::{remove_login, save_settings, set_login};
 
 impl Actor {
     pub(super) async fn update_settings(&mut self, new: Settings) {
         let connection_changed = new.connection != self.settings.connection;
+        let check_limits = (new.grabber.check_parallel, new.grabber.check_per_host);
+        if check_limits != (self.settings.grabber.check_parallel, self.settings.grabber.check_per_host) {
+            // Checks already running finish under the old limits; new ones use these.
+            self.grabber.checker = Arc::new(checker_for(&new));
+        }
         self.settings = Arc::new(new);
         self.save_settings_file().await;
         if connection_changed {

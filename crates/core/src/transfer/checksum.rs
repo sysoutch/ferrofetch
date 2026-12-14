@@ -202,17 +202,27 @@ pub fn checksum_from_headers(h: &HeaderMap) -> Option<Checksum> {
     strongest(found)
 }
 
+/// The kind of checksum a file named like this lists, if it is a checksum file.
+fn checksum_file_kind(name: &str) -> Option<ChecksumKind> {
+    let extension = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
+    match extension.as_deref() {
+        Some("sfv") => Some(ChecksumKind::Crc32),
+        Some("md5") => Some(ChecksumKind::Md5),
+        Some("sha1") => Some(ChecksumKind::Sha1),
+        Some("sha256") => Some(ChecksumKind::Sha256),
+        _ => None,
+    }
+}
+
+/// Whether a file of this name is a checksum file (`.sfv`, `.md5`, `.sha1`, `.sha256`).
+pub fn is_checksum_file(name: &str) -> bool {
+    checksum_file_kind(name).is_some()
+}
+
 /// Entries of a checksum file. The kind comes from the file name's extension; lines that
 /// do not parse are skipped. Returned names are bare file names.
 pub fn parse_checksum_file(name: &str, text: &str) -> Vec<(String, Checksum)> {
-    let extension = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let kind = match extension.as_deref() {
-        Some("sfv") => ChecksumKind::Crc32,
-        Some("md5") => ChecksumKind::Md5,
-        Some("sha1") => ChecksumKind::Sha1,
-        Some("sha256") => ChecksumKind::Sha256,
-        _ => return Vec::new(),
-    };
+    let Some(kind) = checksum_file_kind(name) else { return Vec::new() };
     let text = text.trim_start_matches('\u{feff}');
     text.lines()
         .filter_map(|line| {

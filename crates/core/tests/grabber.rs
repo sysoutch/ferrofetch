@@ -2,14 +2,26 @@
 //! the Grabber list until confirmed; plus the pure packaging rules behind it. Every wait
 //! is on events or observable state.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use ferrofetch_core::engine::{Engine, EngineConfig};
 use ferrofetch_core::packaging::{
     apply_packagizer, expand_placeholders, is_filtered, matches, package_name_for, LocalDate,
     Placeholders,
 };
+use ferrofetch_core::plugins::Registry;
+use ferrofetch_core::storage::{ChangeSet, MemorySecrets, Store};
 use ferrofetch_shared::{
-    Availability, FilterRule, LinkId, LinkInfo, LinkState, PackageId, PackagizerRule, Priority,
-    RuleActions, RuleConditions, TextMatch,
+    AddLinksRequest, Availability, EngineEvent, ExtractState, FilterRule, LinkId, LinkInfo,
+    LinkState, ListKind, Notice, PackageId, PackageInfo, PackagizerRule, Priority, RuleActions,
+    RuleConditions, RunState, Selection, Settings, Snapshot, TextMatch,
 };
+use ferrofetch_testserver::{pattern_bytes, Behaviour, TestServer};
+use tempfile::TempDir;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::broadcast::Receiver;
 
 // ---------------------------------------------------------------- pure rules
 
@@ -150,4 +162,741 @@ fn wildcard_matches_star_and_question() {
     let source = when(|c| c.source_url = Some(TextMatch::Wildcard("https://*.example.org/*".into())));
     assert!(matches(&source, &link, "https://forum.example.org/thread/1"));
     assert!(!matches(&source, &link, "https://example.com/x"));
+}
+
+// ---------------------------------------------------------------- harness
+
+/// Longest any single wait may take before the test fails.
+const WAIT: Duration = Duration::from_secs(10);
+
+struct Harness {
+    engine: Engine,
+    rx: Receiver<EngineEvent>,
+    server: TestServer,
+    data: TempDir,
+}
+
+fn config(data: &Path, registry: Registry) -> EngineConfig {
+    EngineConfig {
+        data_dir: data.join("engine"),
+        default_download_dir: data.join("dl"),
+        secrets: Arc::new(MemorySecrets::default()),
+        retry_scale_ms: Some(10),
+        registry: Arc::new(registry),
+    }
+}
+
+async fn harness() -> Harness {
+    harness_with(Registry::with_builtin()).await
+}
+
+async fn harness_with(registry: Registry) -> Harness {
+    let data = TempDir::new().unwrap();
+    let engine = Engine::open(config(data.path(), registry)).await.unwrap();
+    let rx = engine.subscribe();
+    let h = Harness { engine, rx, server: TestServer::start().await, data };
+    h.settings(|s| s.general.max_chunks = 1).await;
+    h
+}
+
+fn request(text: &str) -> AddLinksRequest {
+    AddLinksRequest {
+        text: text.into(),
+        save_to: None,
+        package_name: None,
+        archive_password: None,
+        priority: Priority::Default,
+        auto_extract: None,
+        auto_start: false,
+    }
+}
+
+impl Harness {
+    async fn settings(&self, f: impl FnOnce(&mut Settings)) {
+        let mut s = self.engine.snapshot().await.settings;
+        f(&mut s);
+        self.engine.update_settings(s).await;
+    }
+
+    fn file(&self, path: &str, len: usize, seed: u8) -> String {
+        self.server.add_file(path, pattern_bytes(len, seed), Behaviour::default())
+    }
+
+    /// A URL on the test server that answers 404.
+    fn missing(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.server.port())
+    }
+
+    async fn add(&self, text: &str) {
+        self.engine.add_links(request(text)).await.unwrap();
+    }
+
+    async fn add_as(&self, package: &str, urls: &[&str]) {
+        let req = AddLinksRequest { package_name: Some(package.into()), ..request(&urls.join("\n")) };
+        self.engine.add_links(req).await.unwrap();
+    }
+
+    /// The first snapshot for which `f` holds, re-checked after every event.
+    async fn until(&mut self, what: &str, f: impl Fn(&Snapshot) -> bool) -> Snapshot {
+        until_on(&self.engine, &mut self.rx, what, f).await
+    }
+
+    /// Waits until no link is being checked any more and `count` links exist.
+    async fn checked(&mut self, count: usize) -> Snapshot {
+        self.until(&format!("{count} links checked"), |s| {
+            s.links.len() == count && s.links.iter().all(|l| l.state != LinkState::Checking)
+        })
+        .await
+    }
+
+    fn folder(&self) -> PathBuf {
+        self.data.path().join("dl")
+    }
+}
+
+async fn until_on(
+    engine: &Engine,
+    rx: &mut Receiver<EngineEvent>,
+    what: &str,
+    f: impl Fn(&Snapshot) -> bool,
+) -> Snapshot {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let snap = engine.snapshot().await;
+        if f(&snap) {
+            return snap;
+        }
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Ok(_)) | Ok(Err(RecvError::Lagged(_))) => {}
+            Ok(Err(RecvError::Closed)) => panic!("event stream closed waiting for {what}"),
+            Err(_) => panic!("timed out waiting for {what}; links: {:?}", describe(&snap)),
+        }
+    }
+}
+
+fn describe(snap: &Snapshot) -> Vec<(String, LinkState, Availability, ListKind)> {
+    snap.links.iter().map(|l| (l.name.clone(), l.state.clone(), l.availability, list_of(snap, l))).collect()
+}
+
+fn list_of(snap: &Snapshot, l: &LinkInfo) -> ListKind {
+    snap.packages.iter().find(|p| p.id == l.package_id).expect("package of link").list
+}
+
+fn packages(snap: &Snapshot, list: ListKind) -> Vec<&PackageInfo> {
+    snap.packages.iter().filter(|p| p.list == list).collect()
+}
+
+fn package<'a>(snap: &'a Snapshot, list: ListKind, name: &str) -> &'a PackageInfo {
+    packages(snap, list).into_iter().find(|p| p.name == name).unwrap_or_else(|| panic!("no package {name} in {list:?}"))
+}
+
+fn link<'a>(snap: &'a Snapshot, id: LinkId) -> &'a LinkInfo {
+    snap.links.iter().find(|l| l.id == id).expect("link in snapshot")
+}
+
+fn named<'a>(snap: &'a Snapshot, name: &str) -> &'a LinkInfo {
+    snap.links.iter().find(|l| l.name == name).unwrap_or_else(|| panic!("no link {name}: {:?}", describe(snap)))
+}
+
+/// Link names of a package, in its order.
+fn names(snap: &Snapshot, p: &PackageInfo) -> Vec<String> {
+    p.links.iter().map(|id| link(snap, *id).name.clone()).collect()
+}
+
+fn in_list(snap: &Snapshot, list: ListKind) -> Vec<String> {
+    packages(snap, list).into_iter().flat_map(|p| names(snap, p)).collect()
+}
+
+// ---------------------------------------------------------------- the grabber flow
+
+#[tokio::test]
+async fn pasted_links_land_in_grabber_checked_and_grouped() {
+    let mut h = harness().await;
+    let parts: Vec<String> =
+        (1..=3).map(|i| h.file(&format!("/movie.part{i}.rar"), 1_000 * i, i as u8)).collect();
+    let iso = h.file("/debian-13.iso", 4_321, 9);
+    let text = format!("Parts: {}, {} and {}.\nAlso see <{iso}>", parts[0], parts[1], parts[2]);
+    let mut rx = h.engine.subscribe();
+    h.add(&text).await;
+    // Shown at once, before any check: the first links event has them all, checking.
+    let first = loop {
+        match rx.recv().await.unwrap() {
+            EngineEvent::LinksUpserted(links) => break links,
+            _ => continue,
+        }
+    };
+    assert_eq!(first.len(), 4);
+    assert!(first.iter().all(|l| l.state == LinkState::Checking), "{first:?}");
+
+    let snap = h.checked(4).await;
+    let grabber = packages(&snap, ListKind::Grabber);
+    assert_eq!(grabber.len(), 2, "{:?}", describe(&snap));
+    assert!(packages(&snap, ListKind::Downloads).is_empty());
+    let movie = package(&snap, ListKind::Grabber, "movie");
+    assert_eq!(names(&snap, movie), ["movie.part1.rar", "movie.part2.rar", "movie.part3.rar"]);
+    let debian = package(&snap, ListKind::Grabber, "debian-13");
+    assert_eq!(names(&snap, debian), ["debian-13.iso"]);
+    assert_eq!(movie.save_to, h.folder().display().to_string());
+    for (i, id) in movie.links.iter().enumerate() {
+        let l = link(&snap, *id);
+        assert_eq!((l.availability, l.size, &l.state), (Availability::Online, Some(1_000 * (i as u64 + 1)), &LinkState::Queued));
+        assert_eq!(l.resumable, Some(true));
+    }
+    let l = link(&snap, debian.links[0]);
+    assert_eq!((l.availability, l.size), (Availability::Online, Some(4_321)));
+    // A check never downloads.
+    assert_eq!(h.server.hits("/debian-13.iso"), 0);
+}
+
+#[tokio::test]
+async fn duplicate_links_are_not_added_twice() {
+    let mut h = harness().await;
+    let a = h.file("/a.bin", 100, 1);
+    let b = h.file("/b.bin", 100, 2);
+    h.add(&a).await;
+    h.checked(1).await;
+    h.engine.confirm(Selection::default()).await.unwrap();
+    // The same paste twice at once: the engine handles one after the other.
+    let (x, y) = tokio::join!(h.add(&b), h.add(&b));
+    let _ = (x, y);
+    // `a` is in Downloads; a spelling with another host case, a fragment and the default
+    // port is still `a`. `b` is in the Grabber.
+    let variant = format!("{}#again", a.replacen("http://", "HTTP://", 1));
+    h.engine.add_links(request(&format!("{a} {variant} {b}"))).await.unwrap();
+    // `add_links` returns once the paste is handled, so the count is final here.
+    let snap = h.engine.snapshot().await;
+    assert_eq!(snap.links.len(), 2, "{:?}", describe(&snap));
+    assert_eq!(in_list(&snap, ListKind::Downloads), ["a.bin"]);
+    assert_eq!(in_list(&snap, ListKind::Grabber), ["b.bin"]);
+    h.checked(2).await;
+}
+
+#[tokio::test]
+async fn same_file_name_twice_in_package_gets_unique_names() {
+    let mut h = harness().await;
+    let one = h.file("/x/a.zip", 100, 1);
+    let two = h.file("/y/a.zip", 200, 2);
+    h.add_as("p", &[&one, &two]).await;
+    let snap = h.checked(2).await;
+    let p = package(&snap, ListKind::Grabber, "p");
+    assert_eq!(names(&snap, p), ["a.zip", "a (2).zip"]);
+    // A third arrives later.
+    let three = h.file("/z/a.zip", 300, 3);
+    h.add_as("p", &[&three]).await;
+    let snap = h.checked(3).await;
+    let p = package(&snap, ListKind::Grabber, "p");
+    assert_eq!(names(&snap, p), ["a.zip", "a (2).zip", "a (3).zip"]);
+    let sizes: Vec<Option<u64>> = p.links.iter().map(|id| link(&snap, *id).size).collect();
+    assert_eq!(sizes, [Some(100), Some(200), Some(300)], "each name stays with its own link");
+}
+
+#[tokio::test]
+async fn unsupported_scheme_is_shown_not_dropped() {
+    let mut h = harness().await;
+    let ok = h.file("/ok.bin", 100, 1);
+    h.add(&format!("ftp://127.0.0.1:{}/f.iso {ok}", h.server.port())).await;
+    let snap = h.checked(2).await;
+    let ftp = named(&snap, "f.iso");
+    assert_eq!((ftp.availability, &ftp.state), (Availability::Unsupported, &LinkState::Queued));
+    h.engine.confirm(Selection::default()).await.unwrap();
+    let snap = h.engine.snapshot().await;
+    assert_eq!(in_list(&snap, ListKind::Grabber), ["f.iso"]);
+    assert_eq!(in_list(&snap, ListKind::Downloads), ["ok.bin"]);
+}
+
+/// An http link with no plugin for it is `Unsupported` too, and never sent a request,
+/// not even the check's HEAD.
+#[tokio::test]
+async fn unsupported_link_is_never_fetched() {
+    let mut h = harness_with(Registry::with(Vec::new())).await;
+    let url = h.file("/never.bin", 100, 1);
+    h.add(&url).await;
+    let snap = h.checked(1).await;
+    assert_eq!(snap.links[0].availability, Availability::Unsupported);
+    h.engine.confirm(Selection::default()).await.unwrap();
+    h.engine.start().await;
+    h.until("stopped", |s| s.run_state == RunState::Stopped).await;
+    assert_eq!(h.server.requests("/never.bin"), 0);
+    assert_eq!(in_list(&h.engine.snapshot().await, ListKind::Grabber), ["never.bin"]);
+}
+
+#[tokio::test]
+async fn offline_links_stay_in_grabber_on_confirm() {
+    let mut h = harness().await;
+    let gone = h.missing("/gone.bin");
+    let here = h.file("/here.bin", 100, 1);
+    h.add(&format!("{gone}\n{here}")).await;
+    let snap = h.checked(2).await;
+    assert_eq!(named(&snap, "gone.bin").availability, Availability::Offline);
+    h.engine.confirm(Selection::default()).await.unwrap();
+    let snap = h.engine.snapshot().await;
+    assert_eq!(in_list(&snap, ListKind::Grabber), ["gone.bin"]);
+    assert_eq!(in_list(&snap, ListKind::Downloads), ["here.bin"]);
+}
+
+#[tokio::test]
+async fn partly_movable_package_is_split_on_confirm() {
+    let mut h = harness().await;
+    let a = h.file("/a.bin", 100, 1);
+    let gone = h.missing("/gone.bin");
+    let b = h.file("/b.bin", 100, 2);
+    let ftp = format!("ftp://127.0.0.1:{}/c.bin", h.server.port());
+    h.add_as("p", &[&a, &gone, &b, &ftp]).await;
+    let snap = h.checked(4).await;
+    let grabbed = package(&snap, ListKind::Grabber, "p").id;
+    // Selecting one link confirms only what is movable of the selection.
+    let only_a = Selection { packages: vec![], links: vec![named(&snap, "a.bin").id] };
+    h.engine.confirm(only_a).await.unwrap();
+    let snap = h.engine.snapshot().await;
+    assert_eq!(names(&snap, package(&snap, ListKind::Downloads, "p")), ["a.bin"]);
+    assert_eq!(names(&snap, package(&snap, ListKind::Grabber, "p")), ["gone.bin", "b.bin", "c.bin"]);
+    // The whole package: what can go joins the Downloads package of the same name and
+    // folder, the rest stays in the same Grabber package.
+    h.engine.confirm(Selection { packages: vec![grabbed], links: vec![] }).await.unwrap();
+    let snap = h.engine.snapshot().await;
+    assert_eq!(packages(&snap, ListKind::Downloads).len(), 1);
+    assert_eq!(names(&snap, package(&snap, ListKind::Downloads, "p")), ["a.bin", "b.bin"]);
+    let left = package(&snap, ListKind::Grabber, "p");
+    assert_eq!(left.id, grabbed);
+    assert_eq!(names(&snap, left), ["gone.bin", "c.bin"]);
+}
+
+#[tokio::test]
+async fn confirm_moves_to_downloads_and_merges_same_package() {
+    let mut h = harness().await;
+    let a = h.file("/a.bin", 100, 1);
+    let b = h.file("/b.bin", 100, 2);
+    let c = h.file("/c.bin", 100, 3);
+    h.add_as("p", &[&a]).await;
+    h.checked(1).await;
+    h.engine.confirm(Selection::default()).await.unwrap();
+    let first = package(&h.engine.snapshot().await, ListKind::Downloads, "p").id;
+    h.add_as("p", &[&b]).await;
+    // Same name, another folder: a package of its own.
+    let elsewhere = h.data.path().join("elsewhere").display().to_string();
+    let req = AddLinksRequest { package_name: Some("p".into()), save_to: Some(elsewhere.clone()), ..request(&c) };
+    h.engine.add_links(req).await.unwrap();
+    h.checked(3).await;
+    h.engine.confirm(Selection::default()).await.unwrap();
+    let snap = h.engine.snapshot().await;
+    assert!(packages(&snap, ListKind::Grabber).is_empty());
+    let downloads = packages(&snap, ListKind::Downloads);
+    assert_eq!(downloads.len(), 2, "{:?}", describe(&snap));
+    assert_eq!(downloads[0].id, first);
+    assert_eq!(names(&snap, downloads[0]), ["a.bin", "b.bin"]);
+    assert_eq!((downloads[1].name.as_str(), downloads[1].save_to.as_str()), ("p", elsewhere.as_str()));
+    assert_eq!(names(&snap, downloads[1]), ["c.bin"]);
+}
+
+#[tokio::test]
+async fn auto_add_skips_the_grabber() {
+    let mut h = harness().await;
+    h.settings(|s| s.grabber.auto_add = true).await;
+    let here = h.file("/here.bin", 100, 1);
+    let gone = h.missing("/gone.bin");
+    h.add(&format!("{here} {gone}")).await;
+    let snap = h.until("checked and moved", |s| {
+        s.links.len() == 2 && s.links.iter().all(|l| l.state != LinkState::Checking)
+            && in_list(s, ListKind::Downloads) == ["here.bin"]
+    })
+    .await;
+    assert_eq!(named(&snap, "here.bin").availability, Availability::Online);
+    assert_eq!(in_list(&snap, ListKind::Grabber), ["gone.bin"]);
+    // Nothing starts by itself: auto add is not auto start.
+    assert_eq!(snap.run_state, RunState::Stopped);
+}
+
+#[tokio::test]
+async fn request_overrides_beat_rules() {
+    let mut h = harness().await;
+    let rule_folder = h.data.path().join("rule").display().to_string();
+    let rule = PackagizerRule {
+        name: "all".into(),
+        enabled: true,
+        when: RuleConditions::default(),
+        then: RuleActions {
+            save_to: Some(format!("{rule_folder}/<host>/<date:YYYY>")),
+            package_name: Some("ruled <ext>".into()),
+            priority: Some(Priority::Lowest),
+            auto_extract: Some(false),
+            enabled: Some(false),
+            ..RuleActions::default()
+        },
+    };
+    h.settings(|s| s.packagizer = vec![rule]).await;
+    let a = h.file("/a.iso", 100, 1);
+    let b = h.file("/b.iso", 100, 2);
+    // `b` with the user's own choices; `a` with none, so the rule decides.
+    let mine = h.data.path().join("mine").display().to_string();
+    h.add(&a).await;
+    let req = AddLinksRequest {
+        package_name: Some("mine".into()),
+        save_to: Some(mine.clone()),
+        priority: Priority::Higher,
+        auto_extract: Some(true),
+        ..request(&b)
+    };
+    h.engine.add_links(req).await.unwrap();
+    let snap = h.checked(2).await;
+    let ruled = package(&snap, ListKind::Grabber, "ruled iso");
+    let year = LocalDate::today().year;
+    assert_eq!(ruled.save_to, format!("{rule_folder}/127.0.0.1/{year}"));
+    assert!(!ruled.auto_extract);
+    let a = named(&snap, "a.iso");
+    assert_eq!((a.priority, a.enabled), (Priority::Lowest, false));
+
+    let chosen = package(&snap, ListKind::Grabber, "mine");
+    assert_eq!(chosen.save_to, mine);
+    assert!(chosen.auto_extract);
+    assert_eq!(chosen.priority, Priority::Higher);
+    let b = named(&snap, "b.iso");
+    assert_eq!(b.priority, Priority::Higher, "the request's priority, not the rule's");
+    // What the request does not say, the rule still sets.
+    assert!(!b.enabled);
+}
+
+#[tokio::test]
+async fn auto_start_starts_engine() {
+    let mut h = harness().await;
+    let a = h.file("/a.bin", 2_000, 1);
+    let req = AddLinksRequest { auto_start: true, ..request(&a) };
+    h.engine.add_links(req).await.unwrap();
+    let snap = h.until("downloaded", |s| s.links.iter().all(|l| l.state == LinkState::Finished)).await;
+    assert_eq!(in_list(&snap, ListKind::Downloads), ["a.bin"]);
+    assert_eq!(std::fs::read(h.folder().join("a.bin")).unwrap(), pattern_bytes(2_000, 1));
+
+    // A packagizer rule can ask for the same.
+    let rule = PackagizerRule {
+        name: "start isos".into(),
+        enabled: true,
+        when: when(|c| c.extensions = vec!["iso".into()]),
+        then: RuleActions { auto_start: Some(true), ..RuleActions::default() },
+    };
+    h.settings(|s| s.packagizer = vec![rule]).await;
+    let iso = h.file("/b.iso", 2_000, 2);
+    let other = h.file("/c.bin", 2_000, 3);
+    h.add(&format!("{iso} {other}")).await;
+    let snap = h.until("iso downloaded", |s| s.links.iter().any(|l| l.name == "b.iso" && l.state == LinkState::Finished)).await;
+    assert_eq!(in_list(&snap, ListKind::Grabber), ["c.bin"], "only the rule's package was started");
+}
+
+#[tokio::test]
+async fn filtered_link_is_gone_after_a_reopen() {
+    let mut h = harness().await;
+    let rule = FilterRule {
+        name: "no gifs".into(),
+        enabled: true,
+        when: when(|c| c.file_name = Some(TextMatch::Wildcard("*.gif".into()))),
+    };
+    h.settings(|s| s.filters = vec![rule]).await;
+    let gif = h.file("/ad.gif", 100, 1);
+    let keep = h.file("/keep.bin", 100, 2);
+    h.add(&format!("{gif} {keep}")).await;
+    let snap = h.checked(1).await;
+    assert_eq!(in_list(&snap, ListKind::Grabber), ["keep.bin"]);
+    h.engine.shutdown().await;
+    let engine = Engine::open(config(h.data.path(), Registry::with_builtin())).await.unwrap();
+    let snap = engine.snapshot().await;
+    assert_eq!(in_list(&snap, ListKind::Grabber), ["keep.bin"], "{:?}", describe(&snap));
+    engine.shutdown().await;
+}
+
+// ---------------------------------------------------------------- pages and re-checks
+
+#[tokio::test]
+async fn web_page_scan_adds_found_files() {
+    let mut h = harness().await;
+    // Links found on the page have the page as their source.
+    let rule = PackagizerRule {
+        name: "from the index".into(),
+        enabled: true,
+        when: when(|c| c.source_url = Some(TextMatch::Wildcard("*/index.html".into()))),
+        then: RuleActions { priority: Some(Priority::Highest), ..RuleActions::default() },
+    };
+    h.settings(|s| s.packagizer = vec![rule]).await;
+    let a = h.file("/files/a.zip", 100, 1);
+    h.file("/files/b.zip", 200, 2);
+    let page = h.server.add_page(
+        "/index.html",
+        &format!(r#"<a href="{a}">a</a> <a href="/files/b.zip">b</a> <a href="/about">about</a>"#),
+    );
+    h.add_as("mine", &[&page]).await;
+    let snap = h.checked(1).await;
+    let page_link = named(&snap, "index.html").clone();
+    assert_eq!(page_link.availability, Availability::WebPage);
+    h.engine.scan_page(page_link.id).await;
+    let snap = h
+        .until("the files found and checked", |s| {
+            s.links.len() == 2
+                && s.links.iter().all(|l| l.state != LinkState::Checking && l.name != "index.html")
+        })
+        .await;
+    let p = package(&snap, ListKind::Grabber, "mine");
+    assert_eq!(p.id, page_link.package_id, "found files join the page's package");
+    assert_eq!(names(&snap, p), ["a.zip", "b.zip"]);
+    for (id, size) in p.links.iter().zip([100, 200]) {
+        let l = link(&snap, *id);
+        assert_eq!((l.availability, l.size, l.priority), (Availability::Online, Some(size), Priority::Highest));
+    }
+    assert_eq!(packages(&snap, ListKind::Grabber).len(), 1);
+}
+
+#[tokio::test]
+async fn a_scan_that_finds_nothing_keeps_the_page_and_warns() {
+    let mut h = harness().await;
+    let page = h.server.add_page("/empty.html", r#"<p>Nothing to see</p> <a href="/about">about</a>"#);
+    h.add(&page).await;
+    let snap = h.checked(1).await;
+    let id = snap.links[0].id;
+    let mut rx = h.engine.subscribe();
+    h.engine.scan_page(id).await;
+    let warning = loop {
+        match tokio::time::timeout(WAIT, rx.recv()).await.expect("a warning").unwrap() {
+            EngineEvent::Notice(Notice::Warning { text }) => break text,
+            _ => continue,
+        }
+    };
+    assert!(warning.contains("No file links"), "{warning}");
+    let snap = h.engine.snapshot().await;
+    assert_eq!(snap.links.len(), 1);
+    let l = link(&snap, id);
+    assert_eq!((l.availability, &l.state), (Availability::WebPage, &LinkState::Queued));
+}
+
+#[tokio::test]
+async fn download_anyway_treats_page_as_file() {
+    let mut h = harness().await;
+    let html = "<html><body>the page itself</body></html>";
+    let page = h.server.add_page("/page.html", html);
+    h.add(&page).await;
+    let snap = h.checked(1).await;
+    let id = snap.links[0].id;
+    // A web page cannot be confirmed as it is.
+    h.engine.confirm(Selection::default()).await.unwrap();
+    assert_eq!(in_list(&h.engine.snapshot().await, ListKind::Grabber), ["page.html"]);
+    h.engine.download_anyway(id).await;
+    assert_eq!(link(&h.engine.snapshot().await, id).availability, Availability::Online);
+    h.engine.confirm(Selection::default()).await.unwrap();
+    h.engine.start().await;
+    h.until("downloaded", |s| link(s, id).state == LinkState::Finished).await;
+    assert_eq!(std::fs::read_to_string(h.folder().join("page.html")).unwrap(), html);
+}
+
+#[tokio::test]
+async fn recheck_checks_grabber_links_again() {
+    let mut h = harness().await;
+    let later = h.missing("/later.bin");
+    let moved = h.file("/moved.bin", 100, 1);
+    h.add(&moved).await;
+    h.checked(1).await;
+    h.engine.confirm(Selection::default()).await.unwrap();
+    h.add(&later).await;
+    let snap = h.checked(2).await;
+    let (later_id, moved_id) = (named(&snap, "later.bin").id, named(&snap, "moved.bin").id);
+    assert_eq!(link(&snap, later_id).availability, Availability::Offline);
+    let asked_before = h.server.requests("/moved.bin");
+
+    h.file("/later.bin", 321, 2);
+    let mut rx = h.engine.subscribe();
+    h.engine.recheck(Selection { packages: vec![], links: vec![later_id, moved_id] }).await;
+    // Shown as checking again at once.
+    assert_eq!(link(&h.engine.snapshot().await, later_id).state, LinkState::Checking);
+    let snap = until_on(&h.engine, &mut rx, "online", |s| link(s, later_id).state != LinkState::Checking).await;
+    let l = link(&snap, later_id);
+    assert_eq!((l.availability, l.size), (Availability::Online, Some(321)));
+    // A Downloads link is not the grabber's to check.
+    assert_eq!(h.server.requests("/moved.bin"), asked_before);
+    assert_eq!(link(&snap, moved_id).state, LinkState::Queued);
+}
+
+#[tokio::test]
+async fn links_whose_check_was_cut_off_are_checked_at_open() {
+    let data = TempDir::new().unwrap();
+    let server = TestServer::start().await;
+    let url = server.add_file("/a.bin", pattern_bytes(300, 1), Behaviour::default());
+    {
+        // As the last shutdown left it: added, never checked to the end.
+        let store = Store::open(&data.path().join("engine")).unwrap();
+        let link = LinkInfo { url, name: "a.bin".into(), availability: Availability::Unknown, ..info("a.bin", "127.0.0.1", None) };
+        let package = PackageInfo {
+            id: PackageId(1),
+            list: ListKind::Grabber,
+            name: "a".into(),
+            save_to: data.path().join("dl").display().to_string(),
+            comment: String::new(),
+            priority: Priority::Default,
+            archive_password: None,
+            auto_extract: false,
+            extract_state: ExtractState::Idle,
+            links: vec![LinkId(1)],
+            added_at: 0,
+            finish_announced: false,
+        };
+        let changes = ChangeSet { upsert_links: vec![link], upsert_packages: vec![(package, 0)], ..ChangeSet::default() };
+        store.save_batch(&changes).unwrap();
+    }
+    let engine = Engine::open(config(data.path(), Registry::with_builtin())).await.unwrap();
+    let mut rx = engine.subscribe();
+    let snap = until_on(&engine, &mut rx, "checked", |s| s.links[0].availability != Availability::Unknown).await;
+    let l = &snap.links[0];
+    assert_eq!((l.availability, l.size, &l.state), (Availability::Online, Some(300), &LinkState::Queued));
+    assert_eq!(server.requests("/a.bin"), 1, "one check, no download");
+    engine.shutdown().await;
+}
+
+// ---------------------------------------------------------------- checksum files
+
+fn crc_hex(bytes: &[u8]) -> String {
+    format!("{:08x}", crc32fast::hash(bytes))
+}
+
+/// Every state the event stream announces per link name, in order, without repeats.
+fn track_states(seen: &mut Vec<(String, LinkState)>, event: &EngineEvent) {
+    if let EngineEvent::LinksUpserted(links) = event {
+        for l in links {
+            let last = seen.iter().rev().find(|(n, _)| *n == l.name).map(|(_, s)| s.clone());
+            if last.as_ref() != Some(&l.state) {
+                seen.push((l.name.clone(), l.state.clone()));
+            }
+        }
+    }
+}
+
+/// States seen until the engine stops after a run.
+async fn states_until_stopped(rx: &mut Receiver<EngineEvent>) -> Vec<(String, LinkState)> {
+    let mut seen = Vec::new();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match rx.recv().await {
+                Ok(EngineEvent::RunStateChanged(RunState::Stopped)) => return,
+                Ok(e) => track_states(&mut seen, &e),
+                Err(RecvError::Lagged(_)) => panic!("lagged"),
+                Err(RecvError::Closed) => panic!("closed"),
+            }
+        }
+    })
+    .await
+    .expect("the run to end");
+    seen
+}
+
+fn position(seen: &[(String, LinkState)], name: &str, f: impl Fn(&LinkState) -> bool) -> usize {
+    seen.iter().position(|(n, s)| n == name && f(s)).unwrap_or_else(|| panic!("{name} never got there: {seen:?}"))
+}
+
+fn is_checksum_failure(s: &LinkState) -> bool {
+    matches!(s, LinkState::Failed { reason } if reason.to_lowercase().contains("checksum"))
+}
+
+#[tokio::test]
+async fn checksum_file_in_package_verifies_siblings() {
+    let mut h = harness().await;
+    h.settings(|s| s.general.max_downloads = 1).await;
+    let a = pattern_bytes(5_000, 1);
+    let a_url = h.server.add_file("/p/a.bin", a.clone(), Behaviour::default());
+    // Listed in another letter case, with a comment line, as such files often are.
+    let sfv = format!("; made by hand\r\nA.BIN {}\r\n", crc_hex(&a).to_uppercase());
+    let sfv_url = h.server.add_file("/p/files.sfv", sfv.into_bytes(), Behaviour::default());
+    // The checksum file comes last in the package, yet is downloaded first.
+    h.add_as("p", &[&a_url, &sfv_url]).await;
+    h.checked(2).await;
+    assert!(h.engine.snapshot().await.links.iter().all(|l| l.checksum.is_none()));
+    h.engine.confirm(Selection::default()).await.unwrap();
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let seen = states_until_stopped(&mut rx).await;
+    let first_started = seen.iter().find(|(_, s)| *s == LinkState::Downloading).map(|(n, _)| n.as_str());
+    assert_eq!(first_started, Some("files.sfv"), "{seen:?}");
+    let snap = h.engine.snapshot().await;
+    let a_link = named(&snap, "a.bin");
+    assert_eq!(a_link.state, LinkState::Finished);
+    let sum = a_link.checksum.as_ref().expect("a.bin got the listed checksum");
+    assert_eq!(sum.hex, crc_hex(&a));
+    assert_eq!(std::fs::read(h.folder().join("a.bin")).unwrap(), a);
+
+    // A wrong entry: the sibling's own download does not match, and it fails.
+    let b = pattern_bytes(5_000, 2);
+    let b_url = h.server.add_file("/q/b.bin", b, Behaviour::default());
+    let wrong = h.server.add_file("/q/q.sfv", b"b.bin 00000000\n".to_vec(), Behaviour::default());
+    h.add_as("q", &[&b_url, &wrong]).await;
+    h.checked(4).await;
+    h.engine.confirm(Selection::default()).await.unwrap();
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    states_until_stopped(&mut rx).await;
+    let snap = h.engine.snapshot().await;
+    assert!(is_checksum_failure(&named(&snap, "b.bin").state), "{:?}", describe(&snap));
+    assert_eq!(named(&snap, "q.sfv").state, LinkState::Finished);
+}
+
+#[tokio::test]
+async fn a_sibling_finished_before_its_checksum_file_is_verified_then() {
+    let mut h = harness().await;
+    h.settings(|s| s.general.max_downloads = 2).await;
+    let a = pattern_bytes(3_000, 1);
+    let a_url = h.server.add_file("/a.bin", a.clone(), Behaviour::default());
+    // Wrong, and slow enough that a.bin is long finished when it arrives.
+    let mut sfv = "; padding\n".repeat(60);
+    sfv.push_str("a.bin 00000001\n");
+    let slow = Behaviour { throttle_bps: Some(1_500), ..Behaviour::default() };
+    let sfv_url = h.server.add_file("/sums.sfv", sfv.into_bytes(), slow);
+    h.add_as("p", &[&a_url, &sfv_url]).await;
+    h.checked(2).await;
+    h.engine.confirm(Selection::default()).await.unwrap();
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let mut notices = Vec::new();
+    let mut seen = Vec::new();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match rx.recv().await.unwrap() {
+                EngineEvent::RunStateChanged(RunState::Stopped) => break,
+                EngineEvent::Notice(n) => notices.push(n),
+                e => track_states(&mut seen, &e),
+            }
+        }
+    })
+    .await
+    .expect("the run to end");
+    let a_finished = position(&seen, "a.bin", |s| *s == LinkState::Finished);
+    let a_failed = position(&seen, "a.bin", is_checksum_failure);
+    let sums_finished = position(&seen, "sums.sfv", |s| *s == LinkState::Finished);
+    assert!(a_finished < a_failed, "{seen:?}");
+    // The checksum file is finished only once the verification has reported.
+    assert!(a_failed < sums_finished, "{seen:?}");
+    assert_eq!(std::fs::read(h.folder().join("a.bin")).unwrap(), a, "the file is left on disk");
+    assert!(!notices.iter().any(|n| matches!(n, Notice::PackageFinished { .. })), "{notices:?}");
+    assert!(notices.iter().any(|n| matches!(n, Notice::PackageFailed { .. })), "{notices:?}");
+}
+
+#[tokio::test]
+async fn a_download_running_when_its_checksum_arrives_is_verified_at_its_end() {
+    let mut h = harness().await;
+    h.settings(|s| s.general.max_downloads = 3).await;
+    let good = pattern_bytes(6_000, 1);
+    let bad = pattern_bytes(6_000, 2);
+    let slow = Behaviour { throttle_bps: Some(12_000), ..Behaviour::default() };
+    let good_url = h.server.add_file("/good.bin", good.clone(), slow.clone());
+    let bad_url = h.server.add_file("/bad.bin", bad.clone(), slow);
+    // bad.bin is listed with good.bin's checksum.
+    let sums = format!("good.bin {}\nbad.bin {}\n", crc_hex(&good), crc_hex(&good));
+    let sums_url = h.server.add_file("/sums.sfv", sums.into_bytes(), Behaviour::default());
+    // Three slots: all start together, and the checksum file is done long before the
+    // slow downloads, which started without a checksum.
+    h.add_as("p", &[&good_url, &bad_url, &sums_url]).await;
+    h.checked(3).await;
+    h.engine.confirm(Selection::default()).await.unwrap();
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let seen = states_until_stopped(&mut rx).await;
+    let sums_done = position(&seen, "sums.sfv", |s| *s == LinkState::Finished);
+    for name in ["good.bin", "bad.bin"] {
+        assert!(position(&seen, name, |s| *s == LinkState::Downloading) < sums_done, "{seen:?}");
+    }
+    let snap = h.engine.snapshot().await;
+    let good_link = named(&snap, "good.bin");
+    assert_eq!(good_link.state, LinkState::Finished, "{seen:?}");
+    assert_eq!(good_link.checksum.as_ref().unwrap().hex, crc_hex(&good));
+    assert!(is_checksum_failure(&named(&snap, "bad.bin").state), "{seen:?}");
+    assert_eq!(std::fs::read(h.folder().join("bad.bin")).unwrap(), bad, "the file is left on disk");
 }

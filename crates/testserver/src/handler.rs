@@ -36,6 +36,7 @@ pub async fn handle(State(shared): State<Shared>, req: Request) -> Response<Body
         let Some(entry) = inner.entries.get_mut(&path) else {
             return plain(StatusCode::NOT_FOUND);
         };
+        entry.requests += 1;
         if !is_head {
             entry.hits += 1;
         }

@@ -99,7 +99,9 @@ pub(crate) fn touches(cmd: &Command, model: &Model, prompt_link: Option<LinkId>)
         | Command::Remove(sel, _, _)
         | Command::SetEnabled(sel, _, _)
         | Command::SetPriority(sel, _, _)
+        | Command::Recheck(sel, _)
         | Command::Merge(sel, _, _) => t.add_selection(model, sel),
+        Command::ScanPage(link, _) | Command::DownloadAnyway(link, _) => t.add_link(model, *link),
         Command::Confirm(sel, _) => {
             if sel.packages.is_empty() && sel.links.is_empty() {
                 for p in model.list(ferrofetch_shared::ListKind::Grabber).to_vec() {
