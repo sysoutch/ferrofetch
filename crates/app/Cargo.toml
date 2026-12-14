@@ -3,5 +3,33 @@ name = "ferrofetch-app"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "The Ferrofetch desktop shell: maps UI calls to engine calls and engine events to UI events."
+
+# Named apart from the binary so both can exist in one package on Windows.
+[lib]
+name = "ferrofetch_app_lib"
+
+[[bin]]
+name = "ferrofetch"
+path = "src/main.rs"
 
 [dependencies]
+ferrofetch-core = { version = "0.1.0", path = "../core" }
+ferrofetch-shared = { version = "0.1.0", path = "../shared" }
+serde = { version = "1.0.230", features = ["derive"] }
+tauri = { version = "2.13.1", features = [] }
+tauri-plugin-dialog = "2.9.0"
+tauri-plugin-opener = "2.7.3"
+tauri-plugin-single-instance = "2.5.5"
+tokio = { version = "1.54.2", features = ["rt", "sync", "fs", "io-util", "macros"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[build-dependencies]
+tauri-build = { version = "2.8.1", features = [] }
+
+# Windows' linker prints that it created an import library for some executables (the
+# examples and test programs here); that is its progress text, not a problem in the code.
+[lints.rust]
+linker_messages = "allow"

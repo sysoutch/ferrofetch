@@ -52,3 +52,8 @@ tempfile = "3.27.0"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+
+# Windows' linker prints that it created an import library for some executables (the
+# examples and test programs here); that is its progress text, not a problem in the code.
+[lints.rust]
+linker_messages = "allow"

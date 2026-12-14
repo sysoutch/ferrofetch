@@ -1,0 +1,30 @@
+//! Commands for the settings and for the logins kept in the credential store.
+//! Each one forwards to the engine method of the same name.
+
+use ferrofetch_shared::Settings;
+use tauri::State;
+
+use crate::state::AppState;
+
+#[tauri::command]
+pub async fn update_settings(state: State<'_, AppState>, s: Settings) -> Result<(), String> {
+    state.engine().await?.update_settings(s).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn set_login(
+    state: State<'_, AppState>,
+    host: String,
+    user: String,
+    password: String,
+) -> Result<(), String> {
+    state.engine().await?.set_login(host, user, password).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn remove_login(state: State<'_, AppState>, host: String) -> Result<(), String> {
+    state.engine().await?.remove_login(host).await;
+    Ok(())
+}

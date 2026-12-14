@@ -93,3 +93,67 @@ pub struct LinkPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
 }
+
+/// Event the shell emits for every `EngineEvent`; the payload is the event as JSON.
+pub const EVENT_ENGINE: &str = "engine";
+
+/// Event the shell emits (no payload) when events were missed: the front end must
+/// reload the snapshot, because its copy may be out of date.
+pub const EVENT_RESYNC: &str = "engine-resync";
+
+/// What the `app_info` command returns.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AppInfo {
+    pub version: String,
+    /// Where the list database and the settings file live.
+    pub data_dir: String,
+}
+
+/// Every command the front end may invoke: one per public `Engine` method (same name,
+/// same argument names) plus the shell's own. Sorted. The desktop shell checks that its
+/// handler registers exactly these, so both sides stay in step.
+pub const COMMAND_NAMES: &[&str] = &[
+    "add_links",
+    "answer_prompt",
+    "app_info",
+    "confirm",
+    "download_anyway",
+    "extract_now",
+    "force_start",
+    "merge_packages",
+    "move_items",
+    "open_file",
+    "open_folder",
+    "pick_folder",
+    "read_text_file",
+    "recheck",
+    "remove",
+    "remove_login",
+    "reset",
+    "retry",
+    "scan_page",
+    "set_enabled",
+    "set_login",
+    "set_paused",
+    "set_priority",
+    "snapshot",
+    "sort_list",
+    "split_to_new_package",
+    "start",
+    "stop",
+    "stop_after_current",
+    "stop_items",
+    "update_link",
+    "update_package",
+    "update_settings",
+];
+
+#[cfg(test)]
+mod command_name_tests {
+    use super::COMMAND_NAMES;
+
+    #[test]
+    fn command_names_are_sorted_and_unique() {
+        assert!(COMMAND_NAMES.windows(2).all(|w| w[0] < w[1]));
+    }
+}
