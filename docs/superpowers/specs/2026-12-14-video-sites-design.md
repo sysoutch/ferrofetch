@@ -1,6 +1,6 @@
 # Video sites through yt-dlp: design
 
-Date: 2026-12-14. Status: proposed, waiting for approval.
+Date: 2026-12-14. Status: approved by the user on 2026-12-14.
 
 ## Intent
 
@@ -114,8 +114,7 @@ Exact progress template and parsing; process-tree termination per platform; how 
 jobs share the speed limit; file naming and collisions; error texts from yt-dlp's exit
 codes and messages.
 
-## Open decision for the user
+## Decided by the user
 
-Whether the list of video hosts ships empty (the user types the hosts they want) or
-pre-filled with a few well-known video hosts. Recommended: pre-filled, because an
-empty list makes the feature look broken; it is a list of host names, not site code.
+The list of video hosts ships pre-filled with a few well-known video hosts (approved
+on 2026-12-14). The user can edit it.
