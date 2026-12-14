@@ -15,6 +15,8 @@ use super::{check_command, Backend};
 const TAURI_GLOBAL: &str = "__TAURI__";
 /// Field of a Tauri event object that holds what the shell emitted.
 const EVENT_PAYLOAD: &str = "payload";
+/// Field of an engine event's JSON that names its kind (serde's adjacent tag).
+const EVENT_KIND: &str = "type";
 
 #[wasm_bindgen]
 extern "C" {
@@ -100,10 +102,25 @@ impl Backend for TauriBackend {
 }
 
 fn decode_event(event: &JsValue) -> Result<EngineEvent, String> {
-    let payload =
-        js_sys::Reflect::get(event, &JsValue::from_str(EVENT_PAYLOAD)).map_err(js_error)?;
-    let text: String = js_sys::JSON::stringify(&payload).map_err(js_error)?.into();
-    serde_json::from_str(&text).map_err(|e| format!("Unreadable engine event: {e}"))
+    let payload = js_sys::Reflect::get(event, &JsValue::from_str(EVENT_PAYLOAD))
+        .map_err(|_| unreadable(None))?;
+    let kind = js_sys::Reflect::get(&payload, &JsValue::from_str(EVENT_KIND))
+        .ok()
+        .and_then(|k| k.as_string());
+    let text: String = js_sys::JSON::stringify(&payload)
+        .map_err(|_| unreadable(kind.as_deref()))?
+        .into();
+    // Never the payload or serde's message: both can quote values, and events carry
+    // archive passwords and login names.
+    serde_json::from_str(&text).map_err(|_| unreadable(kind.as_deref()))
+}
+
+/// What the console learns about an event that could not be read: only its kind.
+fn unreadable(kind: Option<&str>) -> String {
+    format!(
+        "An engine event could not be read (kind: {}).",
+        kind.unwrap_or("unknown")
+    )
 }
 
 /// The shell rejects with the command's error string; anything else is shown as JSON.
