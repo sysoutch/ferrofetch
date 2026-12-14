@@ -4,6 +4,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::rules::{FilterRule, PackagizerRule};
 
+mod keys;
+mod validate;
+
+pub use keys::{all_keys, choices, set_key, SettingEntry};
+pub use validate::{
+    check_proxy_host, check_proxy_port, check_setting, normalize_settings, Bounds, SettingProblem,
+    CHECK_PARALLEL_BOUNDS, CHECK_PER_HOST_BOUNDS, MAX_CHUNKS_BOUNDS, MAX_DOWNLOADS_BOUNDS,
+    MAX_PER_HOST_BOUNDS, MAX_RETRIES_BOUNDS, MAX_USER_AGENT_CHARS, SPEED_LIMIT_BOUNDS,
+    TIMEOUT_BOUNDS,
+};
+
 const DEFAULT_MAX_DOWNLOADS: u32 = 3;
 const DEFAULT_MAX_PER_HOST: u32 = 2;
 const DEFAULT_MAX_CHUNKS: u32 = 4;
@@ -13,6 +24,11 @@ const DEFAULT_READ_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_CHECK_PARALLEL: u32 = 4;
 const DEFAULT_CHECK_PER_HOST: u32 = 1;
 
+/// The user agent a fresh install sends; also what an unusable one is replaced with.
+pub fn default_user_agent() -> String {
+    format!("Ferrofetch/{}", env!("CARGO_PKG_VERSION"))
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum FileExistsPolicy {
@@ -21,6 +37,16 @@ pub enum FileExistsPolicy {
     Overwrite,
     Skip,
     Rename,
+}
+
+impl FileExistsPolicy {
+    /// Every choice, in the order the settings pages offer them.
+    pub const ALL: [FileExistsPolicy; 4] = [
+        FileExistsPolicy::Ask,
+        FileExistsPolicy::Overwrite,
+        FileExistsPolicy::Skip,
+        FileExistsPolicy::Rename,
+    ];
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,12 +59,27 @@ pub enum OnFinish {
     Shutdown,
 }
 
+impl OnFinish {
+    /// Every choice, in the order the settings pages offer them.
+    pub const ALL: [OnFinish; 4] = [
+        OnFinish::Nothing,
+        OnFinish::Quit,
+        OnFinish::Sleep,
+        OnFinish::Shutdown,
+    ];
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ProxyKind {
     #[default]
     Http,
     Socks5,
+}
+
+impl ProxyKind {
+    /// Every choice, in the order the settings pages offer them.
+    pub const ALL: [ProxyKind; 2] = [ProxyKind::Http, ProxyKind::Socks5];
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
@@ -59,6 +100,14 @@ pub enum ExtractTarget {
     SubfolderPerArchive,
 }
 
+impl ExtractTarget {
+    /// Every choice, in the order the settings pages offer them.
+    pub const ALL: [ExtractTarget; 2] = [
+        ExtractTarget::SameFolder,
+        ExtractTarget::SubfolderPerArchive,
+    ];
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum Theme {
@@ -66,6 +115,11 @@ pub enum Theme {
     Light,
     #[default]
     System,
+}
+
+impl Theme {
+    /// Every choice, in the order the settings pages offer them.
+    pub const ALL: [Theme; 3] = [Theme::Dark, Theme::Light, Theme::System];
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -76,12 +130,22 @@ pub enum Language {
     De,
 }
 
+impl Language {
+    /// Every choice, in the order the settings pages offer them.
+    pub const ALL: [Language; 2] = [Language::En, Language::De];
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum Density {
     Compact,
     #[default]
     Comfortable,
+}
+
+impl Density {
+    /// Every choice, in the order the settings pages offer them.
+    pub const ALL: [Density; 2] = [Density::Compact, Density::Comfortable];
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -133,7 +197,7 @@ impl Default for ConnectionSettings {
             proxies: Vec::new(),
             connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
             read_timeout_secs: DEFAULT_READ_TIMEOUT_SECS,
-            user_agent: format!("Ferrofetch/{}", env!("CARGO_PKG_VERSION")),
+            user_agent: default_user_agent(),
         }
     }
 }
