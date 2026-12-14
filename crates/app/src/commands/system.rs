@@ -1,7 +1,7 @@
 //! Commands that touch the machine rather than the engine: open a folder or a finished
 //! file, pick a folder, copy a text, report version and data folder. The
 //! web view never gets a file or program permission of its own; every path it names is
-//! checked here first.
+//! checked here first (`folders.rs` for folders).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -10,6 +10,7 @@ use tauri::{AppHandle, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::oneshot;
 
+use super::folders::{known_folders, openable};
 use crate::state::AppState;
 
 #[tauri::command]
@@ -21,10 +22,13 @@ pub fn app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
     }
 }
 
-/// Shows an existing folder in the file manager.
+/// Shows a folder of the lists in the file manager: the download folder, a package's
+/// folder, or one inside them, on this computer (`folders::openable`). The decision is
+/// made before the folder is looked at, so a refused path is never touched.
 #[tauri::command]
-pub async fn open_folder(path: String) -> Result<(), String> {
-    let folder = PathBuf::from(&path);
+pub async fn open_folder(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let snapshot = state.engine().await?.snapshot().await;
+    let folder = openable(&path, &known_folders(&snapshot)).map_err(|refusal| refusal.to_string())?;
     let is_folder = tokio::fs::metadata(&folder)
         .await
         .map(|m| m.is_dir())

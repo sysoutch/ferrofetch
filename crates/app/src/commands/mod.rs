@@ -2,6 +2,7 @@
 //! the test of the command list are built from.
 
 mod control;
+mod folders;
 mod lists;
 mod on_finish;
 mod prompts;
