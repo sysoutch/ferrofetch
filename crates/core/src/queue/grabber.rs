@@ -43,8 +43,6 @@ struct OpenIntake {
     intake: Intake,
     /// Links of it whose check has not reported yet.
     pending: usize,
-    /// Packages to confirm and start once every link of it is checked (auto start).
-    start: Vec<PackageId>,
 }
 
 /// A check or page scan running for a link.
@@ -58,6 +56,10 @@ pub(super) struct GrabberState {
     pub checker: Arc<Checker>,
     pending: HashMap<LinkId, Pending>,
     intakes: HashMap<u64, OpenIntake>,
+    /// (paste, package) to confirm and start (auto start) as soon as no link of that
+    /// paste in that package is still being checked, whatever the paste's other
+    /// packages are doing.
+    auto_start: Vec<(u64, PackageId)>,
     /// The package each new link was first put in. Its check then regroups it only if
     /// it is still there: a link the user moved meanwhile stays where they put it.
     placed: HashMap<LinkId, PackageId>,
@@ -74,6 +76,7 @@ impl GrabberState {
             checker: Arc::new(checker_for(settings)),
             pending: HashMap::new(),
             intakes: HashMap::new(),
+            auto_start: Vec::new(),
             placed: HashMap::new(),
             paste_of: HashMap::new(),
             next_gen: 0,
@@ -83,7 +86,7 @@ impl GrabberState {
 
     fn open(&mut self, intake: Intake) -> u64 {
         self.next_intake += 1;
-        self.intakes.insert(self.next_intake, OpenIntake { intake, pending: 0, start: Vec::new() });
+        self.intakes.insert(self.next_intake, OpenIntake { intake, pending: 0 });
         self.next_intake
     }
 
@@ -137,17 +140,14 @@ impl GrabberState {
         }
     }
 
-    /// Packages to start of every paste whose links are all checked; those pastes are
-    /// forgotten.
-    fn finished(&mut self) -> Vec<PackageId> {
-        let done: Vec<u64> = self.intakes.iter().filter(|(_, o)| o.pending == 0).map(|(id, _)| *id).collect();
-        let mut start = Vec::new();
-        for id in done {
-            if let Some(open) = self.intakes.remove(&id) {
-                start.extend(open.start);
-            }
-        }
-        start
+    /// Forgets the pastes whose links are all checked.
+    fn forget_finished(&mut self) {
+        self.intakes.retain(|_, o| o.pending > 0);
+    }
+
+    /// Whether a check of a link of `paste` is still running for any of `links`.
+    fn checking_any(&self, paste: u64, links: &[LinkId]) -> bool {
+        links.iter().any(|l| self.pending.get(l).is_some_and(|p| p.intake == Some(paste)))
     }
 }
 
@@ -361,11 +361,9 @@ impl Actor {
                 link.priority = placement.link_priority;
                 self.touch_link(id);
             }
-            if placement.auto_start {
-                if let Some(open) = paste.and_then(|p| self.grabber.intakes.get_mut(&p)) {
-                    if !open.start.contains(&target) {
-                        open.start.push(target);
-                    }
+            if let Some(paste) = paste.filter(|_| placement.auto_start) {
+                if !self.grabber.auto_start.contains(&(paste, target)) {
+                    self.grabber.auto_start.push((paste, target));
                 }
             }
         }
@@ -426,22 +424,29 @@ impl Actor {
     }
 
     /// The last step of every grabber change: links checked for auto add go to
-    /// Downloads, pastes that are fully checked and asked to start are confirmed and
-    /// started, and the scheduler runs.
+    /// Downloads; each package asked to auto start whose links of that paste are all
+    /// checked is confirmed and the engine started; then the scheduler runs.
     pub(super) fn after_grabber_change(&mut self, auto_add: Vec<LinkId>) {
-        let start = self.grabber.finished();
+        self.grabber.forget_finished();
         if !auto_add.is_empty() {
             self.move_to_downloads(auto_add, Arrival::AutoAdd);
         }
-        if start.is_empty() {
+        let mut links = Vec::new();
+        let mut waiting = Vec::new();
+        for (paste, package) in std::mem::take(&mut self.grabber.auto_start) {
+            // Confirmed, emptied or removed meanwhile: nothing left to start.
+            let Some(p) = self.model.package(package).filter(|p| p.list == ListKind::Grabber) else { continue };
+            if self.grabber.checking_any(paste, &p.links) {
+                waiting.push((paste, package));
+            } else {
+                links.extend(p.links.iter().copied());
+            }
+        }
+        self.grabber.auto_start = waiting;
+        if links.is_empty() {
             self.schedule();
             return;
         }
-        let links: Vec<LinkId> = start
-            .iter()
-            .filter(|p| self.model.package(**p).is_some_and(|p| p.list == ListKind::Grabber))
-            .flat_map(|p| self.model.links_of(*p).map(|l| l.id).collect::<Vec<_>>())
-            .collect();
         self.move_to_downloads(links, Arrival::Confirmed);
         self.start();
     }

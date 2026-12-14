@@ -1170,6 +1170,14 @@ async fn until_on_for(
 /// once. Every check finds the link online.
 struct Gate {
     open: tokio::sync::Semaphore,
+    /// When set, downloads are served from here (the test server) under the same path.
+    serve_from: std::sync::Mutex<Option<String>>,
+}
+
+impl Gate {
+    fn new(permits: usize) -> Arc<Gate> {
+        Arc::new(Gate { open: tokio::sync::Semaphore::new(permits), serve_from: Default::default() })
+    }
 }
 
 const GATE_HOST: &str = "gate.test";
@@ -1195,12 +1203,19 @@ impl HostPlugin for Gate {
         Instant.check(cx, url).await
     }
     async fn resolve(&self, cx: &PluginContext, url: &Url, answer: Option<String>) -> Result<Resolved, PluginError> {
-        Instant.resolve(cx, url, answer).await
+        let base = self.serve_from.lock().unwrap().clone();
+        match base {
+            Some(base) => {
+                let url = Url::parse(&format!("{base}{}", url.path())).unwrap();
+                Ok(Resolved::Ready(DownloadTarget { url, headers: Vec::new(), cookies: Vec::new() }))
+            }
+            None => Instant.resolve(cx, url, answer).await,
+        }
     }
 }
 
 async fn gated() -> (Harness, Arc<Gate>) {
-    let gate = Arc::new(Gate { open: tokio::sync::Semaphore::new(0) });
+    let gate = Gate::new(0);
     let h = harness_with(Registry::with(vec![gate.clone()])).await;
     (h, gate)
 }
@@ -1226,8 +1241,9 @@ async fn a_link_moved_while_checked_stays_where_the_user_put_it() {
 #[tokio::test]
 async fn a_check_ending_for_a_removed_link_changes_nothing() {
     let (mut h, gate) = gated().await;
-    // Auto start shows when the paste's last check was handled: the engine then confirms
-    // what it can and starts.
+    // One check per host at a time (the default): w's held check keeps x's from running,
+    // so x's check ends after w's, and x's auto start (the engine starting) shows that
+    // w's report was handled before it.
     let text = format!("https://{GATE_HOST}/now/x.bin https://{GATE_HOST}/wait/w.bin");
     let req = AddLinksRequest { auto_start: true, ..request(&text) };
     h.engine.add_links(req).await.unwrap();
@@ -1255,11 +1271,30 @@ async fn a_shutdown_during_a_check_leaves_the_link_to_be_checked_at_open() {
     h.add(&url).await;
     h.engine.shutdown().await;
     // Opened again, with a plugin that answers: the link is checked, not left checking.
-    let gate = Arc::new(Gate { open: tokio::sync::Semaphore::new(1) });
+    let gate = Gate::new(1);
     let engine = Engine::open(config(h.data.path(), Registry::with(vec![gate]))).await.unwrap();
     let mut rx = engine.subscribe();
     let snap = until_on(&engine, &mut rx, "checked", |s| s.links.iter().all(|l| l.availability == Availability::Online)).await;
     assert_eq!(snap.links.len(), 1);
     assert_eq!((snap.links[0].url.as_str(), &snap.links[0].state), (url.as_str(), &LinkState::Queued));
     engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_start_starts_a_ready_package_without_waiting_for_the_others() {
+    let (mut h, _gate) = gated().await;
+    *_gate.serve_from.lock().unwrap() = Some(format!("http://127.0.0.1:{}", h.server.port()));
+    h.settings(|s| s.grabber.check_per_host = 8).await;
+    h.file("/now/ready.bin", 2_000, 1);
+    // Two packages from one paste; the check of "held" never ends in this test.
+    let text = format!("https://{GATE_HOST}/now/ready.bin https://{GATE_HOST}/wait/held.bin");
+    let req = AddLinksRequest { auto_start: true, ..request(&text) };
+    h.engine.add_links(req).await.unwrap();
+    let snap = h
+        .until("ready downloaded", |s| s.links.iter().any(|l| l.name == "ready.bin" && l.state == LinkState::Finished))
+        .await;
+    assert_eq!(in_list(&snap, ListKind::Downloads), ["ready.bin"]);
+    let held = named(&snap, "held.bin");
+    assert_eq!((held.state.clone(), list_of(&snap, held)), (LinkState::Checking, ListKind::Grabber));
+    assert_eq!(std::fs::read(h.folder().join("ready.bin")).unwrap(), pattern_bytes(2_000, 1));
 }
