@@ -5,10 +5,14 @@
 mod credentials;
 mod dedupe;
 mod extract;
+mod media_part;
 
 pub use credentials::{strip_url_credentials, url_without_credentials};
 pub use dedupe::normalize_for_dedupe;
 pub use extract::find_urls;
+pub use media_part::{
+    has_media_part, host_listed, media_part, with_media_part, MediaPart, PART_FRAGMENT_PREFIX,
+};
 
 /// The most text, in bytes, read as a list of links from a source nobody looks at first:
 /// a dropped file in the window, the clipboard the shell watches, a Copy URL. A real

@@ -69,6 +69,9 @@ pub fn problem_text(problem: &SettingProblem) -> String {
             format!("{} {example}", t(Key::ProblemNotAbsolute))
         }
         SettingProblem::HasSpaces => t(Key::ProblemHasSpaces).to_string(),
+        SettingProblem::NotFullFilePath => t(Key::ProblemNotFullFilePath).to_string(),
+        SettingProblem::NotHostName => t(Key::ProblemNotHostName).to_string(),
+        SettingProblem::NotLanguageCode => t(Key::ProblemNotLanguageCode).to_string(),
     }
 }
 

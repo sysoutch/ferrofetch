@@ -66,6 +66,17 @@ pub const SPEED_LIMIT_BOUNDS: Bounds = Bounds {
 pub const MAX_USER_AGENT_CHARS: usize = 512;
 /// Longest host name DNS allows.
 const MAX_HOST_CHARS: usize = 253;
+/// Video hosts kept: a list for a few sites, not a block list.
+pub const MAX_VIDEO_HOSTS: usize = 200;
+/// Subtitle languages kept: every one is passed to the tool as a pattern.
+pub const MAX_SUBTITLE_LANGUAGES: usize = 20;
+/// Characters that end a host name in a URL, so none can be part of a listed host.
+const NOT_IN_HOST: &[char] = &['/', ':', '@', '?', '#'];
+/// A language code's first part (`en`, `pot`): two or three letters.
+const LANGUAGE_MAIN_CHARS: std::ops::RangeInclusive<usize> = 2..=3;
+/// What may follow it (`BR`, `Hans`): two to eight letters or digits, at most twice.
+const LANGUAGE_SUBTAG_CHARS: std::ops::RangeInclusive<usize> = 2..=8;
+const LANGUAGE_MAX_SUBTAGS: usize = 2;
 /// Port 0 means "any port" to the system and cannot be connected to.
 const PORT_BOUNDS: Bounds = Bounds {
     min: 1,
@@ -95,6 +106,12 @@ pub enum SettingProblem {
     NotAbsolute,
     /// A host name cannot contain spaces.
     HasSpaces,
+    /// A program must be a full path to its file.
+    NotFullFilePath,
+    /// A host list entry is a host name only: no scheme, port, path or login.
+    NotHostName,
+    /// Not a language code such as `en` or `pt-BR`.
+    NotLanguageCode,
 }
 
 impl fmt::Display for SettingProblem {
@@ -117,6 +134,17 @@ impl fmt::Display for SettingProblem {
                 write!(f, "The folder must be a full path, such as {example}.")
             }
             SettingProblem::HasSpaces => write!(f, "A host name cannot contain spaces."),
+            SettingProblem::NotFullFilePath => write!(
+                f,
+                "The program must be a full path, such as C:\\Tools\\yt-dlp.exe."
+            ),
+            SettingProblem::NotHostName => write!(
+                f,
+                "Enter a host name only, such as video.example, without https:// or a path."
+            ),
+            SettingProblem::NotLanguageCode => {
+                write!(f, "Enter a language code such as en or pt-BR.")
+            }
         }
     }
 }
@@ -165,6 +193,7 @@ fn check_text(key: &str, text: &str) -> Result<(), SettingProblem> {
     match key {
         "general.download_dir" => check_folder(text),
         "connection.user_agent" => check_user_agent(text),
+        "video.tool_path" | "video.ffmpeg_path" => check_program_path(text),
         _ => Ok(()),
     }
 }
@@ -189,6 +218,81 @@ fn check_folder_as(text: &str, style: Option<PathStyle>) -> Result<(), SettingPr
     }
 }
 
+/// A program's full path, or empty for "not set". Judged by the text alone, in either
+/// path style (`C:\Tools\yt-dlp.exe`, `/usr/bin/yt-dlp`), whatever system this runs on:
+/// unlike a folder, a program path is only ever used by the engine, which has the last
+/// word when it starts it, and the same settings file may be read on another system.
+pub fn check_program_path(text: &str) -> Result<(), SettingProblem> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    if text.chars().any(char::is_control) {
+        return Err(SettingProblem::NotPlainText);
+    }
+    if is_absolute_folder(text, None) {
+        Ok(())
+    } else {
+        Err(SettingProblem::NotFullFilePath)
+    }
+}
+
+/// A host of the video list: what a proxy host allows, and nothing that would make it
+/// more than a name (a scheme, port, path, query, login), not starting with `-` or `.`.
+pub fn check_video_host(host: &str) -> Result<(), SettingProblem> {
+    check_proxy_host(host)?;
+    if host.trim() != host {
+        return Err(SettingProblem::HasSpaces);
+    }
+    if host.contains(NOT_IN_HOST) || host.starts_with(['-', '.']) {
+        return Err(SettingProblem::NotHostName);
+    }
+    Ok(())
+}
+
+/// A subtitle language as the tool takes it: two or three letters, then up to two
+/// parts of two to eight letters or digits, joined by `-` (`en`, `pt-BR`, `zh-Hans`).
+/// The strict shape also keeps a value from ever being read as an option.
+pub fn check_subtitle_language(code: &str) -> Result<(), SettingProblem> {
+    let mut parts = code.split('-');
+    let main_ok = parts.next().is_some_and(|main| {
+        LANGUAGE_MAIN_CHARS.contains(&main.len()) && main.bytes().all(|b| b.is_ascii_alphabetic())
+    });
+    let subtags: Vec<&str> = parts.collect();
+    let subtags_ok = subtags.len() <= LANGUAGE_MAX_SUBTAGS
+        && subtags.iter().all(|tag| {
+            LANGUAGE_SUBTAG_CHARS.contains(&tag.len())
+                && tag.bytes().all(|b| b.is_ascii_alphanumeric())
+        });
+    if main_ok && subtags_ok {
+        Ok(())
+    } else {
+        Err(SettingProblem::NotLanguageCode)
+    }
+}
+
+/// `items` trimmed, the unusable ones and the repeats dropped, cut to `max`.
+fn cleaned_list(
+    items: &mut Vec<String>,
+    max: usize,
+    lower_case: bool,
+    check: fn(&str) -> Result<(), SettingProblem>,
+) {
+    let mut kept: Vec<String> = Vec::new();
+    for item in items.iter() {
+        let item = item.trim();
+        let item = if lower_case {
+            item.to_ascii_lowercase()
+        } else {
+            item.to_string()
+        };
+        if check(&item).is_ok() && !kept.contains(&item) {
+            kept.push(item);
+        }
+    }
+    kept.truncate(max);
+    *items = kept;
+}
+
 /// What an HTTP header accepts without surprises: visible ASCII and spaces, not blank,
 /// not overly long.
 fn check_user_agent(text: &str) -> Result<(), SettingProblem> {
@@ -207,7 +311,9 @@ fn check_user_agent(text: &str) -> Result<(), SettingProblem> {
 /// Every setting brought into range: numbers clamped to their bounds, a speed limit
 /// below the minimum raised to it, an unusable user agent replaced by the default, a
 /// download folder that is not a full path emptied (the engine then keeps or fills in
-/// its own), and a proxy's host without surrounding blanks (an unusable entry stays, and
+/// its own), the video group's paths emptied when not a full path and its lists tidied
+/// (trimmed, unusable and repeated entries dropped, cut to a limit), and a proxy's host
+/// without surrounding blanks (an unusable entry stays, and
 /// stays switched on if it was: see below). Values already in range, the other lists
 /// and the revision are left alone.
 pub fn normalize_settings(s: &mut Settings) {
@@ -239,6 +345,20 @@ pub fn normalize_settings(s: &mut Settings) {
     for proxy in &mut connection.proxies {
         proxy.host = proxy.host.trim().to_string();
     }
+
+    let video = &mut s.video;
+    for path in [&mut video.tool_path, &mut video.ffmpeg_path] {
+        if check_program_path(path).is_err() {
+            path.clear();
+        }
+    }
+    cleaned_list(&mut video.hosts, MAX_VIDEO_HOSTS, true, check_video_host);
+    cleaned_list(
+        &mut video.subtitle_languages,
+        MAX_SUBTITLE_LANGUAGES,
+        false,
+        check_subtitle_language,
+    );
 
     let grabber = &mut s.grabber;
     grabber.check_parallel = CHECK_PARALLEL_BOUNDS.clamp_u32(grabber.check_parallel);
@@ -272,6 +392,8 @@ pub fn check_proxy_port(port: u64) -> Result<(), SettingProblem> {
 mod tests {
     use serde_json::json;
 
+    use super::super::keys::set_key;
+    use super::super::DEFAULT_VIDEO_HOSTS;
     use super::super::{all_keys, ProxyEntry, ProxyKind};
     use super::*;
 
@@ -523,5 +645,103 @@ mod tests {
             check_proxy_host("tab\there"),
             Err(SettingProblem::HasSpaces)
         );
+    }
+
+    #[test]
+    fn program_paths_must_be_full() {
+        for ok in [
+            "",
+            "C:\\Tools\\yt-dlp.exe",
+            "d:/t/yt-dlp.exe",
+            "\\\\nas\\t\\yt-dlp.exe",
+            "/usr/bin/yt-dlp",
+        ] {
+            assert!(check_program_path(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "yt-dlp",
+            "yt-dlp.exe",
+            ".\\yt-dlp.exe",
+            "tools\\yt-dlp.exe",
+            "C:yt-dlp.exe",
+            "C:\\a\nb",
+        ] {
+            assert!(check_program_path(bad).is_err(), "{bad}");
+        }
+        assert!(set_key(&mut Settings::default(), "video.tool_path", json!("yt-dlp.exe")).is_err());
+        assert!(set_key(&mut Settings::default(), "video.ffmpeg_path", json!("ffmpeg")).is_err());
+    }
+
+    #[test]
+    fn video_hosts_are_host_names_only() {
+        for ok in ["video.example", "127.0.0.1", "a-b.example"] {
+            assert!(check_video_host(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "https://video.example",
+            "video.example/watch",
+            "a b",
+            "-x.example",
+            "video.example:8080",
+            ".example",
+            "u@video.example",
+            "video.example?x",
+            "video.example#x",
+        ] {
+            assert!(check_video_host(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn subtitle_languages_are_codes() {
+        for ok in ["en", "de", "pt-BR", "zh-Hans"] {
+            assert!(check_subtitle_language(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "e", "--exec=x", "-en", "en,de", "en de", "en;rm", "english"] {
+            assert!(check_subtitle_language(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn video_quality_is_a_choice() {
+        assert_eq!(check_setting("video.quality", &json!({"type": "best"})), Ok(()));
+        assert_eq!(
+            check_setting("video.quality", &json!({"type": "up_to1080"})),
+            Ok(())
+        );
+        assert!(check_setting("video.quality", &json!({"type": "8k"})).is_err());
+    }
+
+    #[test]
+    fn normalize_cleans_the_video_group() {
+        let mut s = Settings::default();
+        s.video.tool_path = "yt-dlp".into();
+        s.video.ffmpeg_path = "/opt/ffmpeg".into();
+        s.video.hosts = vec![
+            " Video.Example ".into(),
+            "video.example".into(),
+            "https://x".into(),
+            String::new(),
+        ];
+        s.video.subtitle_languages = vec!["en".into(), "EN,de".into(), "en".into()];
+        normalize_settings(&mut s);
+        assert_eq!(s.video.tool_path, "");
+        assert_eq!(s.video.ffmpeg_path, "/opt/ffmpeg");
+        assert_eq!(s.video.hosts, ["video.example"]);
+        assert_eq!(s.video.subtitle_languages, ["en"]);
+
+        s.video.hosts = (0..300).map(|n| format!("h{n}.example")).collect();
+        s.video.subtitle_languages = (0..30).map(|n| format!("e{}", char::from(b'a' + n))).collect();
+        normalize_settings(&mut s);
+        assert_eq!(s.video.hosts.len(), MAX_VIDEO_HOSTS);
+        assert_eq!(s.video.subtitle_languages.len(), MAX_SUBTITLE_LANGUAGES);
+    }
+
+    #[test]
+    fn the_default_video_hosts_are_valid() {
+        for host in DEFAULT_VIDEO_HOSTS {
+            assert!(check_video_host(host).is_ok(), "{host}");
+        }
     }
 }

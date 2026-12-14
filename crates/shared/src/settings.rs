@@ -13,10 +13,11 @@ pub use proxies::{
     edit_proxy, next_proxy_id, proxy_address, stale_proxy_passwords, ProxyAddress, MAX_PROXY_ID,
 };
 pub use validate::{
-    check_proxy_host, check_proxy_port, check_setting, normalize_settings, Bounds, SettingProblem,
+    check_program_path, check_proxy_host, check_proxy_port, check_setting,
+    check_subtitle_language, check_video_host, normalize_settings, Bounds, SettingProblem,
     CHECK_PARALLEL_BOUNDS, CHECK_PER_HOST_BOUNDS, MAX_CHUNKS_BOUNDS, MAX_DOWNLOADS_BOUNDS,
-    MAX_PER_HOST_BOUNDS, MAX_RETRIES_BOUNDS, MAX_USER_AGENT_CHARS, SPEED_LIMIT_BOUNDS,
-    TIMEOUT_BOUNDS,
+    MAX_PER_HOST_BOUNDS, MAX_RETRIES_BOUNDS, MAX_SUBTITLE_LANGUAGES, MAX_USER_AGENT_CHARS,
+    MAX_VIDEO_HOSTS, SPEED_LIMIT_BOUNDS, TIMEOUT_BOUNDS,
 };
 
 /// The settings revision every run of the engine starts with.
@@ -164,6 +165,86 @@ pub enum Density {
 impl Density {
     /// Every choice, in the order the settings pages offer them.
     pub const ALL: [Density; 2] = [Density::Compact, Density::Comfortable];
+}
+
+/// The best quality yt-dlp is asked for when picking a video's stream.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum VideoQuality {
+    #[default]
+    Best,
+    UpTo1080,
+    UpTo720,
+}
+
+impl VideoQuality {
+    /// Every choice, in the order the settings pages offer them.
+    pub const ALL: [VideoQuality; 3] = [
+        VideoQuality::Best,
+        VideoQuality::UpTo1080,
+        VideoQuality::UpTo720,
+    ];
+}
+
+/// Which parts of a video page are fetched; each part is its own link.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct VideoParts {
+    pub video: bool,
+    pub audio: bool,
+    pub subtitles: bool,
+    pub thumbnail: bool,
+    pub description: bool,
+}
+
+impl Default for VideoParts {
+    fn default() -> Self {
+        Self {
+            video: true,
+            audio: false,
+            subtitles: false,
+            thumbnail: false,
+            description: false,
+        }
+    }
+}
+
+/// The sites a fresh install treats as video pages.
+pub const DEFAULT_VIDEO_HOSTS: &[&str] =
+    &["youtube.com", "youtu.be", "vimeo.com", "dailymotion.com"];
+
+/// The subtitle language a fresh install asks for.
+const DEFAULT_SUBTITLE_LANGUAGE: &str = "en";
+
+/// Video sites, through an external tool the user installs (yt-dlp). Off by default:
+/// nothing runs the tool unless `enabled`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct VideoSettings {
+    pub enabled: bool,
+    /// Full path of the tool; empty until set (or downloaded).
+    pub tool_path: String,
+    /// Full path of ffmpeg, for merging streams; empty when not set.
+    pub ffmpeg_path: String,
+    /// Hosts whose pages go to the tool; a subdomain of an entry counts too.
+    pub hosts: Vec<String>,
+    pub quality: VideoQuality,
+    pub parts: VideoParts,
+    pub subtitle_languages: Vec<String>,
+}
+
+impl Default for VideoSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            tool_path: String::new(),
+            ffmpeg_path: String::new(),
+            hosts: DEFAULT_VIDEO_HOSTS.iter().map(|h| (*h).to_string()).collect(),
+            quality: VideoQuality::default(),
+            parts: VideoParts::default(),
+            subtitle_languages: vec![DEFAULT_SUBTITLE_LANGUAGE.to_string()],
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -315,4 +396,35 @@ pub struct Settings {
     pub login_hosts: Vec<LoginHost>,
     pub appearance: AppearanceSettings,
     pub tray: TraySettings,
+    pub video: VideoSettings,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_defaults() {
+        let v = Settings::default().video;
+        assert!(!v.enabled && v.tool_path.is_empty() && v.ffmpeg_path.is_empty());
+        assert_eq!(v.hosts, DEFAULT_VIDEO_HOSTS);
+        assert_eq!(v.quality, VideoQuality::Best);
+        assert_eq!(
+            v.parts,
+            VideoParts {
+                video: true,
+                audio: false,
+                subtitles: false,
+                thumbnail: false,
+                description: false
+            }
+        );
+        assert_eq!(v.subtitle_languages, ["en"]);
+    }
+
+    #[test]
+    fn old_settings_files_load_without_the_group() {
+        let s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.video, VideoSettings::default());
+    }
 }

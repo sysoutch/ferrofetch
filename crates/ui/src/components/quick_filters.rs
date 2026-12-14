@@ -20,6 +20,7 @@ fn type_label(kind: FileType) -> Key {
         FileType::Archive => Key::TypeArchive,
         FileType::Video => Key::TypeVideo,
         FileType::Audio => Key::TypeAudio,
+        FileType::Subtitles => Key::TypeSubtitles,
         FileType::Image => Key::TypeImage,
         FileType::Document => Key::TypeDocument,
         FileType::Executable => Key::TypeExecutable,

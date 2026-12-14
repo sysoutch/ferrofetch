@@ -7,7 +7,9 @@
 use serde_json::Value;
 
 use super::validate::{check_setting, SettingProblem};
-use super::{Density, ExtractTarget, FileExistsPolicy, Language, OnFinish, Settings, Theme};
+use super::{
+    Density, ExtractTarget, FileExistsPolicy, Language, OnFinish, Settings, Theme, VideoQuality,
+};
 
 /// One setting as the "All settings" page shows it.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,7 +21,8 @@ pub struct SettingEntry {
 }
 
 /// Keys left out with everything under them: the revision (engine bookkeeping), the
-/// login list (the login commands own it) and every list (their own pages edit them).
+/// login list (the login commands own it) and every list (their own pages edit them,
+/// the video page the hosts and subtitle languages).
 const NOT_SINGLE_VALUES: &[&str] = &[
     "revision",
     "login_hosts",
@@ -27,6 +30,8 @@ const NOT_SINGLE_VALUES: &[&str] = &[
     "filters",
     "connection.proxies",
     "extraction.passwords",
+    "video.hosts",
+    "video.subtitle_languages",
 ];
 
 /// A choice is serialised as `{"type": "variant"}`; the setting groups never have a
@@ -110,6 +115,7 @@ pub fn choices(key: &str) -> Option<Vec<Value>> {
         "appearance.theme" => values_of(&Theme::ALL),
         "appearance.language" => values_of(&Language::ALL),
         "appearance.density" => values_of(&Density::ALL),
+        "video.quality" => values_of(&VideoQuality::ALL),
         _ => return None,
     })
 }
@@ -142,8 +148,9 @@ mod tests {
     /// max_per_host, max_chunks, speed_limit_bps, speed_limit_enabled, file_exists,
     /// autostart_on_launch, max_retries, on_finish), connection 3 (two timeouts, user
     /// agent), grabber 4, extraction 4 (enabled, target, overwrite, delete_archives),
-    /// appearance 3, tray 3.
-    const SCALAR_FIELDS: usize = 10 + 3 + 4 + 4 + 3 + 3;
+    /// appearance 3, tray 3, video 9 (enabled, tool_path, ffmpeg_path, quality and the
+    /// five `parts.*`).
+    const SCALAR_FIELDS: usize = 10 + 3 + 4 + 4 + 3 + 3 + 9;
 
     #[test]
     fn all_keys_covers_every_scalar_field() {
@@ -154,6 +161,9 @@ mod tests {
         assert!(keys.contains(&"tray.close_to_tray"));
         assert!(keys.contains(&"general.speed_limit_bps"));
         assert!(keys.contains(&"appearance.theme"));
+        assert!(keys.contains(&"video.parts.audio"));
+        assert!(!keys.iter().any(|k| k.starts_with("video.hosts")));
+        assert!(!keys.iter().any(|k| k.starts_with("video.subtitle_languages")));
         for left_out in [
             "revision",
             "login_hosts",
@@ -161,6 +171,8 @@ mod tests {
             "filters",
             "connection.proxies",
             "extraction.passwords",
+            "video.hosts",
+            "video.subtitle_languages",
         ] {
             assert!(
                 !keys.iter().any(|k| k.starts_with(left_out)),

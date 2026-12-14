@@ -16,6 +16,7 @@ pub enum FileType {
     Archive,
     Video,
     Audio,
+    Subtitles,
     Image,
     Document,
     Executable,
@@ -25,10 +26,11 @@ pub enum FileType {
 
 impl FileType {
     /// Every type, in the order the panel lists them.
-    pub const ALL: [FileType; 8] = [
+    pub const ALL: [FileType; 9] = [
         FileType::Archive,
         FileType::Video,
         FileType::Audio,
+        FileType::Subtitles,
         FileType::Image,
         FileType::Document,
         FileType::Executable,
@@ -50,13 +52,14 @@ const VIDEO: &[&str] = &[
 const AUDIO: &[&str] = &[
     "mp3", "flac", "wav", "aac", "ogg", "oga", "opus", "m4a", "wma", "aiff", "ape", "mka",
 ];
+const SUBTITLES: &[&str] = &["srt", "vtt", "ass", "ssa", "sub", "ttml", "srv3", "lrc"];
 const IMAGE: &[&str] = &[
     "jpg", "jpeg", "png", "gif", "bmp", "webp", "tif", "tiff", "svg", "heic", "avif", "ico", "psd",
     "raw", "cr2", "nef",
 ];
 const DOCUMENT: &[&str] = &[
     "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "odt", "ods", "odp", "txt", "rtf", "md",
-    "csv", "epub", "mobi", "djvu", "json", "xml",
+    "csv", "epub", "mobi", "djvu", "json", "xml", "description",
 ];
 const EXECUTABLE: &[&str] = &[
     "exe", "msi", "msix", "appx", "bat", "cmd", "com", "ps1", "apk", "appimage", "deb", "rpm",
@@ -109,10 +112,11 @@ pub fn file_type(name: &str) -> FileType {
 
 /// The type a lower-case extension stands for.
 fn by_extension(ext: &str) -> FileType {
-    let groups: [(&[&str], FileType); 7] = [
+    let groups: [(&[&str], FileType); 8] = [
         (ARCHIVE, FileType::Archive),
         (VIDEO, FileType::Video),
         (AUDIO, FileType::Audio),
+        (SUBTITLES, FileType::Subtitles),
         (IMAGE, FileType::Image),
         (DOCUMENT, FileType::Document),
         (EXECUTABLE, FileType::Executable),
@@ -393,6 +397,10 @@ mod tests {
             ("movie.mkv", Video),
             ("Clip.MP4", Video),
             ("song.flac", Audio),
+            ("Clip.m4a", Audio),
+            ("Clip.en.vtt", Subtitles),
+            ("Clip.srt", Subtitles),
+            ("Clip.description", Document),
             ("photo.jpeg", Image),
             ("manual.pdf", Document),
             ("notes.txt", Document),
@@ -419,6 +427,15 @@ mod tests {
         for (name, want) in cases {
             assert_eq!(file_type(name), want, "{name}");
         }
+    }
+
+    #[test]
+    fn subtitle_files_are_their_own_type() {
+        assert_eq!(file_type("Clip.en.vtt"), FileType::Subtitles);
+        assert_eq!(file_type("Clip.srt"), FileType::Subtitles);
+        assert_eq!(file_type("Clip.m4a"), FileType::Audio);
+        assert_eq!(file_type("Clip.description"), FileType::Document);
+        assert_eq!(FileType::ALL.len(), 9);
     }
 
     /// Four links: two on a.example (a video online, an archive offline), one on
