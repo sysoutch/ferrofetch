@@ -5,8 +5,10 @@ use serde::{Deserialize, Serialize};
 use crate::rules::{FilterRule, PackagizerRule};
 
 mod keys;
+mod proxies;
 mod validate;
 
+pub use proxies::{proxy_address, stale_proxy_passwords, ProxyAddress};
 pub use keys::{all_keys, choices, key_value, set_key, SettingEntry};
 pub use validate::{
     check_proxy_host, check_proxy_port, check_setting, normalize_settings, Bounds, SettingProblem,

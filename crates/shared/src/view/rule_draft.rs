@@ -4,7 +4,7 @@
 //! condition kind with no text or a rule without a name keep the rule from being saved.
 
 use crate::packaging::pattern_compiles;
-use crate::view::amounts::{amount_text, fitting_unit, parse_amount, ByteUnit};
+use crate::view::amounts::{amount_text, fitting_unit, parse_amount, AmountProblem, ByteUnit};
 use crate::{
     FilterRule, Language, PackagizerRule, Priority, RuleActions, RuleConditions, TextMatch,
 };
@@ -71,6 +71,8 @@ pub enum DraftProblem {
     BadPattern,
     /// The size is not a number.
     NotANumber,
+    /// The size uses the thousands separator as a decimal mark ("1.5" in German).
+    DecimalSeparator,
     /// The minimum size is larger than the maximum.
     MinAboveMax,
 }
@@ -96,6 +98,8 @@ pub struct RuleDraft {
     pub auto_extract: Tri,
     pub auto_start: Tri,
     pub set_enabled: Tri,
+    /// The language sizes are written and read in (decimal mark).
+    pub language: Language,
 }
 
 impl Default for RuleDraft {
@@ -111,9 +115,12 @@ impl Default for RuleDraft {
 }
 
 impl RuleDraft {
-    /// A new rule: on, matching everything, changing nothing.
-    pub fn new() -> Self {
-        Self::default()
+    /// A new rule: on, matching everything, changing nothing; sizes typed in `language`.
+    pub fn new(language: Language) -> Self {
+        Self {
+            language,
+            ..Self::default()
+        }
     }
 
     pub fn of_packagizer(rule: &PackagizerRule, language: Language) -> Self {
@@ -164,6 +171,7 @@ impl RuleDraft {
             auto_extract: tri(then.auto_extract),
             auto_start: tri(then.auto_start),
             set_enabled: tri(then.enabled),
+            language,
         }
     }
 
@@ -182,13 +190,13 @@ impl RuleDraft {
                 out.push((field, problem));
             }
         }
-        let min = size_of(&self.min_size, self.min_unit);
-        let max = size_of(&self.max_size, self.max_unit);
-        if min.is_err() {
-            out.push((DraftField::MinSize, DraftProblem::NotANumber));
+        let min = size_of(&self.min_size, self.min_unit, self.language);
+        let max = size_of(&self.max_size, self.max_unit, self.language);
+        if let Err(problem) = min {
+            out.push((DraftField::MinSize, problem));
         }
-        if max.is_err() {
-            out.push((DraftField::MaxSize, DraftProblem::NotANumber));
+        if let Err(problem) = max {
+            out.push((DraftField::MaxSize, problem));
         }
         if let (Ok(Some(min)), Ok(Some(max))) = (min, max) {
             if min > max {
@@ -216,8 +224,8 @@ impl RuleDraft {
                 .map(str::to_string)
                 .collect(),
             // Checked just above: both read.
-            min_size: size_of(&self.min_size, self.min_unit).unwrap_or_default(),
-            max_size: size_of(&self.max_size, self.max_unit).unwrap_or_default(),
+            min_size: size_of(&self.min_size, self.min_unit, self.language).unwrap_or_default(),
+            max_size: size_of(&self.max_size, self.max_unit, self.language).unwrap_or_default(),
         })
     }
 
@@ -300,11 +308,16 @@ fn text_problem(draft: &TextDraft) -> Option<DraftProblem> {
 }
 
 /// A size bound: `Ok(None)` when the field is empty, `Err` when it is not a number.
-fn size_of(text: &str, unit: ByteUnit) -> Result<Option<u64>, ()> {
+fn size_of(text: &str, unit: ByteUnit, language: Language) -> Result<Option<u64>, DraftProblem> {
     if text.trim().is_empty() {
         return Ok(None);
     }
-    parse_amount(text, unit).map(Some).ok_or(())
+    parse_amount(text, unit, language)
+        .map(Some)
+        .map_err(|problem| match problem {
+            AmountProblem::NotANumber => DraftProblem::NotANumber,
+            AmountProblem::DecimalSeparator => DraftProblem::DecimalSeparator,
+        })
 }
 
 /// `TextMatch` of a typed condition; `None` when the kind is off. A pattern is kept as
@@ -376,7 +389,7 @@ mod tests {
 
     #[test]
     fn a_new_rule_matches_everything_and_changes_nothing_but_needs_a_name() {
-        let mut draft = RuleDraft::new();
+        let mut draft = RuleDraft::new(Language::En);
         assert!(draft.enabled);
         assert_eq!(
             draft.problems(),
@@ -391,7 +404,7 @@ mod tests {
 
     #[test]
     fn a_pattern_that_does_not_compile_keeps_the_rule_from_being_saved() {
-        let mut draft = RuleDraft::new();
+        let mut draft = RuleDraft::new(Language::En);
         draft.name = "x".into();
         draft.host = TextDraft {
             kind: MatchKind::Regex,
@@ -410,7 +423,7 @@ mod tests {
 
     #[test]
     fn every_field_problem_is_named() {
-        let mut draft = RuleDraft::new();
+        let mut draft = RuleDraft::new(Language::En);
         draft.file_name = TextDraft {
             kind: MatchKind::Wildcard,
             text: "  ".into(),
@@ -443,8 +456,28 @@ mod tests {
     }
 
     #[test]
+    fn sizes_are_read_with_the_language_decimal_mark() {
+        let mut draft = RuleDraft::new(Language::De);
+        draft.name = "n".into();
+        draft.min_size = "1.5".into();
+        draft.max_size = "1.000".into();
+        assert_eq!(
+            draft.problems(),
+            [(DraftField::MinSize, DraftProblem::DecimalSeparator)]
+        );
+        draft.min_size = "1,5".into();
+        draft.min_unit = ByteUnit::Kilo;
+        draft.max_unit = ByteUnit::Kilo;
+        let when = draft.conditions().unwrap();
+        assert_eq!(
+            (when.min_size, when.max_size),
+            (Some(1536), Some(1000 * 1024))
+        );
+    }
+
+    #[test]
     fn extensions_are_read_from_a_comma_separated_list() {
-        let mut draft = RuleDraft::new();
+        let mut draft = RuleDraft::new(Language::En);
         draft.name = "n".into();
         draft.extensions = " zip, .RAR ,, 7z ".into();
         let when = draft.conditions().unwrap();
@@ -453,7 +486,7 @@ mod tests {
 
     #[test]
     fn actions_left_empty_change_nothing() {
-        let mut draft = RuleDraft::new();
+        let mut draft = RuleDraft::new(Language::En);
         draft.save_to = "   ".into();
         draft.package_name = String::new();
         draft.auto_extract = Tri::No;

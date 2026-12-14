@@ -58,30 +58,81 @@ pub fn parse_whole(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
-/// An amount in `unit`, as bytes: a number with a decimal point or comma ("1.5",
-/// "1,5"), rounded to whole bytes. `None` for anything else, a negative number, or one
-/// too large to count.
-pub fn parse_amount(text: &str, unit: ByteUnit) -> Option<u64> {
-    let text = text.trim().replace(',', ".");
-    let (whole, fraction) = text.split_once('.').unwrap_or((&text, ""));
-    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-    if whole.is_empty() && fraction.is_empty() || !digits(whole) || !digits(fraction) {
-        return None;
+/// Why a typed amount was not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmountProblem {
+    /// Not a number at all (letters, a sign, a separator at the start or end).
+    NotANumber,
+    /// The language's thousands separator used where the decimal one belongs (in
+    /// German "1.5"; in English "1,5"): the field says which mark to use.
+    DecimalSeparator,
+}
+
+/// The decimal mark and the thousands separator of `language`.
+fn separators(language: Language) -> (char, char) {
+    match language {
+        Language::En => ('.', ','),
+        Language::De => (',', '.'),
     }
-    // Whole part exactly, the fraction in floating point: it only adds less than one unit.
-    let whole: u64 = if whole.is_empty() {
-        0
-    } else {
-        whole.parse().ok()?
+}
+
+/// An amount in `unit`, as bytes, read as the language writes numbers: German "1,5" and
+/// "1.000,5", English "1.5" and "1,000.5". The thousands separator is taken only between
+/// groups of exactly three digits; anywhere else it is refused, so "1.5" in German is
+/// never read as fifteen or as one. Rounded to whole bytes; too large to count is
+/// refused as not a number.
+pub fn parse_amount(text: &str, unit: ByteUnit, language: Language) -> Result<u64, AmountProblem> {
+    let (decimal, group) = separators(language);
+    let text = text.trim();
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !text
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == decimal || c == group)
+    {
+        return Err(AmountProblem::NotANumber);
+    }
+    let mut parts = text.split(decimal);
+    let whole_text = parts.next().unwrap_or_default();
+    let fraction = parts.next();
+    if parts.next().is_some() {
+        return Err(AmountProblem::NotANumber);
+    }
+    if let Some(fraction) = fraction {
+        if fraction.contains(group) {
+            // "1,000.5" in German: written the other language's way.
+            return Err(AmountProblem::DecimalSeparator);
+        }
+        if !digits(fraction) {
+            return Err(AmountProblem::NotANumber);
+        }
+    }
+    // The whole part: one to three digits, then groups of exactly three.
+    let groups: Vec<&str> = whole_text.split(group).collect();
+    if !groups.iter().all(|g| digits(g)) {
+        return Err(AmountProblem::NotANumber);
+    }
+    let lead_fits = groups[0].len() <= 3 || groups.len() == 1;
+    if !lead_fits || groups[1..].iter().any(|g| g.len() != 3) {
+        return Err(AmountProblem::DecimalSeparator);
+    }
+    let whole: u64 = groups
+        .concat()
+        .parse()
+        .map_err(|_| AmountProblem::NotANumber)?;
+    // The fraction in floating point: it only adds less than one unit.
+    let fraction: f64 = match fraction {
+        Some(f) => format!("0.{f}")
+            .parse()
+            .map_err(|_| AmountProblem::NotANumber)?,
+        None => 0.0,
     };
-    let fraction: f64 = if fraction.is_empty() {
-        0.0
-    } else {
-        format!("0.{fraction}").parse().ok()?
-    };
-    let bytes_of_whole = whole.checked_mul(unit.factor())?;
+    let bytes_of_whole = whole
+        .checked_mul(unit.factor())
+        .ok_or(AmountProblem::NotANumber)?;
     let bytes_of_fraction = (fraction * unit.factor() as f64).round() as u64;
-    bytes_of_whole.checked_add(bytes_of_fraction)
+    bytes_of_whole
+        .checked_add(bytes_of_fraction)
+        .ok_or(AmountProblem::NotANumber)
 }
 
 /// The largest of `units` that `bytes` makes at least one of (the smallest when none).
@@ -121,19 +172,46 @@ mod tests {
     }
 
     #[test]
-    fn amounts_take_a_decimal_point_or_comma() {
-        assert_eq!(parse_amount("1.5", ByteUnit::Kilo), Some(1536));
-        assert_eq!(parse_amount("1,5", ByteUnit::Mega), Some(1536 * 1024));
+    fn german_amounts_use_the_comma_for_decimals() {
+        let de = |t: &str| parse_amount(t, ByteUnit::Kilo, Language::De);
+        assert_eq!(de("1,5"), Ok(1536));
+        assert_eq!(de(" 2 "), Ok(2048));
         assert_eq!(
-            parse_amount(" 2 ", ByteUnit::Giga),
-            Some(2 * 1024 * 1024 * 1024)
+            de("1.000"),
+            Ok(1000 * 1024),
+            "a dot before three digits groups thousands"
         );
-        assert_eq!(parse_amount("100", ByteUnit::Bytes), Some(100));
-        assert_eq!(parse_amount("0.0004", ByteUnit::Kilo), Some(0));
-        for bad in ["", "-1", "1.2.3", "x", "1e3", "1 000", "inf", "NaN"] {
-            assert_eq!(parse_amount(bad, ByteUnit::Kilo), None, "{bad}");
+        assert_eq!(de("1.000.000"), Ok(1_000_000 * 1024));
+        assert_eq!(de("1.000,5"), Ok(1000 * 1024 + 512));
+        assert_eq!(de("1,000"), Ok(1024), "the comma is the decimal mark");
+        for wrong in ["1.5", "1.00", "1.0000", "1,000.5", "12.34,5"] {
+            assert_eq!(de(wrong), Err(AmountProblem::DecimalSeparator), "{wrong}");
         }
-        assert_eq!(parse_amount("99999999999999999999", ByteUnit::Giga), None);
+        for bad in [
+            "", ",5", "5,", ".5", "5.", "1..000", "1,2,3", "-1", "x", "1e3", "1 000",
+        ] {
+            assert_eq!(de(bad), Err(AmountProblem::NotANumber), "{bad}");
+        }
+    }
+
+    #[test]
+    fn english_amounts_use_the_point_for_decimals() {
+        let en = |t: &str| parse_amount(t, ByteUnit::Kilo, Language::En);
+        assert_eq!(en("1.5"), Ok(1536));
+        assert_eq!(en("1,000"), Ok(1000 * 1024));
+        assert_eq!(en("1,000.5"), Ok(1000 * 1024 + 512));
+        assert_eq!(en("1.000"), Ok(1024), "the point is the decimal mark");
+        assert_eq!(en("0.0004"), Ok(0));
+        for wrong in ["1,5", "1,00", "1.000,5"] {
+            assert_eq!(en(wrong), Err(AmountProblem::DecimalSeparator), "{wrong}");
+        }
+        for bad in ["", ".5", "5.", ",5", "5,", "inf", "NaN"] {
+            assert_eq!(en(bad), Err(AmountProblem::NotANumber), "{bad}");
+        }
+        assert_eq!(
+            parse_amount("99999999999999999999", ByteUnit::Giga, Language::En),
+            Err(AmountProblem::NotANumber)
+        );
     }
 
     #[test]
@@ -166,7 +244,11 @@ mod tests {
         for bytes in [1024, 1536, 10 * 1024 * 1024, 3 * 1024 * 1024 * 1024] {
             let unit = fitting_unit(bytes, &ByteUnit::ALL);
             let text = amount_text(bytes, unit, Language::De);
-            assert_eq!(parse_amount(&text, unit), Some(bytes), "{text} {unit:?}");
+            assert_eq!(
+                parse_amount(&text, unit, Language::De),
+                Ok(bytes),
+                "{text} {unit:?}"
+            );
         }
     }
 }

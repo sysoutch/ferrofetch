@@ -165,11 +165,11 @@ fn check_text(key: &str, text: &str) -> Result<(), SettingProblem> {
     }
 }
 
-/// Empty (the engine fills in the user's downloads folder) or a full Windows path: a
-/// drive with a separator (`D:\x`, `d:/x`) or a network share (`\\server\share`).
+/// A full Windows path: a drive with a separator (`D:\x`, `d:/x`) or a network share
+/// (`\\server\share`). Empty is refused: the engine would quietly keep the folder it has.
 fn check_folder(text: &str) -> Result<(), SettingProblem> {
     if text.is_empty() {
-        return Ok(());
+        return Err(SettingProblem::Empty);
     }
     if text.chars().any(char::is_control) {
         return Err(SettingProblem::NotPlainText);
@@ -210,7 +210,9 @@ fn check_user_agent(text: &str) -> Result<(), SettingProblem> {
 /// Every setting brought into range: numbers clamped to their bounds, a speed limit
 /// below the minimum raised to it, an unusable user agent replaced by the default, a
 /// download folder that is not a full path emptied (the engine then keeps or fills in
-/// its own). Values already in range, the lists and the revision are left alone.
+/// its own), and a proxy with an unusable host or port switched off (kept, so the user
+/// can fix it; its host loses surrounding blanks). Values already in range, the other
+/// lists and the revision are left alone.
 pub fn normalize_settings(s: &mut Settings) {
     let general = &mut s.general;
     general.max_downloads = MAX_DOWNLOADS_BOUNDS.clamp_u32(general.max_downloads);
@@ -229,6 +231,17 @@ pub fn normalize_settings(s: &mut Settings) {
     connection.read_timeout_secs = TIMEOUT_BOUNDS.clamp(connection.read_timeout_secs);
     if check_user_agent(&connection.user_agent).is_err() {
         connection.user_agent = default_user_agent();
+    }
+
+    // An entry that cannot be used is kept for the user to fix, but switched off; the
+    // host loses surrounding blanks, which never belong to it.
+    for proxy in &mut connection.proxies {
+        proxy.host = proxy.host.trim().to_string();
+        let usable = check_proxy_host(&proxy.host).is_ok()
+            && check_proxy_port(u64::from(proxy.port)).is_ok();
+        if !usable {
+            proxy.enabled = false;
+        }
     }
 
     let grabber = &mut s.grabber;
@@ -263,7 +276,7 @@ pub fn check_proxy_port(port: u64) -> Result<(), SettingProblem> {
 mod tests {
     use serde_json::json;
 
-    use super::super::all_keys;
+    use super::super::{all_keys, ProxyEntry, ProxyKind};
     use super::*;
 
     #[test]
@@ -321,8 +334,8 @@ mod tests {
         let dir = "general.download_dir";
         assert_eq!(
             check_setting(dir, &json!("")),
-            Ok(()),
-            "empty: the engine fills it in"
+            Err(SettingProblem::Empty),
+            "a page cannot empty it: the engine would silently keep the old one"
         );
         assert_eq!(check_setting(dir, &json!("D:\\Downloads")), Ok(()));
         assert_eq!(check_setting(dir, &json!("d:/x")), Ok(()));
@@ -394,6 +407,12 @@ mod tests {
         let mut s = absurd();
         normalize_settings(&mut s);
         for entry in all_keys(&s) {
+            // An unusable folder is emptied for the engine to fill in; a page cannot
+            // save an empty one.
+            if entry.key == "general.download_dir" {
+                assert_eq!(entry.value, json!(""));
+                continue;
+            }
             assert_eq!(
                 check_setting(&entry.key, &entry.value),
                 Ok(()),
@@ -432,6 +451,45 @@ mod tests {
         assert_eq!(custom, before);
     }
 
+    fn proxy(host: &str, port: u16) -> ProxyEntry {
+        ProxyEntry {
+            enabled: true,
+            kind: ProxyKind::Http,
+            host: host.into(),
+            port,
+            username: None,
+        }
+    }
+
+    #[test]
+    fn unusable_proxies_are_kept_but_switched_off() {
+        let mut s = Settings::default();
+        s.connection.proxies = vec![
+            proxy("  good.example ", 8080),
+            proxy("", 8080),
+            proxy("bad host", 8080),
+            proxy("ctrl\u{7}host", 8080),
+            proxy("noport.example", 0),
+        ];
+        normalize_settings(&mut s);
+        let got: Vec<(&str, u16, bool)> = s
+            .connection
+            .proxies
+            .iter()
+            .map(|p| (p.host.as_str(), p.port, p.enabled))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("good.example", 8080, true),
+                ("", 8080, false),
+                ("bad host", 8080, false),
+                ("ctrl\u{7}host", 8080, false),
+                ("noport.example", 0, false),
+            ]
+        );
+    }
+
     #[test]
     fn proxy_addresses_are_checked() {
         assert_eq!(check_proxy_host("proxy.example"), Ok(()));
@@ -440,5 +498,13 @@ mod tests {
         assert_eq!(check_proxy_port(0), Err(SettingProblem::Below(1)));
         assert_eq!(check_proxy_port(65_536), Err(SettingProblem::Above(65_535)));
         assert_eq!(check_proxy_port(8080), Ok(()));
+        assert_eq!(
+            check_proxy_host("bell\u{7}"),
+            Err(SettingProblem::NotPlainText)
+        );
+        assert_eq!(
+            check_proxy_host("tab\there"),
+            Err(SettingProblem::HasSpaces)
+        );
     }
 }
