@@ -39,8 +39,12 @@ impl Actor {
             self.grabber.checker = Arc::new(checker_for(&new));
         }
         self.settings = Arc::new(new);
-        self.save_settings_file().await;
-        self.delete_proxy_passwords(stale).await;
+        // A password goes only once the settings without its entry are on disk: if the
+        // file could not be written, a restart would bring the entry back, and its
+        // password must still be there (the failed write is already a warning).
+        if self.save_settings_file().await {
+            self.delete_proxy_passwords(stale).await;
+        }
         if connection_changed {
             let (clients, secrets) = (self.clients.clone(), self.secrets.clone());
             let connection = self.settings.connection.clone();
@@ -167,13 +171,20 @@ impl Actor {
         }
     }
 
-    pub(super) async fn save_settings_file(&mut self) {
+    /// Writes the settings file; a failure is a warning. Returns whether it was written.
+    pub(super) async fn save_settings_file(&mut self) -> bool {
         let (dir, settings) = (self.data_dir.clone(), self.settings.clone());
         let saved = tokio::task::spawn_blocking(move || save_settings(&dir, &settings)).await;
         match saved {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => self.warn(e.to_string()),
-            Err(e) => self.warn(format!("The settings could not be saved: {e}")),
+            Ok(Ok(())) => true,
+            Ok(Err(e)) => {
+                self.warn(e.to_string());
+                false
+            }
+            Err(e) => {
+                self.warn(format!("The settings could not be saved: {e}"));
+                false
+            }
         }
     }
 }

@@ -309,3 +309,56 @@ async fn a_failed_deletion_keeps_the_update_and_says_which_address() {
     assert!(!warning.contains("pw-kept"));
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn nothing_is_deleted_when_the_settings_file_was_not_written() {
+    let data = TempDir::new().unwrap();
+    let store = Arc::new(MemorySecrets::default());
+    let engine = with_proxies(data.path(), store.clone(), &store, vec![http_proxy(1, "a.example", 1)]).await;
+    // The file can no longer be replaced: a folder stands where it was.
+    let file = data.path().join(SETTINGS_FILE);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    let mut s = engine.snapshot().await.settings;
+    s.connection.proxies.clear();
+    engine.update_settings(s).await.unwrap();
+    assert_eq!(
+        store.get(&proxy_key("a.example", 1)).as_deref(),
+        Some("pw"),
+        "after a restart the old file brings the entry back: its password must still be there"
+    );
+    let warnings = engine.snapshot().await.warnings;
+    assert!(warnings.iter().any(|w| w.contains("settings")), "{warnings:?}");
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn loading_repairs_proxies_without_deleting_passwords() {
+    let data = TempDir::new().unwrap();
+    let store = Arc::new(MemorySecrets::default());
+    let mut on_disk = Settings::default();
+    on_disk.connection.proxies = vec![
+        http_proxy(0, "a.example", 1),
+        http_proxy(0, "bad host", 2),
+        http_proxy(u64::MAX, "c.example", 3),
+    ];
+    for p in &on_disk.connection.proxies {
+        store.set(&proxy_key(&p.host, p.port), "pw").unwrap();
+    }
+    std::fs::write(data.path().join(SETTINGS_FILE), serde_json::to_string(&on_disk).unwrap()).unwrap();
+    let engine = Engine::open(config_with(data.path(), store.clone())).await.unwrap();
+    let proxies = engine.snapshot().await.settings.connection.proxies;
+    assert!(proxies.iter().all(|p| p.id >= 1 && p.id <= ferrofetch_shared::MAX_PROXY_ID), "{proxies:?}");
+    assert!(!proxies[1].enabled, "the unusable entry is switched off");
+    for p in &on_disk.connection.proxies {
+        assert_eq!(store.get(&proxy_key(&p.host, p.port)).as_deref(), Some("pw"), "{}", p.host);
+    }
+    // And the ids stay as they are through an update.
+    let ids: Vec<u64> = proxies.iter().map(|p| p.id).collect();
+    let mut s = engine.snapshot().await.settings;
+    s.general.max_downloads = 4;
+    engine.update_settings(s).await.unwrap();
+    let after: Vec<u64> = engine.snapshot().await.settings.connection.proxies.iter().map(|p| p.id).collect();
+    assert_eq!(after, ids);
+    engine.shutdown().await;
+}
