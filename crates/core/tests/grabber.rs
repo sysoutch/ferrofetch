@@ -718,6 +718,53 @@ async fn recheck_checks_grabber_links_again() {
 }
 
 #[tokio::test]
+async fn a_renamed_grabber_link_keeps_its_name_through_recheck() {
+    let mut h = harness().await;
+    let x = h.file("/x.bin", 100, 1);
+    h.add(&x).await;
+    let snap = h.checked(1).await;
+    let id = snap.links[0].id;
+    h.engine.update_link(ferrofetch_shared::LinkPatch { id, name: Some("mine.bin".into()), comment: None }).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.recheck(Selection { packages: vec![], links: vec![id] }).await;
+    let snap = until_on(&h.engine, &mut rx, "rechecked", |s| link(s, id).state != LinkState::Checking).await;
+    assert_eq!(link(&snap, id).name, "mine.bin");
+    assert_eq!(link(&snap, id).size, Some(100), "the facts are still refreshed");
+}
+
+#[tokio::test]
+async fn a_partly_downloaded_link_moved_into_the_grabber_keeps_name_and_files() {
+    const LEN: usize = 400_000;
+    let mut h = harness().await;
+    let slow = Behaviour { throttle_bps: Some(200_000), ..Behaviour::default() };
+    let r = h.server.add_file("/r.bin", pattern_bytes(LEN, 1), slow);
+    h.add_as("dl", &[&r]).await;
+    let snap = h.checked(1).await;
+    let id = snap.links[0].id;
+    h.engine.confirm(Selection::default()).await.unwrap();
+    h.engine.start().await;
+    h.until("some loaded", |s| link(s, id).bytes_loaded >= LEN as u64 / 4).await;
+    h.engine.stop().await;
+    // Named as the "rename" policy would have saved it; the `.part` follows the name.
+    h.engine.update_link(ferrofetch_shared::LinkPatch { id, name: Some("r (2).bin".into()), comment: None }).await;
+    let part = h.folder().join("r (2).bin.part");
+    assert!(part.exists());
+    // Into a Grabber package with the same folder: no file moves.
+    let g = h.file("/g.bin", 100, 2);
+    h.add_as("g", &[&g]).await;
+    let snap = h.checked(2).await;
+    let grabbed = package(&snap, ListKind::Grabber, "g").id;
+    let into = ferrofetch_shared::MoveTarget::IntoPackage { package: grabbed, index: 0 };
+    h.engine.move_items(Selection { packages: vec![], links: vec![id] }, into).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.recheck(Selection { packages: vec![grabbed], links: vec![] }).await;
+    let snap = until_on(&h.engine, &mut rx, "rechecked", |s| s.links.iter().all(|l| l.state != LinkState::Checking)).await;
+    assert_eq!(link(&snap, id).name, "r (2).bin");
+    assert!(part.exists(), "the .part is still the link's");
+    assert!(!h.folder().join("r.bin.part").exists());
+}
+
+#[tokio::test]
 async fn links_whose_check_was_cut_off_are_checked_at_open() {
     let data = TempDir::new().unwrap();
     let server = TestServer::start().await;

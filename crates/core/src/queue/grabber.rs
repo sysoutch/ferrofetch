@@ -273,7 +273,7 @@ impl Actor {
             let Some(paste) = self.grabber.take_report(report.link, report.gen) else { continue };
             let placed = self.grabber.placed.remove(&report.link);
             if self.model.link(report.link).is_some() {
-                self.apply_check(report.link, report.result, &mut grouper);
+                self.apply_check(report.link, report.result, &mut grouper, paste.is_some());
                 self.finish_link(report.link, paste, placed, &mut grouper, &mut auto_add);
             }
             if let Some(paste) = paste {
@@ -284,15 +284,17 @@ impl Actor {
         self.after_grabber_change(auto_add);
     }
 
-    /// Name, size, availability, resumability and checksum as the check found them. The
-    /// link is checked now; a check never fails a link.
-    fn apply_check(&mut self, id: LinkId, result: CheckResult, grouper: &mut Grouper) {
+    /// Size, availability, resumability and checksum as the check found them; the name
+    /// too, but only on the link's `first` check (the one of its paste). Later checks never
+    /// rename: the link may have a file or `.part` under its name, or the user's own name.
+    /// The link is checked now; a check never fails a link.
+    fn apply_check(&mut self, id: LinkId, result: CheckResult, grouper: &mut Grouper, first: bool) {
         let Some(link) = self.model.link(id) else { return };
         let (package, old_name) = (link.package_id, link.name.clone());
         let in_grabber = self.model.package(package).is_some_and(|p| p.list == ListKind::Grabber);
         // A plugin is outside code: its name is made safe like any name from a server.
         let wanted = sanitize_file_name(&result.name);
-        let name = if wanted == old_name {
+        let name = if !first || wanted == old_name {
             old_name
         } else if in_grabber {
             grouper.release_name(&self.model, package, &old_name);
