@@ -49,9 +49,13 @@ pub fn path_style() -> Option<PathStyle> {
 }
 
 /// The page records the shell's path style once, right after it has asked for it.
-#[cfg(target_arch = "wasm32")]
+/// Outside the page (the engine, the shell, and the page's own code when it is built
+/// for the host to run its tests) the system's own style is in force and stays so.
 pub fn set_page_path_style(style: PathStyle) {
+    #[cfg(target_arch = "wasm32")]
     page::set(style);
+    #[cfg(not(target_arch = "wasm32"))]
+    let _ = style;
 }
 
 #[cfg(target_arch = "wasm32")]
