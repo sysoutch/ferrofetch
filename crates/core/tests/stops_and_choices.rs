@@ -76,6 +76,32 @@ async fn a_global_stop_keeps_a_link_whose_hand_stop_is_still_under_way_stopped()
     h.engine.shutdown().await;
 }
 
+#[tokio::test]
+async fn auto_add_and_start_at_once_together_move_the_links_and_start_them() {
+    let mut h = harness().await;
+    assert!(h.engine.snapshot().await.settings.grabber.auto_add);
+    let (_, old) = h.add("old", &[h.file("/old.bin", 400_000, 1, Some(200_000))]).await;
+    h.engine.start().await;
+    let id = old[0].id;
+    h.until("the old link under way", |s| link_in(s, id).bytes_loaded > 0).await;
+    h.engine.stop_items(links(&[&old[0]])).await;
+    h.engine.stop().await;
+
+    // Without "start at once", auto add only moves: the run stays stopped.
+    let (_, quiet) = h.add("quiet", &[h.file("/quiet.bin", 20_000, 3, None)]).await;
+    let snap = h.engine.snapshot().await;
+    assert_eq!(snap.run_state, RunState::Stopped);
+    assert_eq!(state_of(&snap, quiet[0].id), LinkState::Queued);
+
+    // With it, the links auto add moved are started; the hand stop holds.
+    let req = AddLinksRequest { auto_start: true, ..request("new", &[h.file("/new.bin", 20_000, 2, None)]) };
+    let (_, new) = h.add_request(req).await;
+    let new_id = new[0].id;
+    let snap = h.until("the new link finished", |s| state_of(s, new_id) == LinkState::Finished).await;
+    assert_eq!(state_of(&snap, id), LinkState::Stopped, "the link stopped by hand was not started");
+    h.engine.shutdown().await;
+}
+
 /// A request for the Grabber (no auto add) with the paste's own choices.
 fn chosen(package: &str, urls: &[String], password: Option<&str>, priority: Priority) -> AddLinksRequest {
     AddLinksRequest { archive_password: password.map(str::to_string), priority, ..request(package, urls) }

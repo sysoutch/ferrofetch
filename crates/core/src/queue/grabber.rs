@@ -541,16 +541,22 @@ impl Actor {
     }
 
     /// The last step of every grabber change: links checked for auto add go to
-    /// Downloads; each package asked to auto start whose links of that paste are all
-    /// checked is confirmed and the engine started; then the scheduler runs.
+    /// Downloads (and are started when their paste asked for a start at once); each
+    /// package asked to auto start whose links of that paste are all checked is
+    /// confirmed and the run started; then the scheduler runs.
     pub(super) fn after_grabber_change(&mut self, auto_add: Vec<LinkId>) {
         self.grabber.forget_finished();
         for text in std::mem::take(&mut self.grabber.notes) {
             self.emit(EngineEvent::Notice(Notice::Warning { text }));
         }
+        // Auto add and "start at once" together: the user asked for both, so the links
+        // auto add moves are started too. Noted before the move, while each link's
+        // Grabber package still says which auto start it belongs to.
+        let to_start: Vec<LinkId> = auto_add.iter().copied().filter(|id| self.starts_at_once(*id)).collect();
         if !auto_add.is_empty() {
             self.move_to_downloads(auto_add, Arrival::AutoAdd);
         }
+        let mut arrived = to_start.iter().any(|id| self.in_downloads(*id));
         let mut links = Vec::new();
         let mut waiting = Vec::new();
         for (paste, package) in std::mem::take(&mut self.grabber.auto_start) {
@@ -563,13 +569,30 @@ impl Actor {
             }
         }
         self.grabber.auto_start = waiting;
-        if links.is_empty() {
-            self.schedule();
-            return;
+        if !links.is_empty() {
+            self.move_to_downloads(links, Arrival::Confirmed);
+            arrived = true;
         }
-        self.move_to_downloads(links, Arrival::Confirmed);
-        // Not `start`: that would also queue every link the user stopped by hand.
-        self.run_for_arrivals();
+        match arrived {
+            // Not `start`: that would also queue every link the user stopped by hand.
+            true => self.run_for_arrivals(),
+            false => self.schedule(),
+        }
+    }
+
+    /// Whether `id` is a link of a paste asked to start at once, in the Grabber package
+    /// that request is noted for.
+    fn starts_at_once(&self, id: LinkId) -> bool {
+        let paste = self.grabber.paste_of.get(&id);
+        let package = self.model.link(id).map(|l| l.package_id);
+        matches!((paste, package), (Some(paste), Some(package)) if self.grabber.auto_start.contains(&(*paste, package)))
+    }
+
+    fn in_downloads(&self, id: LinkId) -> bool {
+        self.model
+            .link(id)
+            .and_then(|l| self.model.package(l.package_id))
+            .is_some_and(|p| p.list == ListKind::Downloads)
     }
 }
 
