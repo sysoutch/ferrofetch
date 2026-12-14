@@ -602,6 +602,21 @@ async fn sort_list_reorders_packages_and_links() {
     engine.shutdown().await;
 }
 
+/// The merged package is never nameless: without a new name it keeps the name of the
+/// first package (in list order), as the page's "Merge into new package" relies on.
+#[tokio::test]
+async fn a_merge_without_a_name_keeps_the_first_packages_name() {
+    let h = harness().await;
+    let (p1, _) = h.add("check-a", &[h.file("/a", 10, 1, None)]).await;
+    let (p2, _) = h.add("check-b", &[h.file("/b", 10, 2, None)]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.merge_packages(pkgs(&[&p2, &p1]), "  ".into()).await;
+    wait_for(&mut rx, |e| matches!(e, EngineEvent::Removed { .. })).await;
+    let snap = h.engine.snapshot().await;
+    assert_eq!(download_order(&snap), ["check-a"]);
+    assert_eq!(link_names(&snap, p1.id), ["a", "b"]);
+}
+
 #[tokio::test]
 async fn merge_and_split_packages() {
     let h = harness().await;
