@@ -15,6 +15,7 @@ pub mod on_finish;
 pub mod power;
 pub mod reactions;
 pub mod shutdown;
+pub mod start_failure;
 pub mod state;
 pub mod tray;
 pub mod window;
@@ -50,6 +51,12 @@ pub fn run() {
     } else {
         None
     };
+    // Known before Tauri is: where a start that fails right here is logged.
+    let early_data_dir = start_failure::data_dir_without_app(
+        std::env::var_os(DATA_DIR_ENV),
+        start_failure::data_base(),
+        &context.config().identifier,
+    );
     let built = tauri::Builder::default()
         // Managed before any plugin can call back, so a second launch finds it even while
         // this one is still starting; its links wait inside `started_engine`.
@@ -77,37 +84,54 @@ pub fn run() {
         // The window never leaves the app's own pages (a dropped link, a script).
         .plugin(navigation::guard(dev_url))
         .on_window_event(window::on_event)
-        .setup(|app| {
-            let data_dir = data_dir(std::env::var_os(DATA_DIR_ENV), app.path().app_data_dir())?;
-            app.state::<AppState>().set_data_dir(data_dir.clone());
-            window::create(app.handle())?;
-            tray::create(app.handle())?;
-            clipboard::start_polling(app.handle());
-            let config = EngineConfig {
-                data_dir,
-                default_download_dir: default_download_dir(app.handle()),
-                secrets: Arc::new(KeyringSecrets),
-                retry_scale_ms: None,
-                registry: Arc::new(Registry::with_builtin()),
-            };
-            let handle = app.handle().clone();
-            let args: Vec<String> = std::env::args().collect();
-            // Off the setup thread: the window appears while the lists load, and a
-            // failure can show its dialog without blocking the event loop.
-            tauri::async_runtime::spawn(start_engine(handle, config, args));
-            Ok(())
+        .setup({
+            let early_data_dir = early_data_dir.clone();
+            move |app| {
+                // Tauri turns a failed setup into a panic, which a release build shows
+                // nobody: said here instead, then the process ends.
+                if let Err(e) = set_up(app) {
+                    leave_unstarted(&e.to_string(), early_data_dir.as_deref());
+                }
+                Ok(())
+            }
         })
         .invoke_handler(commands::handler())
         .build(context);
 
     match built {
         Ok(app) => app.run(on_run_event),
-        Err(e) => {
-            // Nothing can be shown without a window system; the console is the only place.
-            eprintln!("Ferrofetch cannot start: {e}");
-            std::process::exit(EXIT_START_FAILED);
-        }
+        Err(e) => leave_unstarted(&e.to_string(), early_data_dir.as_deref()),
     }
+}
+
+/// The start failed before there is a window to say so in: tell the user
+/// (`start_failure`) and end the process.
+fn leave_unstarted(reason: &str, data_dir: Option<&std::path::Path>) -> ! {
+    start_failure::report(reason, data_dir);
+    std::process::exit(EXIT_START_FAILED);
+}
+
+/// The shell's own start: data folder, window, tray, clipboard watching, and the engine
+/// opening in the background.
+fn set_up(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+    let data_dir = data_dir(std::env::var_os(DATA_DIR_ENV), app.path().app_data_dir())?;
+    app.state::<AppState>().set_data_dir(data_dir.clone());
+    window::create(app.handle())?;
+    tray::create(app.handle())?;
+    clipboard::start_polling(app.handle());
+    let config = EngineConfig {
+        data_dir,
+        default_download_dir: default_download_dir(app.handle()),
+        secrets: Arc::new(KeyringSecrets),
+        retry_scale_ms: None,
+        registry: Arc::new(Registry::with_builtin()),
+    };
+    let handle = app.handle().clone();
+    let args: Vec<String> = std::env::args().collect();
+    // Off the setup thread: the window appears while the lists load, and a
+    // failure can show its dialog without blocking the event loop.
+    tauri::async_runtime::spawn(start_engine(handle, config, args));
+    Ok(())
 }
 
 /// The environment override when it is set and not empty, else Tauri's app data folder.
