@@ -197,7 +197,13 @@ pub enum Key {
     ConfirmRemoveTitle,
     ConfirmRemoveText,
     ConfirmDeleteFiles,
-    ConfirmRemove,
+    ConfirmRemoveListOnly,
+    ConfirmRemoveAndDelete,
+    ConfirmRemoveFilesText,
+    ConfirmResetTitle,
+    ConfirmResetText,
+    ConfirmReset,
+    ConfirmResetLinks,
 }
 
 thread_local! {

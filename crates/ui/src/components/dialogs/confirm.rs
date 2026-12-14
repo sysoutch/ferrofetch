@@ -1,7 +1,9 @@
 //! Asks before something that cannot be undone: says what it is about (with counts),
-//! may offer one option (such as also deleting the files, off unless the caller says
-//! otherwise), and runs the action only on the confirm button. Cancel has the focus at
-//! first, so Enter on a dialog that appeared unexpectedly does nothing harmful.
+//! may offer one option (such as also deleting the files), and runs the action only on
+//! the confirm button. While the option is ticked the text and the confirm button say
+//! what the option adds ("…and delete files"), following the checkbox live. When the
+//! dialog opens on something that deletes data, Cancel has the focus, so an Enter
+//! pressed out of habit deletes nothing.
 
 use std::sync::Arc;
 
@@ -13,6 +15,18 @@ use crate::i18n::{t, Key};
 const TITLE_ID: &str = "confirm-title";
 const OPTION_ID: &str = "confirm-option";
 
+/// A checkbox that changes what the action does.
+#[derive(Clone, Copy)]
+pub struct ConfirmOption {
+    pub label: Key,
+    /// Whether it starts ticked.
+    pub ticked: bool,
+    /// The dialog's text while ticked (instead of the request's `text`).
+    pub text_when_ticked: Key,
+    /// The confirm button while ticked (instead of the request's `confirm`).
+    pub confirm_when_ticked: Key,
+}
+
 #[derive(Clone)]
 pub struct ConfirmRequest {
     pub title: Key,
@@ -21,8 +35,9 @@ pub struct ConfirmRequest {
     pub confirm: Key,
     /// Labelled figures shown as they are (how many packages, how many links).
     pub counts: Vec<(Key, usize)>,
-    /// A checkbox and whether it starts ticked.
-    pub option: Option<(Key, bool)>,
+    pub option: Option<ConfirmOption>,
+    /// The action deletes data even without the option (Cancel gets the focus).
+    pub deletes: bool,
     /// Runs on confirm with the checkbox's state (`false` when there is none). A shared
     /// closure: the request is made in event handlers, outside any lasting view.
     pub on_confirm: Arc<dyn Fn(bool) + Send + Sync>,
@@ -45,8 +60,11 @@ pub fn ConfirmDialog(request: RwSignal<Option<ConfirmRequest>>) -> impl IntoView
 
 #[component]
 fn ConfirmBody(req: ConfirmRequest, close: Callback<()>) -> impl IntoView {
-    let ticked = RwSignal::new(req.option.is_some_and(|(_, on)| on));
+    let option = req.option;
+    let ticked = RwSignal::new(option.is_some_and(|o| o.ticked));
+    let cancel_first = req.deletes || ticked.get_untracked();
     let on_confirm = req.on_confirm.clone();
+    let (title, text, confirm) = (req.title, req.text, req.confirm);
     let counts = req
         .counts
         .into_iter()
@@ -59,7 +77,16 @@ fn ConfirmBody(req: ConfirmRequest, close: Callback<()>) -> impl IntoView {
             }
         })
         .collect_view();
-    let option = req.option.map(|(label, _)| {
+    // Text and button follow the checkbox.
+    let text_now = move || match option {
+        Some(o) if ticked.get() => t(o.text_when_ticked),
+        _ => t(text),
+    };
+    let confirm_now = move || match option {
+        Some(o) if ticked.get() => t(o.confirm_when_ticked),
+        _ => t(confirm),
+    };
+    let checkbox = option.map(|o| {
         view! {
             <label class="check-field" for=OPTION_ID>
                 <input
@@ -68,31 +95,36 @@ fn ConfirmBody(req: ConfirmRequest, close: Callback<()>) -> impl IntoView {
                     prop:checked=move || ticked.get()
                     on:change=move |event| ticked.set(event_target_checked(&event))
                 />
-                <span>{move || t(label)}</span>
+                <span>{move || t(o.label)}</span>
             </label>
         }
     });
-    let (title, text, confirm) = (req.title, req.text, req.confirm);
     view! {
         <h2 id=TITLE_ID class="modal-title">{move || t(title)}</h2>
-        <p class="modal-text">{move || t(text)}</p>
+        <p class="modal-text" aria-live="polite">{text_now}</p>
         <dl class="summary confirm-counts">{counts}</dl>
-        {option}
+        {checkbox}
         <div class="modal-actions">
             <span class="modal-actions-gap"></span>
-            <button type="button" class="button button-quiet" autofocus on:click=move |_| close.run(())>
+            <button
+                type="button"
+                class="button button-quiet"
+                autofocus=cancel_first
+                on:click=move |_| close.run(())
+            >
                 {move || t(Key::Cancel)}
             </button>
             <button
                 type="button"
                 class="button button-danger"
+                autofocus=!cancel_first
                 on:click=move |_| {
                     let with_option = ticked.get_untracked();
                     close.run(());
                     on_confirm(with_option);
                 }
             >
-                {move || t(confirm)}
+                {confirm_now}
             </button>
         </div>
     }

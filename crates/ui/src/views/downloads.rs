@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use ferrofetch_shared::view::rows::RowRef;
+use ferrofetch_shared::view::rows::{matches_search, RowRef};
 use ferrofetch_shared::{
     LinkId, LinkInfo, LinkState, ListKind, MoveTarget, PackageId, Priority, RemoveMode, Selection,
 };
@@ -17,7 +17,7 @@ use leptos::prelude::*;
 use crate::backend;
 use crate::components::clipboard::copy_text;
 use crate::components::context_menu::MenuItem;
-use crate::components::dialogs::confirm::{ConfirmDialog, ConfirmRequest};
+use crate::components::dialogs::confirm::{ConfirmDialog, ConfirmOption, ConfirmRequest};
 use crate::components::empty_state::EmptyState;
 use crate::components::icon::IconName;
 use crate::components::properties::Properties;
@@ -95,24 +95,37 @@ fn links_in(sel: &Selection) -> Vec<LinkInfo> {
 
 /// Every link of the Downloads list for which `pick` is true.
 fn links_where(pick: impl Fn(&LinkInfo) -> bool) -> Vec<LinkId> {
-    let lists = stores().lists;
+    let s = stores();
+    let lists = s.lists;
+    // Like every action, only what the search shows.
+    let needle = s.prefs.search.get_untracked();
     let order = lists.order(LIST).get_untracked();
-    let ids: Vec<LinkId> = lists.packages.with_untracked(|map| {
-        order
-            .iter()
-            .filter_map(|id| map.get(id))
-            .filter_map(|p| p.try_with_untracked(|p| p.links.clone()))
-            .flatten()
-            .collect()
-    });
-    lists.links.with_untracked(|map| {
-        ids.into_iter()
-            .filter(|id| {
-                map.get(id)
-                    .and_then(|s| s.try_with_untracked(&pick))
-                    .unwrap_or(false)
-            })
-            .collect()
+    lists.links.with_untracked(|links| {
+        lists.packages.with_untracked(|map| {
+            order
+                .iter()
+                .filter_map(|id| map.get(id))
+                .filter_map(|p| {
+                    p.try_with_untracked(|p| {
+                        p.links
+                            .iter()
+                            .copied()
+                            .filter(|id| {
+                                links
+                                    .get(id)
+                                    .and_then(|l| {
+                                        l.try_with_untracked(|l| {
+                                            pick(l) && matches_search(l, p, &needle)
+                                        })
+                                    })
+                                    .unwrap_or(false)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .flatten()
+                .collect()
+        })
     })
 }
 
@@ -154,7 +167,32 @@ fn open_folder_of(row: RowRef) {
     }
 }
 
-/// Asks before removing `sel`; the checkbox chooses whether the files go too.
+/// How many packages and links removing `sel` takes away: the selected packages,
+/// those left without links, and every link involved.
+fn removal_counts(sel: &Selection) -> (usize, usize) {
+    let links: HashSet<LinkId> = links_in(sel).iter().map(|l| l.id).collect();
+    let lists = stores().lists;
+    let emptied = lists.order(LIST).with_untracked(|order| {
+        lists.packages.with_untracked(|map| {
+            order
+                .iter()
+                .filter(|id| !sel.packages.contains(id))
+                .filter_map(|id| map.get(id))
+                .filter(|p| {
+                    p.try_with_untracked(|p| {
+                        !p.links.is_empty() && p.links.iter().all(|l| links.contains(l))
+                    })
+                    .unwrap_or(false)
+                })
+                .count()
+        })
+    });
+    (sel.packages.len() + emptied, links.len())
+}
+
+/// Every removal asks first, naming how many packages and links go. The checkbox
+/// chooses whether the files go too; it starts ticked only for "Remove with files…",
+/// and then the dialog and its button say that files will be deleted.
 fn ask_remove(
     table: TableState,
     confirm: RwSignal<Option<ConfirmRequest>>,
@@ -164,14 +202,19 @@ fn ask_remove(
     if sel.packages.is_empty() && sel.links.is_empty() {
         return;
     }
-    let links = links_in(&sel).len();
-    let packages = sel.packages.len();
+    let (packages, links) = removal_counts(&sel);
     confirm.set(Some(ConfirmRequest {
         title: Key::ConfirmRemoveTitle,
         text: Key::ConfirmRemoveText,
-        confirm: Key::ConfirmRemove,
+        confirm: Key::ConfirmRemoveListOnly,
         counts: vec![(Key::SummaryPackages, packages), (Key::SummaryLinks, links)],
-        option: Some((Key::ConfirmDeleteFiles, with_files)),
+        option: Some(ConfirmOption {
+            label: Key::ConfirmDeleteFiles,
+            ticked: with_files,
+            text_when_ticked: Key::ConfirmRemoveFilesText,
+            confirm_when_ticked: Key::ConfirmRemoveAndDelete,
+        }),
+        deletes: false,
         on_confirm: Arc::new(move |files: bool| {
             let mode = if files {
                 RemoveMode::WithFiles
@@ -184,12 +227,46 @@ fn ask_remove(
     }));
 }
 
+/// Reset deletes what was downloaded (the engine removes `.part` files and finished
+/// files), so it asks first when any link has data; links with nothing downloaded
+/// are reset at once.
+fn reset_or_ask(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>, sel: Selection) {
+    let links = links_in(&sel);
+    let with_data = links
+        .iter()
+        .filter(|l| l.state == LinkState::Finished || l.bytes_loaded > 0)
+        .count();
+    if with_data == 0 {
+        perform(backend::reset(sel));
+        return;
+    }
+    confirm.set(Some(ConfirmRequest {
+        title: Key::ConfirmResetTitle,
+        text: Key::ConfirmResetText,
+        confirm: Key::ConfirmReset,
+        counts: vec![
+            (Key::ConfirmResetLinks, with_data),
+            (Key::SummaryLinks, links.len()),
+        ],
+        option: None,
+        deletes: true,
+        on_confirm: Arc::new(move |_| {
+            perform(backend::reset(sel.clone()));
+            table.focus_cursor();
+        }),
+    }));
+}
+
 /// The context menu for what is selected now.
 fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> Vec<MenuItem> {
+    // What the actions act on: only what is shown (a search may hide links of a
+    // selected package). Package actions (open folder, rename, extract, merge) take
+    // the packages as they are.
     let sel = table.selection_now();
+    let whole = table.package_selection_now();
     let links = links_in(&sel);
     let has_items = !sel.packages.is_empty() || !sel.links.is_empty();
-    let single: Option<RowRef> = match (sel.packages.as_slice(), sel.links.as_slice()) {
+    let single: Option<RowRef> = match (whole.packages.as_slice(), whole.links.as_slice()) {
         ([p], []) => Some(RowRef::Package(*p)),
         ([], [l]) => Some(RowRef::Link(*l)),
         _ => None,
@@ -267,7 +344,7 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
             links: ids,
         };
         (enabled, move || {
-            perform(backend::remove(sel.clone(), RemoveMode::ListOnly))
+            ask_remove(table, confirm, sel.clone(), false)
         })
     };
     let (any_finished, remove_finished) = remove_links(finished);
@@ -277,11 +354,13 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
     let urls: Vec<String> = links.iter().map(|l| l.url.clone()).collect();
     let loose_links: Vec<LinkId> = sel.links.clone();
     let split_ok = !sel.links.is_empty() && sel.packages.is_empty();
-    let merge_ok = sel.packages.len() >= 2 && sel.links.is_empty();
-    let merge_sel = sel.clone();
-    let merge_target = first_in_order(&sel.packages);
+    let merge_ok = whole.packages.len() >= 2 && whole.links.is_empty();
+    let merge_sel = whole.clone();
+    let merge_target = first_in_order(&whole.packages);
+    let extract_sel = whole.clone();
     let remove_sel = sel.clone();
     let confirm_sel = sel.clone();
+    let reset_sel = sel.clone();
 
     vec![
         MenuItem::action(
@@ -328,13 +407,13 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
             copy_text(urls.join("\n"))
         }),
         MenuItem::Separator,
-        MenuItem::action(Key::MenuReset, !links.is_empty(), with_sel!(backend::reset)),
+        MenuItem::action(Key::MenuReset, !links.is_empty(), move || {
+            reset_or_ask(table, confirm, reset_sel.clone())
+        }),
         MenuItem::action(Key::MenuRetry, can_retry, with_sel!(backend::retry)),
-        MenuItem::action(
-            Key::MenuExtractNow,
-            !sel.packages.is_empty(),
-            with_sel!(backend::extract_now),
-        ),
+        MenuItem::action(Key::MenuExtractNow, !whole.packages.is_empty(), move || {
+            perform(backend::extract_now(extract_sel.clone()))
+        }),
         MenuItem::action(Key::MenuMerge, merge_ok, move || {
             // The packages merge into the first of them, keeping its name; the name
             // field opens right away so it can be changed.
@@ -359,7 +438,7 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
         }),
         MenuItem::Separator,
         MenuItem::action(Key::MenuRemoveListOnly, has_items, move || {
-            perform(backend::remove(remove_sel.clone(), RemoveMode::ListOnly));
+            ask_remove(table, confirm, remove_sel.clone(), false);
         }),
         MenuItem::action(Key::MenuRemoveWithFiles, has_items, move || {
             ask_remove(table, confirm, confirm_sel.clone(), true);
