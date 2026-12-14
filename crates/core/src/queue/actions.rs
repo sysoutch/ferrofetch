@@ -107,6 +107,7 @@ impl Actor {
             return;
         }
         let moving: HashSet<LinkId> = links.iter().copied().collect();
+        self.carry_unpacked(&links, target);
         let mut sources = Vec::new();
         let mut finished_arrived = false;
         for &id in &links {

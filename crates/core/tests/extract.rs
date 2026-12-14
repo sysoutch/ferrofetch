@@ -1038,7 +1038,7 @@ mod engine {
     use ferrofetch_core::storage::MemorySecrets;
     use ferrofetch_shared::{
         AddLinksRequest, EngineEvent, ExtractState, ExtractTarget, LinkInfo, LinkState, ListKind, Notice,
-        PackageInfo, PackagePatch, Priority, PromptAnswer, PromptKind, RemoveMode, Selection, Settings, Snapshot, UserPrompt,
+        MoveTarget, PackageInfo, PackagePatch, Priority, PromptAnswer, PromptKind, RemoveMode, Selection, Settings, Snapshot, UserPrompt,
     };
     use ferrofetch_testserver::{Behaviour, TestServer};
     use tokio::sync::broadcast::error::RecvError;
@@ -1812,6 +1812,58 @@ mod engine {
         assert_eq!(package(&snap, &p).extracted, vec!["a.zip".to_string()]);
         assert!(!h.target("two.bin").exists());
         engine.shutdown().await;
+    }
+
+    /// The record of an unpacked archive follows its link into another package (split,
+    /// merge, move): the announcement there does not unpack it again, and after a reopen
+    /// the name is with the package that holds the link.
+    #[tokio::test]
+    async fn the_unpacked_record_travels_with_the_archive() {
+        for how in ["split", "merge", "move"] {
+            let mut h = harness().await;
+            // Added first, so a merge goes into it.
+            let other = vec![h.serve("other.txt", b"other".to_vec())];
+            let (o, _) = h.add("other", &other, None, None).await;
+            let urls = vec![h.serve("a.zip", zip_bytes(&small(), None)), h.serve("b.txt", b"b".to_vec())];
+            let (p, l) = h.add("pack", &urls, None, None).await;
+            h.engine.start().await;
+            h.until("done", |s| ended(s, &p)).await;
+            std::fs::remove_file(h.target("two.bin")).unwrap();
+            let mut rx = h.engine.subscribe();
+            let destination = match how {
+                "split" => {
+                    h.engine.split_to_new_package(vec![l[0].id], "split off".into()).await;
+                    "split off"
+                }
+                "merge" => {
+                    h.engine.merge_packages(pkgs(&[&p, &o]), "merged".into()).await;
+                    "merged"
+                }
+                _ => {
+                    let to = MoveTarget::IntoPackage { package: o.id, index: 0 };
+                    h.engine.move_items(links(&[&l[0]]), to).await;
+                    "other"
+                }
+            };
+            wait_for(&mut rx, |e| {
+                matches!(e, EngineEvent::Notice(Notice::PackageFinished { name }) if name == destination)
+            })
+            .await;
+            let check = |snap: &Snapshot| {
+                let holder = snap.links.iter().find(|x| x.id == l[0].id).unwrap().package_id;
+                for q in &snap.packages {
+                    let want: Vec<String> = if q.id == holder { vec!["a.zip".into()] } else { vec![] };
+                    assert_eq!(q.extracted, want, "{how}: {}", q.name);
+                    assert!(!matches!(q.extract_state, ExtractState::Extracting { .. }), "{how}: {}", q.name);
+                }
+            };
+            check(&h.engine.snapshot().await);
+            assert!(!h.target("two.bin").exists(), "{how}: not unpacked again");
+            h.engine.shutdown().await;
+            let engine = Engine::open(config(&h.data.path().join("engine"), &h.downloads)).await.unwrap();
+            check(&engine.snapshot().await);
+            engine.shutdown().await;
+        }
     }
 
     #[tokio::test]

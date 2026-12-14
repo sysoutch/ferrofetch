@@ -513,6 +513,23 @@ impl Actor {
         self.record_unpacked(owner, archive);
     }
 
+    /// Links move into `target` (split, merge, move): the record of an archive whose first
+    /// volume is one of them moves along, so it is not unpacked again there.
+    pub(super) fn carry_unpacked(&mut self, links: &[LinkId], target: PackageId) {
+        for &id in links {
+            let Some(l) = self.model.link(id) else { continue };
+            let (source, name) = (l.package_id, l.name.clone());
+            if source == target {
+                continue;
+            }
+            let Some(p) = self.model.package_mut(source) else { continue };
+            let Some(at) = p.extracted.iter().position(|n| *n == name) else { continue };
+            p.extracted.remove(at);
+            self.touch_package(source);
+            self.record_unpacked(target, name);
+        }
+    }
+
     /// Adds `archive` (its first volume's file name) to the package's unpacked archives.
     fn record_unpacked(&mut self, package: PackageId, archive: String) {
         let Some(p) = self.model.package_mut(package) else { return };
