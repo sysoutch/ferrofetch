@@ -439,5 +439,6 @@ pub fn text(key: Key) -> &'static str {
         Key::ProxyPasswordNotStoredAddress => "Das Passwort wurde nicht gespeichert: Gespeichert ist für diesen Proxy eine andere Adresse.",
         Key::ProxyPasswordNotRemovedGone => "Nichts wurde entfernt: Dieser Proxy wurde nicht gespeichert.",
         Key::ProxyPasswordNotRemovedAddress => "Nichts wurde entfernt: Gespeichert ist für diesen Proxy eine andere Adresse.",
+        Key::ProxyPasswordAddressChanged => "Die Adresse dieses Proxys hat sich geändert: Geben Sie das Passwort erneut ein.",
     }
 }

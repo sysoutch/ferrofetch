@@ -20,6 +20,7 @@ use std::sync::Arc;
 use ferrofetch_shared::view::amounts::parse_whole;
 use ferrofetch_shared::view::list_edit::move_item;
 use ferrofetch_shared::view::proxy_secret::{proxy_secret_gate, SecretGate};
+use ferrofetch_shared::view::typed_password::{typed_password_after, RowAddress, TypedPassword};
 use ferrofetch_shared::{
     check_proxy_host, check_proxy_port, default_user_agent, edit_proxy, proxy_address,
     stale_proxy_passwords, ProxyAddress, ProxyEntry, ProxyKind,
@@ -251,10 +252,7 @@ fn ProxyRow(
 
     let password = RwSignal::new(String::new());
     let status = RwSignal::new(None::<Key>);
-    // A typed password is dropped when the row moves (the list changed under it). An
-    // address edit does not drop it: the request carries the address shown when the
-    // button is pressed and goes only if the engine confirmed that address, so a host
-    // committed by the click on Save itself is not lost.
+    // A typed password is dropped when the row moves (the list changed under it).
     Effect::new(move |previous: Option<Option<usize>>| {
         let now = index.get();
         if previous.is_some_and(|p| p != now) {
@@ -262,12 +260,61 @@ fn ProxyRow(
         }
         now
     });
+    // A typed password belongs to one address (`typed_password_after`): the one the row
+    // showed when it was typed. Only this row's own host or port commit takes it along,
+    // so a host committed by the click on Save itself does not lose it. When the row
+    // shows another address for any other reason (a dropped save putting the old one
+    // back, a report from the engine), the field is emptied and the row says so: Save
+    // must never store a password under an address it was not typed for.
+    let shown = Memo::new(move |_| entry.with(|e| proxy_address(&e.host, e.port)));
+    // `None`: nothing is typed.
+    let typed_for = StoredValue::new(None::<RowAddress>);
+    Effect::new(move |_| {
+        if password.with(String::is_empty) {
+            typed_for.set_value(None);
+        } else if typed_for.with_value(Option::is_none) {
+            typed_for.set_value(Some(shown.get_untracked()));
+            // Typed again: the line asking for it has done its job.
+            if status.get_untracked() == Some(Key::ProxyPasswordAddressChanged) {
+                status.set(None);
+            }
+        }
+    });
+    // Looks at the address the row shows (or is about to show, for its own commit) and
+    // moves the typed password along or empties it. The `try_` calls: a field's last
+    // commit can run while its page is taken down, after the row's values are gone.
+    let follow_address = move |address: &RowAddress, own_commit: bool| {
+        let belongs_to = typed_for.try_get_value().flatten();
+        match typed_password_after(belongs_to.as_ref(), address, own_commit) {
+            TypedPassword::NoneTyped => {}
+            TypedPassword::Kept { belongs_to } => {
+                typed_for.try_set_value(Some(belongs_to));
+            }
+            TypedPassword::Emptied => {
+                typed_for.try_set_value(None);
+                password.try_set(String::new());
+                status.try_set(Some(Key::ProxyPasswordAddressChanged));
+            }
+        }
+    };
+    Effect::new(move |_| follow_address(&shown.get(), false));
+    // For this row's host and port commits, before the edit is made: `after` gives the
+    // address the entry will have. A password that no longer belongs to the address
+    // shown is emptied first and is not taken along.
+    let take_password_along = move |after: &dyn Fn(&ProxyEntry) -> RowAddress| {
+        let addresses = entry.try_with_untracked(|e| (proxy_address(&e.host, e.port), after(e)));
+        if let Some((now, then)) = addresses {
+            follow_address(&now, false);
+            follow_address(&then, true);
+        }
+    };
 
     let host_commit: Commit = {
         let edit = send_wrapper::SendWrapper::new(edit);
         Arc::new(move |text: &str| {
             check_proxy_host(text).map_err(FieldError::Problem)?;
             let host = text.trim().to_string();
+            take_password_along(&|e| proxy_address(&host, e.port));
             edit(std::rc::Rc::new(move |p: &mut ProxyEntry| {
                 p.host = host.clone()
             }));
@@ -280,6 +327,7 @@ fn ProxyRow(
             let number = parse_whole(text).ok_or(FieldError::NotANumber)?;
             check_proxy_port(number).map_err(FieldError::Problem)?;
             let port = u16::try_from(number).map_err(|_| FieldError::NotANumber)?;
+            take_password_along(&|e| proxy_address(&e.host, port));
             edit(std::rc::Rc::new(move |p: &mut ProxyEntry| p.port = port));
             Ok(())
         })
@@ -308,7 +356,8 @@ fn ProxyRow(
     // shown, the row says it is waiting, and the request goes once nothing is pending
     // and the confirmed list holds this entry at that address; otherwise it is dropped
     // and the row says why. The password lives only in this signal meanwhile. A field
-    // committed by the same click (leaving it) is part of what is waited for.
+    // committed by the same click (leaving it) is part of what is waited for. Which
+    // address a typed password is for is settled before that (`typed_password_after`).
     let request = RwSignal::new(None::<(ProxyAddress, Option<String>)>);
     let confirmed_list =
         Memo::new(move |_| settings.confirmed.with(|s| s.connection.proxies.clone()));
@@ -361,6 +410,8 @@ fn ProxyRow(
         request.set(Some((address, value)));
     };
     let save_password = move |_| {
+        // Once more at the click, so nothing typed for another address is ever recorded.
+        follow_address(&shown.get_untracked(), false);
         let value = password.get_untracked();
         if value.is_empty() {
             return;

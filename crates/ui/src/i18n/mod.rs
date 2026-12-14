@@ -452,6 +452,7 @@ pub enum Key {
     ProxyPasswordNotStoredAddress,
     ProxyPasswordNotRemovedGone,
     ProxyPasswordNotRemovedAddress,
+    ProxyPasswordAddressChanged,
     ProblemDecimalSeparator,
     ProxyNeedsHost,
     ProxyPasswordNeedsUser,
