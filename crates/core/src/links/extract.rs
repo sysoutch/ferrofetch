@@ -27,6 +27,13 @@ const STOP_CHARS: &[char] = &['"', '<', '>', '`', '\\', '^', '{', '}', '|'];
 const TRAILING_PUNCTUATION: &[char] =
     &['.', ',', ';', ':', '!', '?', '\'', '"', '\u{bb}', '\u{203a}', '\u{201d}', '\u{2019}', '\u{2026}'];
 
+/// Characters that separate links in a pasted list when the next link follows directly:
+/// list punctuation and quotes (typographic ones too).
+const SPLIT_BEFORE_SCHEME: &[char] = &[
+    ',', ';', '|', '\'', '"', '\u{2018}', '\u{2019}', '\u{201c}', '\u{201d}', '\u{ab}', '\u{bb}',
+    '\u{2039}', '\u{203a}',
+];
+
 /// Closing brackets dropped from the end of a link unless they close one opened inside it.
 const BRACKETS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}')];
 
@@ -82,12 +89,27 @@ fn link_start(text: &str, i: usize) -> Option<Prefix> {
     None
 }
 
-/// End (exclusive) of the run of link characters starting at `start`.
+/// End (exclusive) of the run of link characters starting at `start`. A run also ends
+/// at a list separator directly followed by another scheme (`a.zip,https://b`), as
+/// pasted lists often have no spaces. A scheme after anything else (`?u=https://`,
+/// `/https://`) belongs to a redirect link and stays inside it.
 fn token_end(text: &str, start: usize) -> usize {
     text[start..]
         .char_indices()
-        .find(|(_, c)| c.is_whitespace() || c.is_control() || STOP_CHARS.contains(c))
+        .find(|&(n, c)| {
+            c.is_whitespace()
+                || c.is_control()
+                || STOP_CHARS.contains(&c)
+                || (SPLIT_BEFORE_SCHEME.contains(&c) && starts_scheme(&text[start + n + c.len_utf8()..]))
+        })
         .map_or(text.len(), |(n, _)| start + n)
+}
+
+/// Whether `rest` begins with one of `SCHEMES`, in any letter case. Looks at a few
+/// bytes only, so splitting keeps `find_urls` linear.
+fn starts_scheme(rest: &str) -> bool {
+    let rest = rest.as_bytes();
+    SCHEMES.iter().any(|s| rest.len() >= s.len() && rest[..s.len()].eq_ignore_ascii_case(s.as_bytes()))
 }
 
 /// Drops sentence punctuation and unbalanced closing brackets from the end.
@@ -152,10 +174,49 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].as_str(), "https://a.example/x");
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
-        // Back-to-back links without separators: each scheme starts a new one only
-        // after the previous token, so this is one (odd) link, read once.
+        // A scheme right after `/` is part of the link before it (a redirect path), so
+        // this is one long link, read once.
         let glued = "https://a.example/".repeat(50_000);
         assert_eq!(find_urls(&glued).len(), 1);
+    }
+
+    fn found(text: &str) -> Vec<String> {
+        find_urls(text).iter().map(|u| u.to_string()).collect()
+    }
+
+    #[test]
+    fn lists_joined_by_separators_are_split() {
+        let three = ["https://a.example/x.zip", "https://b.example/y.zip", "ftp://c.example/z.iso"];
+        for sep in [",", ";", "|", "'", "\u{201d}", "\u{bb}"] {
+            assert_eq!(found(&three.join(sep)), three, "joined by {sep:?}");
+        }
+        // Any letter case of the scheme.
+        assert_eq!(
+            found("https://a.example/1,HTTP://b.example/2"),
+            ["https://a.example/1", "http://b.example/2"]
+        );
+    }
+
+    #[test]
+    fn redirect_links_stay_whole() {
+        for text in [
+            "https://r.example/go?u=https://b.example/y.zip",
+            "https://r.example/https://b.example/y.zip",
+        ] {
+            assert_eq!(found(text), [text]);
+        }
+        // A comma inside a link is only a split point when a scheme follows it.
+        assert_eq!(found("https://a.example/x,y.zip"), ["https://a.example/x,y.zip"]);
+    }
+
+    #[test]
+    fn long_separated_runs_stay_linear() {
+        let text = ",https://a/".repeat(200_000);
+        let started = std::time::Instant::now();
+        assert_eq!(find_urls(&text).len(), 1, "the same link, once");
+        let distinct: String = (0..100_000).map(|i| format!(",https://h{i}.example/")).collect();
+        assert_eq!(find_urls(&distinct).len(), 100_000);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
     }
 
     #[test]
