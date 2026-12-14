@@ -14,6 +14,7 @@ use tokio::sync::watch;
 use super::countdown::{count_down, Ended};
 use super::{setting_for, FinishWatch, Reaction};
 use crate::exit;
+use crate::notify;
 use crate::power::{self, PowerAction, PowerExecutor};
 use crate::state::AppState;
 use crate::window;
@@ -119,9 +120,12 @@ fn start_countdown(app: &AppHandle, control: &OnFinishControl, action: PowerActi
         action,
         cancel: cancel_tx,
     });
-    // A window hidden in the tray could not be cancelled from: it comes back as a
-    // flashing taskbar button, without taking the keyboard from what the user types in.
-    window::show(app, window::ShowBy::App);
+    // A warning the user must not miss: the window comes up on top (from the tray, a
+    // minimized button or behind other windows) without taking the keyboard from what
+    // the user types in, the taskbar asks urgently, and a desktop notification says it
+    // too (the taskbar may be hidden or on another screen).
+    window::show(app, window::ShowBy::Warning);
+    notify::warn_countdown(app, action, ON_FINISH_COUNTDOWN_SECS);
     let executor = Arc::clone(&control.executor);
     let app = app.clone();
     tauri::async_runtime::spawn(async move {

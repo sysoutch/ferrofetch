@@ -7,6 +7,7 @@ use tauri::plugin::PermissionState;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_notification::NotificationExt;
 
+use crate::power::PowerAction;
 use crate::state::AppState;
 
 /// Shows the notification `notice` calls for under the current settings, if any.
@@ -15,6 +16,13 @@ pub fn on_notice(app: &AppHandle, notice: &Notice) {
     if let Some(toast) = notification_for(notice, &settings.tray, settings.appearance.language) {
         show(app, toast);
     }
+}
+
+/// The warning that the computer is about to sleep or shut down. Sent whatever the
+/// finished/failed settings say: it is a safety warning, not a report.
+pub fn warn_countdown(app: &AppHandle, action: PowerAction, seconds: u32) {
+    let language = app.state::<AppState>().settings().appearance.language;
+    show(app, countdown_warning(action, seconds, language));
 }
 
 /// Hands `toast` to the system. The plugin's permission flow as its documentation asks:
@@ -50,6 +58,28 @@ pub struct Toast {
     pub body: String,
 }
 
+/// The countdown warning's text: what happens, in how many seconds, and how to stop it.
+pub fn countdown_warning(action: PowerAction, seconds: u32, language: Language) -> Toast {
+    let body = match (language, action) {
+        (Language::En, PowerAction::Sleep) => {
+            format!("The computer goes to sleep in {seconds} seconds. Open Ferrofetch to cancel.")
+        }
+        (Language::En, PowerAction::Shutdown) => {
+            format!("The computer shuts down in {seconds} seconds. Open Ferrofetch to cancel.")
+        }
+        (Language::De, PowerAction::Sleep) => format!(
+            "Der Computer wechselt in {seconds} Sekunden in den Ruhezustand. Öffnen Sie Ferrofetch, um abzubrechen."
+        ),
+        (Language::De, PowerAction::Shutdown) => format!(
+            "Der Computer wird in {seconds} Sekunden heruntergefahren. Öffnen Sie Ferrofetch, um abzubrechen."
+        ),
+    };
+    Toast {
+        title: all_finished_title(language),
+        body,
+    }
+}
+
 /// The notification for `notice`, or `None` when it is not one the user asked for.
 pub fn notification_for(notice: &Notice, tray: &TraySettings, language: Language) -> Option<Toast> {
     match notice {
@@ -70,6 +100,13 @@ fn finished_title(language: Language) -> &'static str {
     match language {
         Language::En => "Package finished",
         Language::De => "Paket fertig",
+    }
+}
+
+fn all_finished_title(language: Language) -> &'static str {
+    match language {
+        Language::En => "All downloads are finished",
+        Language::De => "Alle Downloads sind fertig",
     }
 }
 
@@ -137,5 +174,31 @@ mod tests {
         };
         assert_eq!(notification_for(&failed(), &tray, Language::En), None);
         assert!(notification_for(&finished(), &tray, Language::En).is_some());
+    }
+
+    #[test]
+    fn the_countdown_warning_names_the_action_and_the_seconds() {
+        assert_eq!(
+            countdown_warning(PowerAction::Sleep, 60, Language::En),
+            Toast {
+                title: "All downloads are finished",
+                body: "The computer goes to sleep in 60 seconds. Open Ferrofetch to cancel.".into()
+            }
+        );
+        assert_eq!(
+            countdown_warning(PowerAction::Shutdown, 60, Language::En).body,
+            "The computer shuts down in 60 seconds. Open Ferrofetch to cancel."
+        );
+        assert_eq!(
+            countdown_warning(PowerAction::Sleep, 45, Language::De),
+            Toast {
+                title: "Alle Downloads sind fertig",
+                body: "Der Computer wechselt in 45 Sekunden in den Ruhezustand. Öffnen Sie Ferrofetch, um abzubrechen.".into()
+            }
+        );
+        assert_eq!(
+            countdown_warning(PowerAction::Shutdown, 60, Language::De).body,
+            "Der Computer wird in 60 Sekunden heruntergefahren. Öffnen Sie Ferrofetch, um abzubrechen."
+        );
     }
 }
