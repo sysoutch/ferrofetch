@@ -8,6 +8,9 @@
 //!   the packages and, during a search, the links' text; never their progress.
 //! - `rollups`: one more per tick for each package row in view that has a link
 //!   receiving progress, and none for any other package.
+//! - `recounts`: the Link Grabber's filter counts rebuilt from all its links. Only
+//!   when a snapshot is loaded, and, while a search is active, at most once per
+//!   100 ms for the buttons above the list; never per check result otherwise.
 
 #[cfg(debug_assertions)]
 use std::cell::Cell;
@@ -16,6 +19,7 @@ use std::cell::Cell;
 thread_local! {
     static ROWS_LIST: Cell<u64> = const { Cell::new(0) };
     static ROLLUPS: Cell<u64> = const { Cell::new(0) };
+    static RECOUNTS: Cell<u64> = const { Cell::new(0) };
 }
 
 /// The tree table recomputed its row list.
@@ -32,10 +36,21 @@ pub fn rollup_ran() {
     ROLLUPS.with(|c| c.set(c.get() + 1));
 }
 
-/// `(rows_list, rollups)` so far; `None` in a release build.
-pub fn read() -> Option<(u64, u64)> {
+/// The Grabber's filter counts were rebuilt from every link.
+#[inline]
+pub fn full_recount() {
     #[cfg(debug_assertions)]
-    return Some((ROWS_LIST.with(Cell::get), ROLLUPS.with(Cell::get)));
+    RECOUNTS.with(|c| c.set(c.get() + 1));
+}
+
+/// `(rows_list, rollups, recounts)` so far; `None` in a release build.
+pub fn read() -> Option<(u64, u64, u64)> {
+    #[cfg(debug_assertions)]
+    return Some((
+        ROWS_LIST.with(Cell::get),
+        ROLLUPS.with(Cell::get),
+        RECOUNTS.with(Cell::get),
+    ));
     #[cfg(not(debug_assertions))]
     None
 }

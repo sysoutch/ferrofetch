@@ -13,9 +13,11 @@
 //! - `__ferrofetchMock.dump()` returns the mock's lists (both orders, each package's
 //!   name, priority, folder and links, each link's state, flags and name) and what was
 //!   last opened, to check from the console that a command changed the model;
+//! - `__ferrofetchMock.bigPaste(n)` adds `n` new links to the Link Grabber in one
+//!   paste, checked over the next ticks like any paste (for the filter counters);
 //! - `__ferrofetchMock.emptyPackage()` adds an empty package to Downloads (as the
 //!   engine keeps one whose links could not be loaded);
-//! - `__ferrofetchMock.counters()` returns `{rowsList, rollups}` (debug builds; `null`
+//! - `__ferrofetchMock.counters()` returns `{rowsList, rollups, recounts}` (debug builds; `null`
 //!   in a release build): see `state/debug_counters.rs` for healthy numbers;
 //! - `__ferrofetchMock.changeSettingsLater(ms)` changes the settings as the engine would
 //!   (a learned password, revision + 1) at once but reports it only after `ms`, so a
@@ -231,6 +233,16 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
     let i = Rc::clone(inner);
     add_trigger(
         &triggers,
+        "bigPaste",
+        Closure::new(move |n: JsValue| {
+            let count = n.as_f64().unwrap_or_default() as usize;
+            let events = i.model.borrow_mut().big_paste(count);
+            i.emit(events);
+        }),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
         "failNextSnapshot",
         Closure::new(move |_: JsValue| i.fail_snapshot.set(true)),
     );
@@ -265,9 +277,13 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
     dump.forget();
     let counters =
         Closure::<dyn Fn() -> JsValue>::new(|| match crate::state::debug_counters::read() {
-            Some((rows_list, rollups)) => {
-                let text =
-                    serde_json::json!({ "rowsList": rows_list, "rollups": rollups }).to_string();
+            Some((rows_list, rollups, recounts)) => {
+                let text = serde_json::json!({
+                    "rowsList": rows_list,
+                    "rollups": rollups,
+                    "recounts": recounts,
+                })
+                .to_string();
                 js_sys::JSON::parse(&text).unwrap_or(JsValue::NULL)
             }
             None => JsValue::NULL,

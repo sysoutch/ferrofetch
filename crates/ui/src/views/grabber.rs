@@ -34,27 +34,30 @@ use crate::components::quick_filters::QuickFilterPanel;
 use crate::components::tree_table::{TableActions, TableState, TreeTable};
 use crate::i18n::{t, Key};
 use crate::state::notices::ToastKind;
-use crate::state::{notices, perform, stores};
+use crate::state::{debug_counters, notices, perform, stores};
 
 const LIST: ListKind = ListKind::Grabber;
+/// Under a search, changes within this time are counted together, once.
+const SEARCH_RECOUNT_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Whether the search or the quick filters hide anything now.
-fn something_hidden() -> bool {
-    let s = stores();
-    !s.prefs.search.with_untracked(|n| n.trim().is_empty())
-        || !s.lists.filter_off.with_untracked(|o| o.is_empty())
+/// The links the table shows (search and quick filters), when they are not the whole
+/// Grabber; `None` when nothing is hidden. Read once, for a button press.
+fn shown_if_hidden(table: TableState) -> Option<Vec<LinkId>> {
+    let shown = links_where(table, |_| true);
+    let total = stores().lists.grabber_counts.with_untracked(|c| c.total());
+    (shown.len() < total).then_some(shown)
 }
 
 /// What "all" means for the buttons above the list: the whole Grabber (an empty
-/// selection, as the engine takes it) when nothing is hidden, else the links shown.
+/// selection, as the engine takes it) when nothing is hidden, else the links shown,
+/// as the buttons then say ("Add shown (N)").
 fn all_shown(table: TableState) -> Selection {
-    if something_hidden() {
-        Selection {
+    match shown_if_hidden(table) {
+        Some(links) => Selection {
             packages: Vec::new(),
-            links: links_where(table, |_| true),
-        }
-    } else {
-        Selection::default()
+            links,
+        },
+        None => Selection::default(),
     }
 }
 
@@ -107,18 +110,18 @@ fn confirm_links(sel: Selection, and_start: bool) {
     });
 }
 
-/// Every package of the Grabber the table shows, or its shown links, for "Clear list".
+/// Every package of the Grabber, or the shown links when something is hidden, for
+/// "Clear list…" / "Clear shown…".
 fn clear_selection(table: TableState) -> Selection {
-    if something_hidden() {
-        Selection {
+    match shown_if_hidden(table) {
+        Some(links) => Selection {
             packages: Vec::new(),
-            links: links_where(table, |_| true),
-        }
-    } else {
-        Selection {
+            links,
+        },
+        None => Selection {
             packages: stores().lists.order(LIST).get_untracked(),
             links: Vec::new(),
-        }
+        },
     }
 }
 
@@ -200,35 +203,105 @@ pub fn GrabberView() -> impl IntoView {
     }
 }
 
-/// "Add all", "Add selected", "Start all" and "Clear list…" above the list. A button
-/// that cannot apply now is disabled.
+/// How much of the Grabber the table shows, for the buttons above it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Shown {
+    total: usize,
+    shown: usize,
+    /// Shown links a confirm would move.
+    movable: usize,
+}
+
+impl Shown {
+    fn hides_some(self) -> bool {
+        self.shown < self.total
+    }
+}
+
+/// Counts what the search and the filters show, link by link (debug: a recount).
+fn count_shown(table: TableState) -> Shown {
+    debug_counters::full_recount();
+    let lists = stores().lists;
+    let shows = table.shown_test();
+    let total = lists.grabber_counts.with_untracked(|c| c.total());
+    let mut shown = Shown {
+        total,
+        ..Shown::default()
+    };
+    let order = lists.order(LIST).get_untracked();
+    lists.links.with_untracked(|links| {
+        lists.packages.with_untracked(|packages| {
+            for p in order.iter().filter_map(|id| packages.get(id)) {
+                p.try_with_untracked(|p| {
+                    for id in &p.links {
+                        links.get(id).and_then(|l| {
+                            l.try_with_untracked(|l| {
+                                if shows(l, p) {
+                                    shown.shown += 1;
+                                    shown.movable += usize::from(movable(l));
+                                }
+                            })
+                        });
+                    }
+                });
+            }
+        })
+    });
+    shown
+}
+
+/// "Start all", "Add all", "Add selected" and "Clear list…" above the list. While the
+/// search or the quick filters hide a Grabber link they act on what is shown and say
+/// so ("Start shown (N)", "Add shown (N)", "Clear shown…"). A button that cannot apply
+/// now is disabled.
 #[component]
 fn GrabberBar(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> impl IntoView {
     let s = stores();
     let lists = s.lists;
     let search = s.prefs.search;
-    // What the list shows can move: follows the shown rows and the links' checks.
-    let any_shown_movable = Memo::new(move |_| {
+    // Without a search, everything comes from the counts kept link by link. With one,
+    // the shown links are counted again, at most once per `SEARCH_RECOUNT_DELAY`
+    // however many check results arrive meanwhile.
+    let searched = RwSignal::new(None::<Shown>);
+    let scan_pending = StoredValue::new(false);
+    Effect::new(move |_| {
+        let searching = search.with(|n| !n.trim().is_empty());
+        lists.filter_off.track();
+        lists.grabber_counts.track();
+        lists.search_revision.track();
         table.rows.track();
-        search.track();
-        let shows = table.shown_test();
-        let order = lists.order(LIST).get();
-        lists.links.with(|links| {
-            lists.packages.with(|packages| {
-                order.iter().filter_map(|id| packages.get(id)).any(|p| {
-                    p.try_with(|p| {
-                        p.links.iter().any(|id| {
-                            links
-                                .get(id)
-                                .and_then(|l| l.try_with(|l| movable(l) && shows(l, p)))
-                                .unwrap_or(false)
-                        })
-                    })
-                    .unwrap_or(false)
-                })
-            })
+        if !searching || scan_pending.get_value() {
+            return;
+        }
+        scan_pending.set_value(true);
+        set_timeout(
+            move || {
+                // The view may have gone meanwhile (`try_set_value` hands the value
+                // back when it has).
+                if scan_pending.try_set_value(false).is_some() {
+                    return;
+                }
+                let shown = count_shown(table);
+                searched.try_set(Some(shown));
+            },
+            SEARCH_RECOUNT_DELAY,
+        );
+    });
+    let shown = Memo::new(move |_| {
+        if search.with(|n| !n.trim().is_empty()) {
+            return searched.get().unwrap_or_default();
+        }
+        let off = lists.filter_off.get();
+        lists.grabber_counts.with(|c| {
+            let total = c.total();
+            Shown {
+                total,
+                shown: total - c.hidden(&off),
+                movable: c.movable_shown(&off),
+            }
         })
     });
+    let any_shown_movable = Memo::new(move |_| shown.get().movable > 0);
     let selected_movable = Memo::new(move |_| {
         table.selection.track();
         table.rows.track();
@@ -236,7 +309,18 @@ fn GrabberBar(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> i
     });
     let any_shown = Memo::new(move |_| table.rows.with(|r| !r.is_empty()));
 
-    let bar_button = move |label: Key,
+    // "Add all", or "Add shown (N)" while something is hidden.
+    let label = move |all: Key, part: Key, with_count: bool| {
+        let s = shown.get();
+        if !s.hides_some() {
+            t(all).to_string()
+        } else if with_count {
+            format!("{} ({})", t(part), s.shown)
+        } else {
+            t(part).to_string()
+        }
+    };
+    let bar_button = move |text: Signal<String>,
                            hint: Option<Key>,
                            class: &'static str,
                            enabled: Memo<bool>,
@@ -249,28 +333,28 @@ fn GrabberBar(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> i
                 title=move || hint.map(t).unwrap_or_default()
                 on:click=move |_| run()
             >
-                {move || t(label)}
+                {move || text.get()}
             </button>
         }
     };
     view! {
         <div class="grabber-bar" role="toolbar" aria-label=move || t(Key::GrabberActionsLabel)>
             {bar_button(
-                Key::GrabberStartAll,
+                Signal::derive(move || label(Key::GrabberStartAll, Key::GrabberStartShown, true)),
                 Some(Key::GrabberStartAllHint),
                 "button-primary",
                 any_shown_movable,
                 Arc::new(move || confirm_links(all_shown(table), true)),
             )}
             {bar_button(
-                Key::GrabberAddAll,
+                Signal::derive(move || label(Key::GrabberAddAll, Key::GrabberAddShown, true)),
                 Some(Key::GrabberAddAllHint),
                 "",
                 any_shown_movable,
                 Arc::new(move || confirm_links(all_shown(table), false)),
             )}
             {bar_button(
-                Key::GrabberAddSelected,
+                Signal::derive(move || t(Key::GrabberAddSelected).to_string()),
                 None,
                 "",
                 selected_movable,
@@ -278,7 +362,7 @@ fn GrabberBar(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> i
             )}
             <span class="grabber-bar-gap"></span>
             {bar_button(
-                Key::GrabberClearList,
+                Signal::derive(move || label(Key::GrabberClearList, Key::GrabberClearShown, false)),
                 None,
                 "button-quiet",
                 any_shown,

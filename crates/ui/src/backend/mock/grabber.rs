@@ -43,6 +43,9 @@ const SUPPORTED_SCHEMES: &[&str] = &["http", "https"];
 /// Sizes a check reports lie between these, decided by the URL.
 const MIN_CHECKED_SIZE: u64 = 1024 * 1024;
 const CHECKED_SIZE_SPAN: u64 = 2 * 1024 * 1024 * 1024;
+/// Hosts and extensions of `big_paste`'s links (one host's links check offline).
+const BIG_PASTE_HOSTS: &[&str] = &["one.example.com", "two.example.net", "dead.example.org"];
+const BIG_PASTE_EXTENSIONS: &[&str] = &["zip", "mkv", "pdf", "html", "iso"];
 /// The engine names a second file of the same name in a package `name (2).ext`.
 const FIRST_COPY_NUMBER: u32 = 2;
 
@@ -432,6 +435,29 @@ impl Model {
         events.push(self.order_event(ListKind::Grabber));
         events.push(self.order_event(ListKind::Downloads));
         events
+    }
+
+    /// A paste of `count` new links on a few hosts with mixed results, for the debug
+    /// trigger `bigPaste`.
+    pub fn big_paste(&mut self, count: usize) -> Vec<EngineEvent> {
+        let batch = self.next_id;
+        let text: Vec<String> = (0..count)
+            .map(|i| {
+                let host = BIG_PASTE_HOSTS[i % BIG_PASTE_HOSTS.len()];
+                let ext = BIG_PASTE_EXTENSIONS[i % BIG_PASTE_EXTENSIONS.len()];
+                format!("https://{host}/batch{batch}/file-{i}.{ext}")
+            })
+            .collect();
+        let request = AddLinksRequest {
+            text: text.join("\n"),
+            save_to: None,
+            package_name: Some(format!("Big paste {batch}")),
+            archive_password: None,
+            priority: Priority::Default,
+            auto_extract: None,
+            auto_start: false,
+        };
+        self.add_links(request).map(|(_, e)| e).unwrap_or_default()
     }
 
     /// Like the engine: the selected Grabber links are checked again from scratch.

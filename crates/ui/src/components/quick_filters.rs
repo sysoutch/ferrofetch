@@ -5,11 +5,7 @@
 //! kept for the session only (`Lists::filter_off`). The rules are
 //! `ferrofetch_shared::view::filters`, tested there.
 
-use ferrofetch_shared::view::filters::{
-    build_quick_filters, passes, FileType, QuickFilters, AVAILABILITY_ORDER,
-};
-use ferrofetch_shared::view::sort::availability_rank;
-use ferrofetch_shared::{LinkInfo, ListKind};
+use ferrofetch_shared::view::filters::{AvailabilityEntry, FileType, QuickFilters};
 use leptos::prelude::*;
 
 use crate::components::icon::{Icon, IconName};
@@ -43,27 +39,15 @@ struct PanelState {
 pub fn QuickFilterPanel() -> impl IntoView {
     let lists = stores().lists;
     let off = lists.filter_off;
-    // Over the whole Link Grabber list. It reads the Grabber's links themselves (a
-    // check result changes the counts); progress only ever reaches Downloads links.
+    // Over the whole Link Grabber list, from the counts the lists keep link by link
+    // (`Lists::grabber_counts`): no link is read here, so a check result costs the
+    // work for its own link only.
     let state = Memo::new(move |_| {
-        let order = lists.order(ListKind::Grabber).get();
         let off = off.get();
-        let links: Vec<LinkInfo> = lists.links.with(|links| {
-            lists.packages.with(|packages| {
-                order
-                    .iter()
-                    .filter_map(|id| packages.get(id))
-                    .filter_map(|p| p.try_with(|p| p.links.clone()))
-                    .flatten()
-                    .filter_map(|id| links.get(&id).and_then(|l| l.try_get()))
-                    .collect()
-            })
-        });
-        let refs: Vec<&LinkInfo> = links.iter().collect();
-        PanelState {
-            groups: build_quick_filters(&refs, &off),
-            hidden: links.iter().filter(|l| !passes(l, &off)).count(),
-        }
+        lists.grabber_counts.with(|counts| PanelState {
+            groups: counts.groups(&off),
+            hidden: counts.hidden(&off),
+        })
     });
 
     let hosts = move || {
@@ -81,7 +65,7 @@ pub fn QuickFilterPanel() -> impl IntoView {
             s.groups
                 .availability
                 .iter()
-                .map(|e| availability_rank(e.0))
+                .map(|e| entry_key(e.0))
                 .collect::<Vec<_>>()
         })
     };
@@ -129,7 +113,7 @@ pub fn QuickFilterPanel() -> impl IntoView {
                     <legend class="qf-legend">{move || t(Key::FilterAvailability)}</legend>
                     <ul class="qf-list">
                         <For each=availability key=|r| *r let:rank>
-                            <AvailabilityEntry rank=rank state=state/>
+                            <AvailabilityRow rank=rank state=state/>
                         </For>
                     </ul>
                 </fieldset>
@@ -212,30 +196,46 @@ fn TypeEntry(kind: FileType, state: Memo<PanelState>) -> impl IntoView {
     }
 }
 
+/// A stable key for an availability entry: its place in the panel's order.
+fn entry_key(entry: AvailabilityEntry) -> usize {
+    AvailabilityEntry::ALL
+        .iter()
+        .position(|e| *e == entry)
+        .unwrap_or_default()
+}
+
+/// The words and icon of an availability entry, as the column shows them.
+fn entry_look(entry: AvailabilityEntry) -> (Key, IconName) {
+    match entry {
+        AvailabilityEntry::Checking => (Key::LinkChecking, IconName::Hourglass),
+        AvailabilityEntry::Is(a) => {
+            let (key, icon, _) = availability_look(a);
+            (key, icon)
+        }
+    }
+}
+
 #[component]
-fn AvailabilityEntry(rank: u8, state: Memo<PanelState>) -> impl IntoView {
+fn AvailabilityRow(rank: usize, state: Memo<PanelState>) -> impl IntoView {
     let off = stores().lists.filter_off;
-    let availability = AVAILABILITY_ORDER
-        .into_iter()
-        .find(|a| availability_rank(*a) == rank)
-        .unwrap_or_default();
-    let entry = Memo::new(move |_| {
+    let entry = AvailabilityEntry::ALL[rank.min(AvailabilityEntry::ALL.len() - 1)];
+    let counted = Memo::new(move |_| {
         state.with(|s| {
             s.groups
                 .availability
                 .iter()
-                .find(|e| e.0 == availability)
+                .find(|e| e.0 == entry)
                 .map(|e| (e.1, e.2))
                 .unwrap_or((0, true))
         })
     });
-    let (label, icon, _) = availability_look(availability);
+    let (label, icon) = entry_look(entry);
     view! {
         <Entry
             name=Signal::derive(move || t(label).to_string())
-            count=Signal::derive(move || entry.get().0)
-            shown=Signal::derive(move || entry.get().1)
-            on_change=Callback::new(move |on: bool| off.update(|o| o.set_availability(availability, on)))
+            count=Signal::derive(move || counted.get().0)
+            shown=Signal::derive(move || counted.get().1)
+            on_change=Callback::new(move |on: bool| off.update(|o| o.set_availability(entry, on)))
             icon=icon
         />
     }
