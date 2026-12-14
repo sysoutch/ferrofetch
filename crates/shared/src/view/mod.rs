@@ -4,7 +4,11 @@
 pub mod format;
 pub mod frame_gate;
 pub mod open_prompts;
+pub mod rows;
 pub mod run_controls;
+pub mod selection;
 pub mod settings_sync;
 pub mod snapshot_loads;
+pub mod sort;
 pub mod startup_warnings;
+pub mod window;

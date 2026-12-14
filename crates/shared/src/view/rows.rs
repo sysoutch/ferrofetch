@@ -1,0 +1,423 @@
+//! The tree table's rows: which packages and links are shown and in what order, what a
+//! package row sums up from its links, and what the search box matches.
+
+use std::collections::{HashMap, HashSet};
+
+use crate::{ExtractState, LinkId, LinkInfo, LinkState, PackageId, PackageInfo};
+
+/// One row of the tree table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum RowRef {
+    Package(PackageId),
+    Link(LinkId),
+}
+
+/// The rows of one list: each package in `order`, followed by its links when it is
+/// expanded. `visible` filters links (the search); a package is shown while any of its
+/// links is visible. Packages missing from `pkgs` are skipped.
+pub fn flatten(
+    order: &[PackageId],
+    pkgs: &HashMap<PackageId, PackageInfo>,
+    expanded: &HashSet<PackageId>,
+    visible: &dyn Fn(LinkId) -> bool,
+) -> Vec<RowRef> {
+    let mut rows = Vec::with_capacity(order.len());
+    for id in order {
+        let Some(p) = pkgs.get(id) else { continue };
+        let open = expanded.contains(id);
+        // A package without links has nothing to hide; the engine drops such packages,
+        // but one shown for a moment must not vanish under an empty search.
+        if p.links.is_empty() {
+            rows.push(RowRef::Package(*id));
+            continue;
+        }
+        if !open {
+            if p.links.iter().any(|l| visible(*l)) {
+                rows.push(RowRef::Package(*id));
+            }
+            continue;
+        }
+        let at = rows.len();
+        rows.extend(
+            p.links
+                .iter()
+                .copied()
+                .filter(|l| visible(*l))
+                .map(RowRef::Link),
+        );
+        if rows.len() > at {
+            rows.insert(at, RowRef::Package(*id));
+        }
+    }
+    rows
+}
+
+/// What a package row shows for its links taken together.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackageStatus {
+    Extracting {
+        percent: u8,
+    },
+    ExtractFailed {
+        reason: String,
+    },
+    NeedsPassword,
+    Downloading,
+    /// The shortest wait among its links.
+    Waiting {
+        seconds_left: u32,
+    },
+    NeedsInput,
+    Checking,
+    Queued,
+    /// Every enabled link is finished.
+    Finished,
+    /// Finished, and its archives are unpacked.
+    Extracted,
+    Failed,
+    Stopped,
+    Skipped,
+    Offline,
+    /// No link of it is enabled.
+    Disabled,
+}
+
+/// A package's figures, summed from its links.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rollup {
+    /// The sum of the sizes; `None` while any link's size is unknown.
+    pub size: Option<u64>,
+    pub loaded: u64,
+    pub speed: u64,
+    /// The longest remaining time of its links; `None` when none has one.
+    pub eta: Option<u64>,
+    /// Loaded of size; `None` while the size is unknown.
+    pub percent: Option<u8>,
+    pub connections: u32,
+    /// Each host once, in the order the links name them.
+    pub hosts: Vec<String>,
+    pub status: PackageStatus,
+}
+
+/// Sums `links` (the package's links) into what the package row shows.
+pub fn package_rollup(p: &PackageInfo, links: &[&LinkInfo]) -> Rollup {
+    let size = links.iter().map(|l| l.size).sum::<Option<u64>>();
+    let loaded = links.iter().map(|l| l.bytes_loaded).sum();
+    let mut hosts: Vec<String> = Vec::new();
+    for link in links {
+        if !hosts.contains(&link.host) {
+            hosts.push(link.host.clone());
+        }
+    }
+    Rollup {
+        size,
+        loaded,
+        speed: links.iter().map(|l| l.speed_bps).sum(),
+        eta: links.iter().filter_map(|l| l.eta_secs).max(),
+        percent: super::format::percent(loaded, size),
+        connections: links.iter().map(|l| u32::from(l.connections)).sum(),
+        hosts,
+        status: package_status(p, links),
+    }
+}
+
+/// Extraction first (it is what happens to a finished package), then the most active
+/// state among the enabled links, then how they ended.
+fn package_status(p: &PackageInfo, links: &[&LinkInfo]) -> PackageStatus {
+    match &p.extract_state {
+        ExtractState::Extracting { percent } => {
+            return PackageStatus::Extracting { percent: *percent }
+        }
+        ExtractState::NeedsPassword { .. } => return PackageStatus::NeedsPassword,
+        ExtractState::Failed { reason } => {
+            return PackageStatus::ExtractFailed {
+                reason: reason.clone(),
+            }
+        }
+        ExtractState::Idle | ExtractState::Done => {}
+    }
+    let enabled: Vec<&LinkState> = links
+        .iter()
+        .filter(|l| l.enabled)
+        .map(|l| &l.state)
+        .collect();
+    if enabled.is_empty() {
+        return PackageStatus::Disabled;
+    }
+    let any = |f: fn(&LinkState) -> bool| enabled.iter().any(|s| f(s));
+    if any(|s| *s == LinkState::Downloading) {
+        return PackageStatus::Downloading;
+    }
+    let shortest_wait = enabled
+        .iter()
+        .filter_map(|s| match s {
+            LinkState::Waiting { seconds_left } => Some(*seconds_left),
+            _ => None,
+        })
+        .min();
+    if let Some(seconds_left) = shortest_wait {
+        return PackageStatus::Waiting { seconds_left };
+    }
+    if any(|s| matches!(s, LinkState::NeedsInput { .. })) {
+        return PackageStatus::NeedsInput;
+    }
+    if any(|s| *s == LinkState::Checking) {
+        return PackageStatus::Checking;
+    }
+    if enabled.iter().all(|s| **s == LinkState::Finished) {
+        return if p.extract_state == ExtractState::Done {
+            PackageStatus::Extracted
+        } else {
+            PackageStatus::Finished
+        };
+    }
+    if any(|s| *s == LinkState::Queued) {
+        return PackageStatus::Queued;
+    }
+    if any(|s| matches!(s, LinkState::Failed { .. })) {
+        return PackageStatus::Failed;
+    }
+    if any(|s| *s == LinkState::Stopped) {
+        return PackageStatus::Stopped;
+    }
+    if any(|s| matches!(s, LinkState::Skipped { .. })) {
+        return PackageStatus::Skipped;
+    }
+    PackageStatus::Offline
+}
+
+/// Whether the search text `needle` finds `link`: case-insensitive, in the link's name,
+/// host, URL or comment, or in its package's name or comment (a package that matches
+/// shows all its links). An empty or blank needle finds everything.
+pub fn matches_search(link: &LinkInfo, pkg: &PackageInfo, needle: &str) -> bool {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return true;
+    }
+    let needle = needle.to_lowercase();
+    [
+        &link.name,
+        &link.host,
+        &link.url,
+        &link.comment,
+        &pkg.name,
+        &pkg.comment,
+    ]
+    .iter()
+    .any(|field| field.to_lowercase().contains(&needle))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::{Availability, ListKind, Priority};
+
+    pub fn link(id: u64, package: u64) -> LinkInfo {
+        LinkInfo {
+            id: LinkId(id),
+            package_id: PackageId(package),
+            url: format!("https://host{id}.example/file{id}.bin"),
+            name: format!("file{id}.bin"),
+            host: format!("host{id}.example"),
+            size: Some(100),
+            state: LinkState::Queued,
+            availability: Availability::Online,
+            enabled: true,
+            priority: Priority::Default,
+            resumable: None,
+            checksum: None,
+            bytes_loaded: 0,
+            speed_bps: 0,
+            eta_secs: None,
+            connections: 0,
+            added_at: id as i64,
+            finished_at: None,
+            comment: String::new(),
+            pending_intake: None,
+        }
+    }
+
+    pub fn package(id: u64, links: &[u64]) -> PackageInfo {
+        PackageInfo {
+            id: PackageId(id),
+            list: ListKind::Downloads,
+            name: format!("package {id}"),
+            save_to: format!("C:/dl/{id}"),
+            comment: String::new(),
+            priority: Priority::Default,
+            archive_password: None,
+            auto_extract: true,
+            extract_state: ExtractState::Idle,
+            links: links.iter().map(|l| LinkId(*l)).collect(),
+            added_at: id as i64,
+            finish_announced: false,
+            extracted: Vec::new(),
+        }
+    }
+
+    fn p(id: u64) -> RowRef {
+        RowRef::Package(PackageId(id))
+    }
+
+    fn l(id: u64) -> RowRef {
+        RowRef::Link(LinkId(id))
+    }
+
+    #[test]
+    fn flatten_hides_collapsed_and_filtered() {
+        let pkgs: HashMap<PackageId, PackageInfo> = [
+            (PackageId(1), package(1, &[11, 12, 13])),
+            (PackageId(2), package(2, &[21, 22])),
+            (PackageId(3), package(3, &[31])),
+        ]
+        .into_iter()
+        .collect();
+        let order = [PackageId(2), PackageId(1), PackageId(3), PackageId(9)];
+        let all = |_: LinkId| true;
+
+        // Collapsed packages show only themselves; an unknown id is skipped.
+        let none = HashSet::new();
+        assert_eq!(flatten(&order, &pkgs, &none, &all), vec![p(2), p(1), p(3)]);
+
+        // Expanded ones are followed by their links in the package's order.
+        let expanded: HashSet<PackageId> = [PackageId(1)].into_iter().collect();
+        assert_eq!(
+            flatten(&order, &pkgs, &expanded, &all),
+            vec![p(2), p(1), l(11), l(12), l(13), p(3)]
+        );
+
+        // Filtered: hidden links go, and a package with no visible link goes too.
+        let only = |id: LinkId| id == LinkId(12) || id == LinkId(21);
+        assert_eq!(
+            flatten(&order, &pkgs, &expanded, &only),
+            vec![p(2), p(1), l(12)]
+        );
+    }
+
+    #[test]
+    fn rollup_sums_and_picks_status() {
+        let pkg = package(1, &[1, 2, 3]);
+        let mut a = link(1, 1);
+        let mut b = link(2, 1);
+        let mut c = link(3, 1);
+        a.host = "one.example".into();
+        b.host = "two.example".into();
+        c.host = "one.example".into();
+        a.size = Some(1000);
+        b.size = Some(3000);
+        c.size = Some(1000);
+        a.bytes_loaded = 500;
+        b.bytes_loaded = 1500;
+        a.state = LinkState::Downloading;
+        b.state = LinkState::Downloading;
+        a.speed_bps = 10;
+        b.speed_bps = 30;
+        a.eta_secs = Some(50);
+        b.eta_secs = Some(80);
+        a.connections = 2;
+        b.connections = 3;
+        let r = package_rollup(&pkg, &[&a, &b, &c]);
+        assert_eq!(r.size, Some(5000));
+        assert_eq!(r.loaded, 2000);
+        assert_eq!(r.speed, 40);
+        assert_eq!(r.eta, Some(80));
+        assert_eq!(r.percent, Some(40));
+        assert_eq!(r.connections, 5);
+        assert_eq!(
+            r.hosts,
+            vec!["one.example".to_string(), "two.example".to_string()]
+        );
+        assert_eq!(r.status, PackageStatus::Downloading);
+
+        // An unknown size makes the total and the percentage unknown.
+        c.size = None;
+        let r = package_rollup(&pkg, &[&a, &b, &c]);
+        assert_eq!((r.size, r.percent), (None, None));
+
+        // The most active state wins; disabled links do not count.
+        let mut idle = [link(1, 1), link(2, 1), link(3, 1)];
+        idle[0].state = LinkState::Finished;
+        idle[1].state = LinkState::Waiting { seconds_left: 30 };
+        idle[2].state = LinkState::Downloading;
+        idle[2].enabled = false;
+        let refs: Vec<&LinkInfo> = idle.iter().collect();
+        assert_eq!(
+            package_rollup(&pkg, &refs).status,
+            PackageStatus::Waiting { seconds_left: 30 }
+        );
+
+        // All enabled links finished: finished, or extracted once unpacked.
+        idle[1].state = LinkState::Finished;
+        let refs: Vec<&LinkInfo> = idle.iter().collect();
+        assert_eq!(package_rollup(&pkg, &refs).status, PackageStatus::Finished);
+        let mut done = pkg.clone();
+        done.extract_state = ExtractState::Done;
+        assert_eq!(
+            package_rollup(&done, &refs).status,
+            PackageStatus::Extracted
+        );
+
+        // Extraction under way or stuck says so before anything else.
+        let mut busy = pkg.clone();
+        busy.extract_state = ExtractState::Extracting { percent: 40 };
+        assert_eq!(
+            package_rollup(&busy, &refs).status,
+            PackageStatus::Extracting { percent: 40 }
+        );
+        busy.extract_state = ExtractState::NeedsPassword { prompt_id: 3 };
+        assert_eq!(
+            package_rollup(&busy, &refs).status,
+            PackageStatus::NeedsPassword
+        );
+        busy.extract_state = ExtractState::Failed {
+            reason: "CRC".into(),
+        };
+        assert_eq!(
+            package_rollup(&busy, &refs).status,
+            PackageStatus::ExtractFailed {
+                reason: "CRC".into()
+            }
+        );
+
+        // Some finished, one failed: failed. Some still queued: queued.
+        idle[1].state = LinkState::Failed { reason: "x".into() };
+        let refs: Vec<&LinkInfo> = idle.iter().collect();
+        assert_eq!(package_rollup(&pkg, &refs).status, PackageStatus::Failed);
+        idle[1].state = LinkState::Queued;
+        let refs: Vec<&LinkInfo> = idle.iter().collect();
+        assert_eq!(package_rollup(&pkg, &refs).status, PackageStatus::Queued);
+
+        // Nothing enabled.
+        for link in &mut idle {
+            link.enabled = false;
+        }
+        let refs: Vec<&LinkInfo> = idle.iter().collect();
+        assert_eq!(package_rollup(&pkg, &refs).status, PackageStatus::Disabled);
+    }
+
+    #[test]
+    fn search_matches_fields() {
+        let mut pkg = package(1, &[7]);
+        let mut a = link(7, 1);
+        a.name = "Holiday-Photos.rar".into();
+        a.host = "files.example.net".into();
+        a.url = "https://files.example.net/abc/Holiday-Photos.rar?token=QWERTY".into();
+        a.comment = "for grandma".into();
+        assert!(matches_search(&a, &pkg, ""));
+        assert!(matches_search(&a, &pkg, "   "));
+        assert!(matches_search(&a, &pkg, "holiday"));
+        assert!(matches_search(&a, &pkg, "EXAMPLE.NET"));
+        assert!(matches_search(&a, &pkg, "qwerty"));
+        assert!(matches_search(&a, &pkg, "Grandma"));
+        assert!(matches_search(&a, &pkg, " photos "));
+        assert!(!matches_search(&a, &pkg, "ubuntu"));
+        // The package's name or comment finds all its links.
+        pkg.name = "Ubuntu ISO".into();
+        assert!(matches_search(&a, &pkg, "ubuntu"));
+        pkg.comment = "work stuff".into();
+        assert!(matches_search(&a, &pkg, "WORK"));
+        // Non-ASCII case folding.
+        a.name = "Übersicht.pdf".into();
+        assert!(matches_search(&a, &pkg, "übersicht"));
+    }
+}
