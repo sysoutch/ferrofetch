@@ -1,5 +1,5 @@
 //! `ferrofetch-testserver --port 8765 --dir <folder>`: serves a folder with range support,
-//! for manual end-to-end runs.
+//! for manual end-to-end runs; `.html` files are served as web pages.
 
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -20,6 +20,9 @@ fn collect(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// File extensions served as web pages.
+const PAGE_EXTENSIONS: &[&str] = &["html", "htm"];
+
 #[tokio::main]
 async fn main() {
     let mut port = DEFAULT_PORT;
@@ -38,7 +41,16 @@ async fn main() {
     for file in files {
         let Ok(bytes) = std::fs::read(&file) else { continue };
         let rel = file.strip_prefix(&dir).unwrap().to_string_lossy().replace('\\', "/");
-        let url = server.add_file(&rel, bytes, Behaviour::default());
+        // An HTML file is served as a web page (`text/html`), so a link check sees a
+        // page and a page scan can read the links on it.
+        let is_page = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| PAGE_EXTENSIONS.iter().any(|p| e.eq_ignore_ascii_case(p)));
+        let url = match (is_page, String::from_utf8(bytes.clone())) {
+            (true, Ok(html)) => server.add_page(&rel, &html),
+            _ => server.add_file(&rel, bytes, Behaviour::default()),
+        };
         println!("{url}");
     }
     println!("serving {} on port {}", dir.display(), server.port());
