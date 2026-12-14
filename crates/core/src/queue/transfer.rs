@@ -70,7 +70,10 @@ impl ExistsChoice {
 /// How a run ended.
 #[derive(Debug)]
 pub(crate) enum Outcome {
-    Finished,
+    /// `name` is the finished file's name when it differs from the link's (the tool
+    /// chose another container). It travels with the outcome, so the link takes it even
+    /// when a stop or reset lands as the file is finished.
+    Finished { name: Option<String> },
     Failed(TransferError),
     Cancelled,
     Skipped(String),
@@ -175,8 +178,7 @@ async fn attempt(job: &Job) -> Outcome {
         }
         match run_tool_once(job, &target, tool, &mut pause, &mut rate).await {
             ToolRound::Ended(Ok(path)) => {
-                announce_rename(job, &target, &path);
-                return Outcome::Finished;
+                return Outcome::Finished { name: produced_name(&target, &path) };
             }
             ToolRound::Ended(Err(e)) => return failure(job, e),
             ToolRound::Restart => {}
@@ -196,7 +198,7 @@ async fn download(job: &Job, client: &reqwest::Client, request: DownloadRequest)
     )
     .await;
     match result {
-        Ok(_) => Outcome::Finished,
+        Ok(_) => Outcome::Finished { name: None },
         Err(e) => failure(job, e),
     }
 }
@@ -277,14 +279,10 @@ async fn until_unpaused(
 }
 
 /// The tool decides the container, so its file may end in another extension than the
-/// link's name: the link takes the file's name.
-fn announce_rename(job: &Job, target: &Path, path: &Path) {
-    if path.file_name() != target.file_name() {
-        if let Some(name) = path.file_name() {
-            let name = name.to_string_lossy().into_owned();
-            job.send(Internal::Renamed { link: job.link, run: job.run, name });
-        }
-    }
+/// link's name: the name the link must take, if it differs.
+fn produced_name(target: &Path, path: &Path) -> Option<String> {
+    let name = path.file_name()?;
+    (Some(name) != target.file_name()).then(|| name.to_string_lossy().into_owned())
 }
 
 /// How a failed run ends: retried after a wait while the error may pass and retries are
@@ -447,6 +445,13 @@ mod tests {
         assert_eq!(cookie_header(&[]), None);
         let cookies = [("a".to_string(), "1".to_string()), ("b".to_string(), "x y".to_string())];
         assert_eq!(cookie_header(&cookies), Some(("Cookie".into(), "a=1; b=x y".into())));
+    }
+
+    #[test]
+    fn the_produced_name_is_given_only_when_it_differs() {
+        let dir = std::env::temp_dir();
+        assert_eq!(produced_name(&dir.join("Clip.mp4"), &dir.join("Clip.mp4")), None);
+        assert_eq!(produced_name(&dir.join("Clip.mp4"), &dir.join("Clip.m4a")), Some("Clip.m4a".into()));
     }
 
     #[test]

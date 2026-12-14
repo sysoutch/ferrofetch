@@ -31,7 +31,7 @@ use super::transfer::{self, ExistsChoice, Job};
 use super::{Clients, Command, Internal, Model, Msg, Outcome, Persist, Reply};
 use crate::constants::{
     COUNTDOWN_INTERVAL_MS, PROGRESS_INTERVAL_MS, SHUTDOWN_SAVE_RETRIES, SHUTDOWN_SAVE_RETRY_PAUSE_MS,
-    STORE_FLUSH_MS, TOOL_MIN_RATE_BPS, TOOL_WORK_PREFIX,
+    STORE_FLUSH_MS, TOOL_MIN_RATE_BPS,
 };
 use crate::events::{EventBus, Feed};
 use crate::links::strip_url_credentials;
@@ -820,10 +820,14 @@ impl Actor {
             link.speed_bps = 0;
             link.eta_secs = None;
             link.connections = 0;
+            // Whatever the intent: the file is there under that name, and the link must
+            // name it, or it would be finished under a name no file has (a stop) or leave
+            // a file nothing knows of (a reset, which then finds it like any file there).
+            take_produced_name(&mut link.name, &outcome);
             self.touch_link(id);
             match (r.intent, outcome) {
                 (Some(Intent::Discard), _) => {}
-                (_, Outcome::Finished) => self.run_finished(id, r.expected.clone()),
+                (_, Outcome::Finished { .. }) => self.run_finished(id, r.expected.clone()),
                 // The cancel already set the state; a failure while stopping changes nothing.
                 (Some(_), _) => {}
                 (None, Outcome::Failed(e)) => self.settle(id, LinkState::Failed { reason: e.to_string() }),
@@ -1004,7 +1008,7 @@ impl Actor {
     pub(super) fn after_ended(
         &mut self,
         links: &[LinkId],
-        delete: Vec<(LinkId, PathBuf)>,
+        delete: Vec<(LinkId, Doomed)>,
         release: Vec<LinkId>,
         reply: Option<Reply>,
     ) {
@@ -1185,16 +1189,30 @@ pub(super) fn unix_now() -> i64 {
         .map_or(0, |d| d.as_secs() as i64)
 }
 
-/// Deletes each file, and each tool work folder (named `TOOL_WORK_PREFIX<id>`) with
-/// everything in it; one that is not there is fine. Returns the failures.
-fn delete_files(files: Vec<(LinkId, PathBuf)>) -> Vec<(LinkId, String)> {
+/// Something of a link's to delete, said by whoever knows what it is: the name alone
+/// never decides, so a file the user named like a work folder is deleted as a file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Doomed {
+    File(PathBuf),
+    /// A tool work folder, removed with everything in it.
+    ToolWork(PathBuf),
+}
+
+/// The link takes the name the finished file got, if the outcome carries one.
+fn take_produced_name(name: &mut String, outcome: &Outcome) {
+    if let Outcome::Finished { name: Some(produced) } = outcome {
+        name.clone_from(produced);
+    }
+}
+
+/// Deletes each file or work folder; one that is not there is fine. Returns the failures.
+fn delete_files(files: Vec<(LinkId, Doomed)>) -> Vec<(LinkId, String)> {
     files
         .into_iter()
-        .filter_map(|(id, path)| {
-            let removed = if is_tool_work_dir(&path) {
-                std::fs::remove_dir_all(&path)
-            } else {
-                std::fs::remove_file(&path)
+        .filter_map(|(id, doomed)| {
+            let (removed, path) = match &doomed {
+                Doomed::File(path) => (std::fs::remove_file(path), path),
+                Doomed::ToolWork(path) => (std::fs::remove_dir_all(path), path),
             };
             match removed {
                 Ok(()) => None,
@@ -1205,15 +1223,10 @@ fn delete_files(files: Vec<(LinkId, PathBuf)>) -> Vec<(LinkId, String)> {
         .collect()
 }
 
-/// Whether `path` names a tool work folder. Only those are removed with their contents:
-/// a file the list names is never taken for a folder to empty.
-pub(super) fn is_tool_work_dir(path: &std::path::Path) -> bool {
-    path.file_name().is_some_and(|n| n.to_string_lossy().starts_with(TOOL_WORK_PREFIX))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::constants::TOOL_WORK_PREFIX;
 
     #[test]
     fn tool_rate_is_an_equal_share() {
@@ -1231,9 +1244,32 @@ mod tests {
         std::fs::write(work.join("media.mp4.part"), b"x").unwrap();
         let file = dir.path().join("a.bin.part");
         std::fs::write(&file, b"x").unwrap();
+        // A finished file the user named like a work folder is deleted as the file it is.
+        let look_alike = dir.path().join(format!("{TOOL_WORK_PREFIX}9"));
+        std::fs::write(&look_alike, b"x").unwrap();
         let gone = dir.path().join(format!("{TOOL_WORK_PREFIX}8"));
-        let failed = delete_files(vec![(LinkId(7), work.clone()), (LinkId(7), file.clone()), (LinkId(8), gone)]);
+        let failed = delete_files(vec![
+            (LinkId(7), Doomed::ToolWork(work.clone())),
+            (LinkId(7), Doomed::File(file.clone())),
+            (LinkId(9), Doomed::File(look_alike.clone())),
+            (LinkId(8), Doomed::ToolWork(gone)),
+        ]);
         assert!(failed.is_empty(), "{failed:?}");
-        assert!(!work.exists() && !file.exists());
+        assert!(!work.exists() && !file.exists() && !look_alike.exists());
+        // A folder is never taken for a file: deleting one as a file fails and says so.
+        std::fs::create_dir_all(&work).unwrap();
+        assert_eq!(delete_files(vec![(LinkId(7), Doomed::File(work.clone()))]).len(), 1);
+        assert!(work.exists());
+    }
+
+    #[test]
+    fn a_finish_with_a_produced_name_renames_the_link_whatever_else_happened() {
+        let mut name = "Clip.mp4".to_string();
+        take_produced_name(&mut name, &Outcome::Finished { name: None });
+        assert_eq!(name, "Clip.mp4");
+        take_produced_name(&mut name, &Outcome::Cancelled);
+        assert_eq!(name, "Clip.mp4");
+        take_produced_name(&mut name, &Outcome::Finished { name: Some("Clip.m4a".into()) });
+        assert_eq!(name, "Clip.m4a");
     }
 }

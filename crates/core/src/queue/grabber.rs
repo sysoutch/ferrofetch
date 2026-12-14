@@ -588,7 +588,8 @@ impl Actor {
         matches!((paste, package), (Some(paste), Some(package)) if self.grabber.auto_start.contains(&(*paste, package)))
     }
 
-    fn in_downloads(&self, id: LinkId) -> bool {
+    /// Whether `id` is a link of the Downloads list.
+    pub(super) fn in_downloads(&self, id: LinkId) -> bool {
         self.model
             .link(id)
             .and_then(|l| self.model.package(l.package_id))

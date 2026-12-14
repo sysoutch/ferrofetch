@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use ferrofetch_shared::{LinkId, LinkState, ListKind, RemoveMode, RunState, Selection};
 
-use super::actor::{Actor, Intent};
+use super::actor::{Actor, Doomed, Intent};
 use super::Reply;
 use crate::transfer::tool::tool_work_dir;
 use crate::transfer::{part_path_for, state_path_for};
@@ -171,14 +171,14 @@ impl Actor {
                 running.push(id);
             }
             if !foreign.contains(&target) {
-                delete.push((id, part_path_for(&target)));
-                delete.push((id, state_path_for(&target)));
+                delete.push((id, Doomed::File(part_path_for(&target))));
+                delete.push((id, Doomed::File(state_path_for(&target))));
             }
             // The tool's partial files are the link's alone (the folder is named after
             // it): starting from scratch means without them.
-            delete.push((id, tool_work_dir(&target, id)));
+            delete.push((id, Doomed::ToolWork(tool_work_dir(&target, id))));
             if finished {
-                delete.push((id, target));
+                delete.push((id, Doomed::File(target)));
             }
             self.holds.hold_link(id);
             if let Some(link) = self.model.link_mut(id) {
@@ -225,6 +225,7 @@ impl Actor {
         for &id in &ids {
             let Some(target) = self.model.target_of(id) else { continue };
             let finished = self.model.owns_finished_file(id);
+            let downloads = self.in_downloads(id);
             self.close_prompt_of(id);
             self.drop_wait(id);
             self.exists_answer.remove(&id);
@@ -233,15 +234,18 @@ impl Actor {
                 running.push(id);
             }
             // Whatever the mode, the tool's partial files go: nothing else would ever
-            // use or remove them once the link is gone.
-            delete.push((id, tool_work_dir(&target, id)));
+            // use or remove them once the link is gone. Only a link of the Downloads
+            // list ever ran, so a cleared Grabber costs no folder lookups.
+            if downloads {
+                delete.push((id, Doomed::ToolWork(tool_work_dir(&target, id))));
+            }
             if mode == RemoveMode::WithFiles {
                 if !foreign.contains(&target) {
-                    delete.push((id, part_path_for(&target)));
-                    delete.push((id, state_path_for(&target)));
+                    delete.push((id, Doomed::File(part_path_for(&target))));
+                    delete.push((id, Doomed::File(state_path_for(&target))));
                 }
                 if finished {
-                    delete.push((id, target));
+                    delete.push((id, Doomed::File(target)));
                 }
             }
             if let Some(link) = self.model.remove_link(id) {
