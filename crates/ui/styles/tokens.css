@@ -100,12 +100,14 @@
     --c-pressed: #353c4a;
     --c-line: #3a4150;             /* hairlines */
     --c-line-strong: #4b5466;
-    --c-text: #e3e6eb;             /* 12.9:1 on --c-bg */
-    --c-text-muted: #9aa3b2;       /* 6.3:1 on --c-surface */
-    --c-text-disabled: #646d7c;
+    --c-text: #e3e6eb;             /* 13.1:1 on --c-bg */
+    --c-text-muted: #9aa3b2;       /* 5.8:1 on --c-surface */
+    --c-text-disabled: #7d8698;    /* disabled stays readable: 4.0:1 on --c-surface */
     --c-accent: #f0a73a;           /* the mark's amber, toned for a dark ground */
-    --c-accent-ink: #f5b65c;       /* amber used as text: 8.8:1 on --c-bg */
-    --c-on-accent: #1c2027;        /* text on an amber fill: 8.3:1 */
+    --c-accent-ink: #f5b65c;       /* amber used as text: 9.1:1 on --c-bg */
+    --c-on-accent: #1c2027;        /* text on an amber fill: 8.0:1 */
+    --c-accent-hover: #f5b65c;     /* amber fill under the pointer: lighter, dark text stays */
+    --c-accent-active: #e0952a;    /* amber fill while pressed: deeper, dark text stays */
     --c-accent-soft: rgb(240 167 58 / 0.16);   /* pressed toggles, selected segment */
     --c-focus: #8db8ff;            /* focus ring: blue so it shows on amber too */
     --c-ok: #5dc28c;
@@ -132,15 +134,17 @@
     --c-pressed: #dde1e7;
     --c-line: #cdd2da;
     --c-line-strong: #aab1bd;
-    --c-text: #1b2029;             /* 15.4:1 on --c-bg */
-    --c-text-muted: #525c6b;       /* 6.2:1 on --c-surface */
-    --c-text-disabled: #9aa1ad;
+    --c-text: #1b2029;             /* 15.0:1 on --c-bg */
+    --c-text-muted: #525c6b;       /* 5.7:1 on --c-surface */
+    --c-text-disabled: #737b88;    /* disabled stays readable: 3.6:1 on --c-surface */
     --c-accent: #f0a73a;           /* same amber fill in both themes */
     --c-accent-ink: #8a5200;       /* amber used as text: 5.9:1 on --c-bg */
-    --c-on-accent: #1b2029;        /* 8.9:1 on the amber fill */
+    --c-on-accent: #1b2029;        /* 8.0:1 on the amber fill */
+    --c-accent-hover: #f6bd63;     /* lighter under the pointer; dark text stays readable */
+    --c-accent-active: #e0952a;    /* deeper while pressed */
     --c-accent-soft: rgb(240 167 58 / 0.22);
     --c-focus: #1f5fd6;
-    --c-ok: #1d7a46;
+    --c-ok: #18693c;               /* 5.1:1 even on --c-pressed */
     --c-danger: #b3362c;
     --c-info: #2d5f9e;
     --c-warn: #8a5a00;

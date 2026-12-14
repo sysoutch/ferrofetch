@@ -117,9 +117,16 @@ textarea {
     font-weight: var(--font-weight-strong);
 }
 
+/* The text stays dark on every amber state, so the fill lightens and deepens around
+   the rest colour instead of turning into the amber used for text. */
 .button-primary:hover:not(:disabled) {
-    background: var(--c-accent-ink);
-    border-color: var(--c-accent-ink);
+    background: var(--c-accent-hover);
+    border-color: var(--c-accent-hover);
+}
+
+.button-primary:active:not(:disabled) {
+    background: var(--c-accent-active);
+    border-color: var(--c-accent-active);
 }
 
 .button-quiet {

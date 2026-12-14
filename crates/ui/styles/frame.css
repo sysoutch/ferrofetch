@@ -98,8 +98,10 @@
     color: var(--c-accent-ink);
 }
 
+/* Disabled, a toggle does not look pressed: the engine would not act on it. */
 .tool[aria-pressed="true"]:disabled {
-    border-color: var(--c-line);
+    background: transparent;
+    border-color: transparent;
     color: var(--c-text-disabled);
 }
 
@@ -119,7 +121,11 @@
 }
 
 .tool-primary:hover:not(:disabled) {
-    background: var(--c-accent-ink);
+    background: var(--c-accent-hover);
+}
+
+.tool-primary:active:not(:disabled) {
+    background: var(--c-accent-active);
 }
 
 .tool-limit .limit-value {
