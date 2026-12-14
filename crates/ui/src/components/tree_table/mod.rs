@@ -21,8 +21,8 @@ pub use cells::{column_label, priority_label};
 
 use std::collections::{HashMap, HashSet};
 
-use ferrofetch_shared::view::rows::{flatten, matches_search, RowRef};
-use ferrofetch_shared::view::selection::SelectionModel;
+use ferrofetch_shared::view::rows::{flatten, link_matches, matches_search, shown_links, RowRef};
+use ferrofetch_shared::view::selection::{ListAction, SelectionModel};
 use ferrofetch_shared::view::sort::Column;
 use ferrofetch_shared::view::window::visible_window;
 use ferrofetch_shared::{LinkId, ListKind, PackageId, PackageInfo, Selection};
@@ -36,8 +36,8 @@ use wasm_bindgen::JsCast;
 use crate::components::context_menu::{ContextMenu, MenuItem, MenuRequest};
 use crate::components::icon::{Icon, IconName};
 use crate::i18n::{t, Key};
-use crate::state::{debug_counters, stores};
 use crate::state::ui_prefs::{ColumnPref, TablePrefs};
+use crate::state::{debug_counters, stores};
 
 use header::Header;
 use row::Row;
@@ -159,22 +159,17 @@ impl TableState {
         }
     }
 
-    /// What the engine should act on now (read once, for a command): only what is
-    /// shown. A selected package with links the search hides stands for its shown
-    /// links, not for itself.
-    pub fn selection_now(&self) -> Selection {
+    /// What `action` is sent for, read once. Under a search, actions on each link's
+    /// own download take only the shown links of a partly shown package; actions on
+    /// the package as a thing keep the package (`ListAction::scope`, in shared).
+    pub fn selection_for(&self, action: ListAction) -> Selection {
         let table = *self;
         self.selection
-            .with_untracked(|s| s.to_visible_selection(&|p| table.visible_links_of(p)))
+            .with_untracked(|s| s.selection_for(action, &|p| table.visible_links_of(p)))
     }
 
-    /// The selection with packages as packages, whatever the search hides: for what
-    /// only makes sense for a whole package (open its folder, rename, extract, merge).
-    pub fn package_selection_now(&self) -> Selection {
-        self.selection.with_untracked(SelectionModel::to_selection)
-    }
-
-    /// The links of package `id` the search shows, or `None` when it shows them all.
+    /// The links of package `id` the search shows, or `None` when it shows them all
+    /// (`rows::shown_links`, tested in shared).
     fn visible_links_of(&self, id: PackageId) -> Option<Vec<LinkId>> {
         let s = stores();
         let needle = s.prefs.search.get_untracked();
@@ -184,20 +179,14 @@ impl TableState {
         let package = s.lists.packages.with_untracked(|m| m.get(&id).copied())?;
         s.lists.links.with_untracked(|links| {
             package.try_with_untracked(|p| {
-                let shown: Vec<LinkId> = p
-                    .links
-                    .iter()
-                    .copied()
-                    .filter(|l| {
-                        links
-                            .get(l)
-                            .and_then(|signal| {
-                                signal.try_with_untracked(|link| matches_search(link, p, &needle))
-                            })
-                            .unwrap_or(false)
-                    })
-                    .collect();
-                (shown.len() != p.links.len()).then_some(shown)
+                shown_links(p, &needle, &|l| {
+                    links
+                        .get(&l)
+                        .and_then(|signal| {
+                            signal.try_with_untracked(|link| link_matches(link, &needle))
+                        })
+                        .unwrap_or(false)
+                })
             })?
         })
     }

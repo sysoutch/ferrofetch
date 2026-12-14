@@ -7,6 +7,54 @@ use std::collections::{HashMap, HashSet};
 use super::rows::RowRef;
 use crate::{LinkId, PackageId, Selection};
 
+/// What a list action is sent for. Under a search, only actions on each link's own
+/// download are narrowed to the shown links of a partly shown package; actions on the
+/// package as a thing keep the package. The menu, the keys and drag all go through
+/// this, so they agree for the same rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListAction {
+    ForceStart,
+    Stop,
+    Enable,
+    Disable,
+    Retry,
+    Reset,
+    Remove,
+    CopyUrl,
+    Move,
+    Priority,
+    Rename,
+    OpenFolder,
+    ExtractNow,
+    Merge,
+    /// Move to new package: only link rows the user selected themselves.
+    SplitToNewPackage,
+}
+
+/// How an action treats a selected package whose links a search partly hides.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionScope {
+    /// Narrowed to the package's shown links.
+    ShownLinks,
+    /// The package as a whole.
+    Package,
+    /// Only the link rows selected themselves; a package row never turns into links.
+    SelectedLinkRows,
+}
+
+impl ListAction {
+    pub fn scope(self) -> ActionScope {
+        use ListAction::*;
+        match self {
+            ForceStart | Stop | Enable | Disable | Retry | Reset | Remove | CopyUrl => {
+                ActionScope::ShownLinks
+            }
+            Move | Priority | Rename | OpenFolder | ExtractNow | Merge => ActionScope::Package,
+            SplitToNewPackage => ActionScope::SelectedLinkRows,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SelectionModel {
     selected: HashSet<RowRef>,
@@ -204,9 +252,34 @@ impl SelectionModel {
                 Some(shown) => links.extend(shown),
             }
         }
+        // A package's shown links are never among the links selected on their own
+        // (those leave out links of selected packages), so there is nothing to merge.
         links.sort();
-        links.dedup();
         Selection { packages, links }
+    }
+
+    /// What `action` is sent for. `visible_links(p)` is as for `to_visible_selection`.
+    pub fn selection_for(
+        &self,
+        action: ListAction,
+        visible_links: &dyn Fn(PackageId) -> Option<Vec<LinkId>>,
+    ) -> Selection {
+        match action.scope() {
+            ActionScope::ShownLinks => self.to_visible_selection(visible_links),
+            ActionScope::Package => self.to_selection(),
+            ActionScope::SelectedLinkRows => {
+                let whole = self.to_selection();
+                Selection {
+                    packages: Vec::new(),
+                    links: if whole.packages.is_empty() {
+                        whole.links
+                    } else {
+                        // With a package row in the selection it is not a set of links.
+                        Vec::new()
+                    },
+                }
+            }
+        }
     }
 
     /// Where the cursor's row is now; the last known place is tried first, as it
@@ -438,10 +511,28 @@ mod tests {
         );
         // Nothing hidden: the same as `to_selection`.
         assert_eq!(s.to_visible_selection(&|_| None), s.to_selection());
-        // A package whose shown links are also selected one by one lists each once.
-        let both = |p: PackageId| (p == PackageId(1)).then(|| vec![LinkId(11), LinkId(12)]);
-        let sel = s.to_visible_selection(&both);
-        assert_eq!(sel.links, vec![LinkId(11), LinkId(12)]);
+        // A package selected with one of its own shown links lists that link once.
+        s.click(&rows, 0, false, false);
+        s.click(&rows, 1, true, false);
+        assert_eq!(
+            s.to_visible_selection(&visible),
+            Selection {
+                packages: vec![],
+                links: vec![LinkId(11)],
+            }
+        );
+        // A partly shown package selected with links of another package: its shown
+        // links, and the other links as they are.
+        s.click(&rows, 0, false, false);
+        s.click(&rows, 4, true, false);
+        s.click(&rows, 5, true, false);
+        assert_eq!(
+            s.to_visible_selection(&visible),
+            Selection {
+                packages: vec![],
+                links: vec![LinkId(11), LinkId(21), LinkId(22)],
+            }
+        );
         // A link selected on its own whose package is not selected is sent as it is.
         s.click(&rows, 4, false, false);
         assert_eq!(
@@ -457,6 +548,61 @@ mod tests {
             s.to_visible_selection(&|_| Some(vec![])),
             Selection::default()
         );
+    }
+
+    #[test]
+    fn link_actions_narrow_package_actions_do_not() {
+        use ListAction::*;
+        let rows = rows();
+        let mut s = SelectionModel::new();
+        // The package row of package 1, which the search shows only link 11 of.
+        s.click(&rows, 0, false, false);
+        let visible = |p: PackageId| (p == PackageId(1)).then(|| vec![LinkId(11)]);
+        let shown = Selection {
+            packages: vec![],
+            links: vec![LinkId(11)],
+        };
+        let whole = Selection {
+            packages: vec![PackageId(1)],
+            links: vec![],
+        };
+        for action in [
+            ForceStart, Stop, Enable, Disable, Retry, Reset, Remove, CopyUrl,
+        ] {
+            assert_eq!(action.scope(), ActionScope::ShownLinks, "{action:?}");
+            assert_eq!(s.selection_for(action, &visible), shown, "{action:?}");
+        }
+        for action in [Move, Priority, Rename, OpenFolder, ExtractNow, Merge] {
+            assert_eq!(action.scope(), ActionScope::Package, "{action:?}");
+            assert_eq!(s.selection_for(action, &visible), whole, "{action:?}");
+        }
+        // A package row never turns into its links for a new package.
+        assert_eq!(SplitToNewPackage.scope(), ActionScope::SelectedLinkRows);
+        assert_eq!(
+            s.selection_for(SplitToNewPackage, &visible),
+            Selection::default()
+        );
+        // With a package row among them, the selection is not a set of links either.
+        s.click(&rows, 4, true, false);
+        assert_eq!(
+            s.selection_for(SplitToNewPackage, &visible),
+            Selection::default()
+        );
+        // Link rows selected themselves are sent as they are.
+        s.click(&rows, 4, false, false);
+        s.click(&rows, 2, true, false);
+        assert_eq!(
+            s.selection_for(SplitToNewPackage, &visible),
+            Selection {
+                packages: vec![],
+                links: vec![LinkId(12), LinkId(21)],
+            }
+        );
+        s.click(&rows, 0, false, false);
+        // Without a search every action sends the same.
+        for action in [Stop, Move, Remove, Priority] {
+            assert_eq!(s.selection_for(action, &|_| None), s.to_selection());
+        }
     }
 
     #[test]

@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use ferrofetch_shared::view::rows::{matches_search, RowRef};
+use ferrofetch_shared::view::selection::ListAction;
 use ferrofetch_shared::{
     LinkId, LinkInfo, LinkState, ListKind, MoveTarget, PackageId, Priority, RemoveMode, Selection,
 };
@@ -45,7 +46,14 @@ pub fn DownloadsView() -> impl IntoView {
 
     let actions = TableActions {
         menu: Callback::new(move |_| menu_items(table, confirm)),
-        delete: Callback::new(move |_| ask_remove(table, confirm, table.selection_now(), false)),
+        delete: Callback::new(move |_| {
+            ask_remove(
+                table,
+                confirm,
+                table.selection_for(ListAction::Remove),
+                false,
+            )
+        }),
         activate: Callback::new(open_folder_of),
     };
 
@@ -259,11 +267,13 @@ fn reset_or_ask(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>, se
 
 /// The context menu for what is selected now.
 fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> Vec<MenuItem> {
-    // What the actions act on: only what is shown (a search may hide links of a
-    // selected package). Package actions (open folder, rename, extract, merge) take
-    // the packages as they are.
-    let sel = table.selection_now();
-    let whole = table.package_selection_now();
+    // What each entry acts on (`ListAction::scope`): under a search, actions on each
+    // link's download take only the shown links of a partly shown package; actions on
+    // the package as a thing keep it; a new package takes only link rows.
+    let sel = table.selection_for(ListAction::Stop);
+    let whole = table.selection_for(ListAction::Move);
+    let split = table.selection_for(ListAction::SplitToNewPackage);
+    let has_packages_or_links = !whole.packages.is_empty() || !whole.links.is_empty();
     let links = links_in(&sel);
     let has_items = !sel.packages.is_empty() || !sel.links.is_empty();
     let single: Option<RowRef> = match (whole.packages.as_slice(), whole.links.as_slice()) {
@@ -299,7 +309,7 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
         }};
     }
     let mover = |to: MoveTarget| {
-        let sel = sel.clone();
+        let sel = whole.clone();
         move || perform(backend::move_items(sel.clone(), to.clone()))
     };
 
@@ -308,14 +318,14 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
     {
         let lists = stores().lists;
         lists.packages.with_untracked(|m| {
-            for id in &sel.packages {
+            for id in &whole.packages {
                 if let Some(p) = m.get(id).and_then(|p| p.try_with_untracked(|p| p.priority)) {
                     priorities.insert(p);
                 }
             }
         });
         lists.links.with_untracked(|m| {
-            for id in &sel.links {
+            for id in &whole.links {
                 if let Some(p) = m.get(id).and_then(|l| l.try_with_untracked(|l| l.priority)) {
                     priorities.insert(p);
                 }
@@ -325,7 +335,7 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
     let priority_items: Vec<MenuItem> = PRIORITIES
         .into_iter()
         .map(|p| {
-            let sel = sel.clone();
+            let sel = whole.clone();
             MenuItem::Radio {
                 label: priority_label(p),
                 checked: priorities.len() == 1 && priorities.contains(&p),
@@ -352,8 +362,8 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
     let (any_disabled, remove_disabled) = remove_links(disabled);
 
     let urls: Vec<String> = links.iter().map(|l| l.url.clone()).collect();
-    let loose_links: Vec<LinkId> = sel.links.clone();
-    let split_ok = !sel.links.is_empty() && sel.packages.is_empty();
+    let loose_links: Vec<LinkId> = split.links.clone();
+    let split_ok = !split.links.is_empty();
     let merge_ok = whole.packages.len() >= 2 && whole.links.is_empty();
     let merge_sel = whole.clone();
     let merge_target = first_in_order(&whole.packages);
@@ -379,14 +389,30 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
         }),
         MenuItem::Submenu {
             label: Key::MenuPriority,
-            enabled: has_items,
+            enabled: has_packages_or_links,
             items: priority_items,
         },
         MenuItem::Separator,
-        MenuItem::action(Key::MenuMoveTop, has_items, mover(MoveTarget::Top)),
-        MenuItem::action(Key::MenuMoveUp, has_items, mover(MoveTarget::Up)),
-        MenuItem::action(Key::MenuMoveDown, has_items, mover(MoveTarget::Down)),
-        MenuItem::action(Key::MenuMoveBottom, has_items, mover(MoveTarget::Bottom)),
+        MenuItem::action(
+            Key::MenuMoveTop,
+            has_packages_or_links,
+            mover(MoveTarget::Top),
+        ),
+        MenuItem::action(
+            Key::MenuMoveUp,
+            has_packages_or_links,
+            mover(MoveTarget::Up),
+        ),
+        MenuItem::action(
+            Key::MenuMoveDown,
+            has_packages_or_links,
+            mover(MoveTarget::Down),
+        ),
+        MenuItem::action(
+            Key::MenuMoveBottom,
+            has_packages_or_links,
+            mover(MoveTarget::Bottom),
+        ),
         MenuItem::Separator,
         MenuItem::action(Key::MenuOpenFile, can_open_file, move || {
             if let Some(link) = &single_link {
