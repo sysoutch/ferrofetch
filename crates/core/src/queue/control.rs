@@ -2,6 +2,7 @@
 //! stop, reset, retry or remove links, with the slot and file bookkeeping each needs.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use ferrofetch_shared::{LinkId, LinkState, ListKind, RemoveMode, RunState, Selection};
 
@@ -117,15 +118,26 @@ impl Actor {
         self.schedule();
     }
 
+    /// The targets among those of `ids` where a link outside `ids` is running or holds
+    /// a partial download. Two links can name the same file (same folder, same name);
+    /// they never run together, so the `.part` there is the other link's, and acting
+    /// on `ids` must not delete it. Known from the model alone: a `.part` records no
+    /// owner, and its state file's URL is the resolved one, not the link's.
+    pub(super) fn foreign_partials(&self, ids: &[LinkId]) -> HashSet<PathBuf> {
+        let acted_on: HashSet<LinkId> = ids.iter().copied().collect();
+        self.model.partial_targets(&acted_on, |id| self.running.contains_key(&id))
+    }
+
     /// Back to `Queued` from scratch: the transfer is cancelled and `.part`, its state and
     /// (for a finished link) the file are deleted before the link may run again.
     pub(super) fn reset(&mut self, sel: Selection, reply: Reply) {
         let ids = self.model.expand(&sel);
+        let foreign = self.foreign_partials(&ids);
         let mut running = Vec::new();
         let mut delete = Vec::new();
         for &id in &ids {
             let Some(target) = self.model.target_of(id) else { continue };
-            let finished = self.model.link(id).is_some_and(|l| l.state == LinkState::Finished);
+            let finished = self.model.owns_finished_file(id);
             self.close_prompt_of(id);
             self.drop_wait(id);
             self.exists_answer.remove(&id);
@@ -134,8 +146,10 @@ impl Actor {
             if self.cancel_run(id, Intent::Discard) {
                 running.push(id);
             }
-            delete.push((id, part_path_for(&target)));
-            delete.push((id, state_path_for(&target)));
+            if !foreign.contains(&target) {
+                delete.push((id, part_path_for(&target)));
+                delete.push((id, state_path_for(&target)));
+            }
             if finished {
                 delete.push((id, target));
             }
@@ -173,12 +187,16 @@ impl Actor {
     /// are deleted. A package left without links goes too. Answers when all that is done.
     pub(super) fn remove(&mut self, sel: Selection, mode: RemoveMode, reply: Reply) {
         let ids = self.model.expand(&sel);
+        let foreign = match mode {
+            RemoveMode::WithFiles => self.foreign_partials(&ids),
+            _ => HashSet::new(),
+        };
         let mut running = Vec::new();
         let mut delete = Vec::new();
         let mut touched = HashSet::new();
         for &id in &ids {
             let Some(target) = self.model.target_of(id) else { continue };
-            let finished = self.model.link(id).is_some_and(|l| l.state == LinkState::Finished);
+            let finished = self.model.owns_finished_file(id);
             self.close_prompt_of(id);
             self.drop_wait(id);
             self.exists_answer.remove(&id);
@@ -187,8 +205,10 @@ impl Actor {
                 running.push(id);
             }
             if mode == RemoveMode::WithFiles {
-                delete.push((id, part_path_for(&target)));
-                delete.push((id, state_path_for(&target)));
+                if !foreign.contains(&target) {
+                    delete.push((id, part_path_for(&target)));
+                    delete.push((id, state_path_for(&target)));
+                }
                 if finished {
                     delete.push((id, target));
                 }

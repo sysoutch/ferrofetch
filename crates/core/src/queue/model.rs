@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use ferrofetch_shared::{LinkId, LinkInfo, ListKind, PackageId, PackageInfo, Selection};
+use ferrofetch_shared::{LinkId, LinkInfo, LinkState, ListKind, PackageId, PackageInfo, Selection};
 
 pub(crate) struct Model {
     grabber: Vec<PackageId>,
@@ -169,6 +169,28 @@ impl Model {
         let link = self.links.get(&id)?;
         let package = self.packages.get(&link.package_id)?;
         Some(Path::new(&package.save_to).join(&link.name))
+    }
+
+    /// Whether the file at the link's target is the link's own download: the link is
+    /// `Finished`, or it carries a `finished_at`. A link keeps that time when its
+    /// finished file fails a checksum afterwards (the checked file stays under its final
+    /// name) and through the retry that follows, until the file is replaced by a new
+    /// download or deleted by a reset. Saved with the link, so it holds across a
+    /// restart. Any other file at the target is the user's or another link's.
+    pub fn owns_finished_file(&self, id: LinkId) -> bool {
+        self.links.get(&id).is_some_and(|l| l.state == LinkState::Finished || l.finished_at.is_some())
+    }
+
+    /// The files other links may have a partial download at: the target of every link
+    /// but `except` that is running (`running`) or holds progress without being
+    /// finished. Cheap for big lists: a path is only built for those few links.
+    pub fn partial_targets(&self, except: &HashSet<LinkId>, running: impl Fn(LinkId) -> bool) -> HashSet<PathBuf> {
+        self.links
+            .values()
+            .filter(|l| !except.contains(&l.id))
+            .filter(|l| running(l.id) || (l.bytes_loaded > 0 && l.state != LinkState::Finished))
+            .filter_map(|l| self.target_of(l.id))
+            .collect()
     }
 
     /// Both lists in display order, Grabber first, as the snapshot carries them.

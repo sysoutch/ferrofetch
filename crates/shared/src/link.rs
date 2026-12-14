@@ -93,7 +93,9 @@ pub struct LinkInfo {
     pub connections: u8,
     /// Unix seconds.
     pub added_at: i64,
-    /// Unix seconds.
+    /// Unix seconds: when the link's file was completed. Kept when that file later fails
+    /// a checksum (the link is then `Failed`, the file still its own) until a new
+    /// download replaces the file or a reset deletes it.
     pub finished_at: Option<i64>,
     pub comment: String,
     /// Engine bookkeeping: this link has not finished its first check and placement;

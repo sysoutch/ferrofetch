@@ -4,7 +4,7 @@
 //! a waiting or asking link holds no download slot.
 
 use std::panic::AssertUnwindSafe;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -183,13 +183,10 @@ async fn settle_existing(job: &Job) -> Result<PathBuf, Outcome> {
     match job.exists {
         ExistsChoice::Ask => Err(Outcome::AskExists(target)),
         ExistsChoice::Skip => Err(Outcome::Skipped(SKIPPED_EXISTS_REASON.to_string())),
-        ExistsChoice::Overwrite => {
-            let doomed = target.clone();
-            blocking(move || std::fs::remove_file(&doomed))
-                .await?
-                .map_err(|e| Outcome::Failed(TransferError::Disk(describe(&target, e))))?;
-            Ok(target)
-        }
+        // Nothing is deleted here: the old file stays until the new one is complete and
+        // verified, and the finishing rename of the `.part` replaces it. A download that
+        // fails or is stopped therefore leaves the old file as it was.
+        ExistsChoice::Overwrite => Ok(target),
         ExistsChoice::Rename => {
             let free = blocking(move || next_free_name(&target)).await?;
             let name = free.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -275,10 +272,6 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|e| Outcome::Failed(TransferError::Disk(e.to_string())))
-}
-
-fn describe(path: &Path, e: std::io::Error) -> String {
-    format!("cannot replace {}: {e}", path.display())
 }
 
 #[cfg(test)]

@@ -11,7 +11,7 @@ use std::path::Path;
 
 use ferrofetch_shared::{Checksum, LinkId, LinkState};
 
-use super::actor::Actor;
+use super::actor::{unix_now, Actor};
 use super::Internal;
 use crate::constants::MAX_CHECKSUM_FILE_BYTES;
 use crate::error::TransferError;
@@ -141,7 +141,8 @@ impl Actor {
     }
 
     /// A link's own file: finished on a match, failed otherwise. A sibling of a checksum
-    /// file: failed on a mismatch (its file stays on disk), and the checksum file's link
+    /// file: failed on a mismatch (its file stays on disk; it keeps its `finished_at`,
+    /// which marks the file as the link's own), and the checksum file's link
     /// finishes once the last of its siblings has reported.
     pub(super) fn on_verified(&mut self, id: LinkId, token: u64, outcome: VerifyOutcome) {
         if self.verifications.finishing.get(&id) == Some(&token) {
@@ -149,7 +150,15 @@ impl Actor {
             if self.model.link(id).is_some_and(|l| l.state == LinkState::Downloading) {
                 match failure(outcome) {
                     None => self.link_finished(id),
-                    Some(reason) => self.settle(id, LinkState::Failed { reason }),
+                    Some(reason) => {
+                        // The run ended with the file under its final name: it is this
+                        // link's own (see `Model::owns_finished_file`), so a retry
+                        // replaces it and a reset deletes it.
+                        if let Some(link) = self.model.link_mut(id) {
+                            link.finished_at = Some(unix_now());
+                        }
+                        self.settle(id, LinkState::Failed { reason })
+                    }
                 }
             }
         } else if self.verifications.siblings.get(&id).is_some_and(|(_, t)| *t == token) {

@@ -122,7 +122,9 @@ pub(crate) struct Actor {
     pub(super) waiting: HashMap<LinkId, Waiting>,
     /// Attempt number the next run of a link continues with, after a retry wait.
     pub(super) retry_attempt: HashMap<LinkId, u32>,
-    /// A "file exists" answer waiting for the link's next run.
+    /// The user's answer to a "file exists" question. Like `host_answer` it belongs to
+    /// the link, not to one run: it holds until the link is finished, failed or skipped
+    /// (`settle`), stopped by hand, reset, removed or moved to another place.
     pub(super) exists_answer: HashMap<LinkId, ExistsChoice>,
     /// The user's answer to a host plugin's question. It belongs to the link, not to one
     /// run: every resolve gets it until the link is finished, failed or skipped (`settle`),
@@ -680,10 +682,7 @@ impl Actor {
         let Some(target) = self.model.target_of(id) else { return };
         let Some(link) = self.model.link(id) else { return };
         let (url, host, expected) = (link.url.clone(), link.host.clone(), link.checksum.clone());
-        let exists = self
-            .exists_answer
-            .remove(&id)
-            .unwrap_or_else(|| ExistsChoice::from_policy(self.settings.general.file_exists));
+        let exists = self.exists_choice(id);
         let attempt = self.retry_attempt.remove(&id).unwrap_or(0);
         // Kept, not taken: every resolve of the link gets it (see `host_answer`).
         let answer = self.host_answer.get(&id).cloned();
@@ -736,6 +735,21 @@ impl Actor {
         if !forced || self.run_state != RunState::Stopped {
             self.started_any = true;
         }
+    }
+
+    /// What a run of `id` does when its file is already there. A file that is the
+    /// link's own (it finished, then failed its checksum) is replaced without a
+    /// question; otherwise the user's answer for this link, or the policy. The answer is
+    /// kept, not taken: a retry wait or a global stop must not make the user answer
+    /// twice now that the old file stays in place until the new one is complete.
+    fn exists_choice(&self, id: LinkId) -> ExistsChoice {
+        if self.model.owns_finished_file(id) {
+            return ExistsChoice::Overwrite;
+        }
+        self.exists_answer
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| ExistsChoice::from_policy(self.settings.general.file_exists))
     }
 
     /// Whether a running transfer writes to the file `id` would write to.
@@ -823,6 +837,7 @@ impl Actor {
         let done = finished || matches!(state, LinkState::Skipped { .. });
         // Every state that comes through here is an end state.
         self.host_answer.remove(&id);
+        self.exists_answer.remove(&id);
         self.set_state(id, state);
         let Some((package, enabled)) = self.model.link(id).map(|l| (l.package_id, l.enabled)) else {
             return;

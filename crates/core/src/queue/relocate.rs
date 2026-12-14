@@ -3,7 +3,8 @@
 //!
 //! Two phases. First the links are held and their transfers stopped; once those have
 //! ended, the engine decides from the links' states which files are theirs (a finished
-//! file only for a `Finished` link; a `.part` and its state for any link) and a file job
+//! file only for a link that finished it; a `.part` and its state unless another link
+//! is downloading to that file) and a file job
 //! moves them off the runtime. If any file cannot move, the change is not applied,
 //! moved files go back, and the user is told what and why.
 
@@ -94,6 +95,7 @@ impl Actor {
     /// The transfers have ended: decide which files are the links' own and move them.
     pub(super) fn on_ready_to_move(&mut self, job: u64) {
         let Some(pending) = self.moves.get(&job) else { return };
+        let foreign = self.foreign_partials(&pending.links);
         let moves: Vec<FileMove> = pending
             .plan
             .iter()
@@ -102,7 +104,9 @@ impl Actor {
                 to: r.to.clone(),
                 // Any other file at the target is the user's (that is why the "file
                 // exists" check fired), so it stays where it is.
-                finished: self.model.link(r.link).is_some_and(|l| l.state == LinkState::Finished),
+                finished: self.model.owns_finished_file(r.link),
+                // A partial file another link is downloading there stays with that link.
+                partial: !foreign.contains(&r.from),
             })
             .collect();
         let cancel = self.file_cancel.clone();
@@ -147,6 +151,8 @@ struct FileMove {
     to: PathBuf,
     /// The link finished, so the file at `from` is its own.
     finished: bool,
+    /// A `.part` (and its state) at `from` is the link's own.
+    partial: bool,
 }
 
 /// How a file reached its new place.
@@ -165,8 +171,8 @@ fn move_all(moves: &[FileMove], cancel: &AtomicBool) -> MoveResult {
     move_all_with(moves, cancel, &move_file)
 }
 
-/// Moves the files that exist: the finished file of a finished link, and any `.part`
-/// with its `.part.state`. Nothing is overwritten.
+/// Moves the files that exist: the finished file of a finished link, and the link's own
+/// `.part` with its `.part.state`. Nothing is overwritten.
 ///
 /// Copies across volumes keep their originals until every file of the change is in
 /// place, so undoing a cancelled or failed move only deletes copies (fast) and never
@@ -182,7 +188,7 @@ fn move_all_with(moves: &[FileMove], cancel: &AtomicBool, mover: Mover<'_>) -> M
             (part_path_for(&m.from), part_path_for(&m.to)),
             (state_path_for(&m.from), state_path_for(&m.to)),
         ] {
-            if from.exists() {
+            if m.partial && from.exists() {
                 files.push((from, to));
             }
         }
@@ -320,7 +326,7 @@ mod tests {
     use super::*;
 
     fn plan(from: &Path, to: &Path, finished: bool) -> Vec<FileMove> {
-        vec![FileMove { from: from.to_path_buf(), to: to.to_path_buf(), finished }]
+        vec![FileMove { from: from.to_path_buf(), to: to.to_path_buf(), finished, partial: true }]
     }
 
     #[test]
