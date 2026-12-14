@@ -741,7 +741,9 @@ dependencies = [
  "tokio",
  "tokio-util",
  "unrar",
+ "unrar_sys",
  "url",
+ "windows-sys 0.61.2",
  "xz2",
  "zip",
 ]

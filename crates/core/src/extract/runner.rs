@@ -240,6 +240,13 @@ impl Runner {
         Ok(())
     }
 
+    /// The temporary file of the current entry is not wanted after all: it is deleted.
+    pub fn discard(&mut self) {
+        if let Some(temp) = self.temp.take() {
+            let _ = std::fs::remove_file(temp);
+        }
+    }
+
     /// Sends the whole percent done when it changed.
     fn report(&mut self) {
         let done = match &self.source {

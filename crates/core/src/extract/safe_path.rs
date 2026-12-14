@@ -131,6 +131,39 @@ pub(super) fn is_link_at(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| is_link(&m))
 }
 
+/// Whether `path` is an ordinary file with one name: not a link, junction or other
+/// reparse point, and not hard-linked to another name. A library that writes a file
+/// itself is checked with this afterwards.
+pub(super) fn plain_file(path: &Path) -> io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if is_link(&meta) || !meta.is_file() {
+        return Ok(false);
+    }
+    Ok(link_count(path)? == 1)
+}
+
+/// How many names (hard links) the file at `path` has.
+#[cfg(windows)]
+fn link_count(path: &Path) -> io::Result<u32> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let file = std::fs::File::open(path)?;
+    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is a valid value of plain integers.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the duration of the call and `info` is writable.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.nNumberOfLinks)
+}
+
+#[cfg(unix)]
+fn link_count(path: &Path) -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(u32::try_from(std::fs::symlink_metadata(path)?.nlink()).unwrap_or(u32::MAX))
+}
+
 /// A symlink, or on Windows any reparse point (junctions and mount points are not
 /// reported as symlinks).
 fn is_link(meta: &std::fs::Metadata) -> bool {
@@ -170,6 +203,35 @@ mod tests {
         assert!(is_reserved_device("lpt\u{b3}.txt"));
         assert!(!is_reserved_device("COM\u{b9}x"));
         assert!(!is_reserved_device("\u{b9}"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plain_file_refuses_links_junctions_and_hard_links() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("file.bin");
+        std::fs::write(&file, b"data").unwrap();
+        assert!(plain_file(&file).unwrap(), "an ordinary file");
+
+        let hard = tmp.path().join("hard.bin");
+        std::fs::hard_link(&file, &hard).unwrap();
+        assert!(!plain_file(&hard).unwrap(), "a second name of the same file");
+        assert!(!plain_file(&file).unwrap(), "the first name of a hard-linked file");
+
+        let dir = tmp.path().join("dir");
+        std::fs::create_dir(&dir).unwrap();
+        let junction = tmp.path().join("junction");
+        let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&junction).arg(&dir).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(!plain_file(&junction).unwrap(), "a junction");
+
+        // Symlinks need Developer Mode or elevation on Windows; without either the case
+        // cannot be built here and is left out.
+        let link = tmp.path().join("link.bin");
+        match std::os::windows::fs::symlink_file(&file, &link) {
+            Ok(()) => assert!(!plain_file(&link).unwrap(), "a symlink"),
+            Err(e) => eprintln!("symlink case skipped: {e}"),
+        }
     }
 
     #[test]

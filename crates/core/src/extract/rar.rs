@@ -4,6 +4,12 @@
 //! The library writes each entry itself; it is pointed at the runner's temporary file,
 //! so the rename-when-complete rule holds here too. It cannot be interrupted inside an
 //! entry, so a cancel takes effect when the current entry ends.
+//!
+//! In that mode UnRAR does no link or path checks of its own, so no entry may create
+//! anything but a plain file holding its own data: redirections (symlinks, junctions,
+//! hard links, file copies) are found by a listing pass first (`rar_redirects.rs`) and
+//! refused, link attributes are refused too, and every written file is checked after
+//! the library has written it (no link, no reparse point, one name only).
 
 use std::path::Path;
 
@@ -11,7 +17,9 @@ use unrar::error::{Code, UnrarError, When};
 use unrar::Archive;
 
 use super::passwords::Probe;
+use super::rar_redirects::redirections;
 use super::runner::{Runner, Target};
+use super::safe_path::plain_file;
 use super::{ArchiveSet, ExtractError};
 
 /// `FILE_ATTRIBUTE_REPARSE_POINT`: a link stored by a Windows RAR.
@@ -89,6 +97,8 @@ pub(super) fn unpack(set: &ArchiveSet, password: Option<&str>, out: &mut Runner)
         }
     }
     out.set_total(total);
+    let listed = redirections(&set.first, password)?;
+    let mut index = 0usize;
     let mut cursor = archive(&set.first, password)
         .open_for_processing()
         .map_err(|e| map_error(&e, false, with_password))?;
@@ -101,6 +111,17 @@ pub(super) fn unpack(set: &ArchiveSet, password: Option<&str>, out: &mut Runner)
         let name = entry.filename.to_string_lossy().into_owned();
         let (size, encrypted) = (entry.unpacked_size, entry.is_encrypted());
         let skip = |e: UnrarError| map_error(&e, encrypted, with_password);
+        // The listing pass must describe this very entry, or its verdict is worthless.
+        let Some(seen) = listed.get(index).filter(|l| l.name == name) else {
+            return Err(ExtractError::Corrupt("the archive lists different entries when read again".into()));
+        };
+        index += 1;
+        if seen.redirect {
+            out.refuse(&name);
+            cursor = header.skip().map_err(skip)?;
+            out.advance(size);
+            continue;
+        }
         if entry.is_directory() {
             out.dir(&name)?;
             cursor = header.skip().map_err(skip)?;
@@ -119,7 +140,14 @@ pub(super) fn unpack(set: &ArchiveSet, password: Option<&str>, out: &mut Runner)
                 drop(file);
                 let next = header.extract_to(&temp).map_err(skip)?;
                 out.check_cancel()?;
-                out.complete(&path)?;
+                // Whatever the headers said: a link or a second name of another file
+                // is not this entry's own data.
+                if plain_file(&temp).unwrap_or(false) {
+                    out.complete(&path)?;
+                } else {
+                    out.discard();
+                    out.refuse(&name);
+                }
                 next
             }
             Target::Skip => header.skip().map_err(skip)?,
@@ -135,7 +163,7 @@ fn is_link(attributes: u32) -> bool {
 /// The library's error as ours. `encrypted`: the entry being read is encrypted;
 /// `with_password`: a password was given (so a damaged-data error most likely means a
 /// wrong one).
-fn map_error(e: &UnrarError, encrypted: bool, with_password: bool) -> ExtractError {
+pub(super) fn map_error(e: &UnrarError, encrypted: bool, with_password: bool) -> ExtractError {
     match e.code {
         Code::MissingPassword => ExtractError::NeedsPassword,
         Code::BadPassword if with_password => ExtractError::WrongPassword,

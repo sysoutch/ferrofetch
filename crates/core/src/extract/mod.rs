@@ -12,6 +12,7 @@ mod detect;
 pub mod fault;
 mod passwords;
 mod rar;
+mod rar_redirects;
 mod runner;
 mod safe_path;
 mod sevenz;
