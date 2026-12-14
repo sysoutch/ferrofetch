@@ -29,21 +29,6 @@ pub trait Backend {
     fn on_resync(&self, f: Box<dyn Fn()>) {
         let _ = f;
     }
-
-    /// Registers a handler for files dropped on the window, by their paths. Only the
-    /// real shell delivers drops this way (its web view takes file drops before the
-    /// page sees them); in a browser the page's own drop event carries the files, and
-    /// the default never calls `f`.
-    fn on_file_drop(&self, f: Box<dyn Fn(Vec<String>)>) {
-        let _ = f;
-    }
-
-    /// Registers a handler told when files are dragged over the window (`true`) and
-    /// when they leave or are dropped (`false`), for the drop hint. Like
-    /// `on_file_drop`, only the real shell calls it.
-    fn on_file_hover(&self, f: Box<dyn Fn(bool)>) {
-        let _ = f;
-    }
 }
 
 thread_local! {

@@ -17,16 +17,6 @@ const TAURI_GLOBAL: &str = "__TAURI__";
 const EVENT_PAYLOAD: &str = "payload";
 /// Field of an engine event's JSON that names its kind (serde's adjacent tag).
 const EVENT_KIND: &str = "type";
-/// What the web view sends when files are dropped on the window (Tauri 2's
-/// `DRAG_DROP_EVENT`): `{ paths: [..], position }`. With the window's default drag and
-/// drop handling the page itself never sees a drop of files, nor of text: on Windows
-/// the web view's drop target accepts only files and turns everything else away.
-const DRAG_DROP_EVENT: &str = "tauri://drag-drop";
-/// Files dragged into the window, and dragged out again (Tauri 2's names).
-const DRAG_ENTER_EVENT: &str = "tauri://drag-enter";
-const DRAG_LEAVE_EVENT: &str = "tauri://drag-leave";
-/// Field of a drag-drop payload that lists the dropped paths.
-const DROP_PATHS: &str = "paths";
 
 #[wasm_bindgen]
 extern "C" {
@@ -109,34 +99,6 @@ impl Backend for TauriBackend {
 
     fn on_resync(&self, f: Box<dyn Fn()>) {
         self.listen(EVENT_RESYNC, move |_| f());
-    }
-
-    fn on_file_drop(&self, f: Box<dyn Fn(Vec<String>)>) {
-        self.listen(DRAG_DROP_EVENT, move |event| {
-            let paths = js_sys::Reflect::get(&event, &JsValue::from_str(EVENT_PAYLOAD))
-                .and_then(|payload| js_sys::Reflect::get(&payload, &JsValue::from_str(DROP_PATHS)))
-                .ok()
-                .filter(|paths| paths.is_array())
-                .map(|paths| {
-                    js_sys::Array::from(&paths)
-                        .iter()
-                        .filter_map(|p| p.as_string())
-                        .collect::<Vec<String>>()
-                })
-                .unwrap_or_default();
-            if !paths.is_empty() {
-                f(paths);
-            }
-        });
-    }
-
-    fn on_file_hover(&self, f: Box<dyn Fn(bool)>) {
-        let f = std::rc::Rc::new(f);
-        let entered = std::rc::Rc::clone(&f);
-        self.listen(DRAG_ENTER_EVENT, move |_| entered(true));
-        let left = std::rc::Rc::clone(&f);
-        self.listen(DRAG_LEAVE_EVENT, move |_| left(false));
-        self.listen(DRAG_DROP_EVENT, move |_| f(false));
     }
 }
 

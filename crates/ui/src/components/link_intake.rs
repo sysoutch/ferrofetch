@@ -2,22 +2,21 @@
 //! paste anywhere outside a text field, and a drop of text or of a text file on the
 //! window. The text opens the dialog, or is added to what it already holds.
 //!
-//! Where the drop comes from differs: in a browser the page's own `drop` event carries
-//! the text or the files (a file is read with its own `text()`); in Ferrofetch's window
-//! the web view takes dropped files itself and the shell reports their paths, which are
-//! read through the shell's `read_text_file` (`backend::on_file_drop`). Dropped text
-//! does not reach the page there at all (see `backend/tauri.rs`).
+//! One drop path everywhere: Ferrofetch's window leaves drops to the page
+//! (`dragDropEnabled: false` in `tauri.conf.json`), so in the window as in a browser
+//! the page's own `drop` event carries the text or the files. A file is read with its
+//! own `text()`, and only when it is text: a `text/` type, or no type and a plain-text
+//! extension; anything else gives a short notice and opens nothing.
 
 use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use wasm_bindgen_futures::JsFuture;
 
-use crate::backend;
 use crate::components::tree_table::is_text_field;
 use crate::i18n::{t, Key};
 use crate::state::notices::ToastKind;
-use crate::state::{notices, stores};
+use crate::state::stores;
 
 /// The largest dropped file read as a list of links: the shell's own limit
 /// (`MAX_LINK_FILE_BYTES`), so a drop in a browser behaves as in the window.
@@ -26,8 +25,10 @@ const MAX_LINK_FILE_BYTES: f64 = 5.0 * 1024.0 * 1024.0;
 const TEXT_TYPE: &str = "text/plain";
 const URI_LIST_TYPE: &str = "text/uri-list";
 const FILES_TYPE: &str = "Files";
-/// MIME type prefix of a file read as text; a file the browser cannot type is tried too.
+/// MIME type prefix of a file read as text.
 const TEXT_MIME_PREFIX: &str = "text/";
+/// Extensions of a file without a type that is still read as text (lists of links).
+const TEXT_EXTENSIONS: &[&str] = &["txt", "lst", "urls", "csv"];
 
 /// Puts `text` into the Add Links dialog and opens it: after what it holds, if open.
 pub fn receive(text: String) {
@@ -77,12 +78,25 @@ fn read_failed(name: String) {
         .push(ToastKind::Error, Key::DropReadFailed, vec![name], false);
 }
 
-/// Reads a file the browser dropped on the page.
+/// Whether a dropped file is text: by its type, or, without one, by its extension.
+fn is_text_file(name: &str, kind: &str) -> bool {
+    if !kind.is_empty() {
+        return kind.starts_with(TEXT_MIME_PREFIX);
+    }
+    name.rsplit_once('.')
+        .is_some_and(|(_, ext)| TEXT_EXTENSIONS.iter().any(|t| ext.eq_ignore_ascii_case(t)))
+}
+
+/// Reads a file dropped on the page.
 fn read_dropped_file(file: web_sys::File) {
     let name = file.name();
-    let kind = file.type_();
-    let readable = kind.is_empty() || kind.starts_with(TEXT_MIME_PREFIX);
-    if !readable || file.size() > MAX_LINK_FILE_BYTES {
+    if !is_text_file(&name, &file.type_()) {
+        stores()
+            .notices
+            .push(ToastKind::Warning, Key::DropNotText, vec![name], false);
+        return;
+    }
+    if file.size() > MAX_LINK_FILE_BYTES {
         read_failed(name);
         return;
     }
@@ -119,7 +133,7 @@ pub fn LinkIntake() -> impl IntoView {
         receive(text);
     });
 
-    // A browser drop (the trunk page; Ferrofetch's window takes drops itself).
+    // Dropping text or files on the window.
     let over = window_event_listener(ev::dragover, move |e: web_sys::DragEvent| {
         if !carries_links(&e) {
             return;
@@ -176,26 +190,6 @@ pub fn LinkIntake() -> impl IntoView {
         leave.remove();
         drop.remove();
     });
-
-    // Ferrofetch's window: the shell reports dropped files by path. These handlers live
-    // as long as the page, as this component does.
-    let shell = backend::backend();
-    shell.on_file_hover(Box::new(move |on| {
-        let _ = hovering.try_set(on);
-    }));
-    shell.on_file_drop(Box::new(|paths| {
-        if other_dialog_open() {
-            return;
-        }
-        for path in paths {
-            spawn_local(async move {
-                match backend::read_text_file(path.clone()).await {
-                    Ok(text) => receive(text),
-                    Err(error) => notices::action_failed(error),
-                }
-            });
-        }
-    }));
 
     view! {
         <div class="drop-hint" class:is-active=move || hovering.get() aria-hidden="true">
