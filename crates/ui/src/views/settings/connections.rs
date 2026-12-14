@@ -6,19 +6,22 @@
 //! remove it (`set_proxy_password`), never read it, and the engine uses it only with a
 //! user name, so the field is offered only then.
 //!
-//! Rows have an identity of their own (`RowIds`) that follows the entry through moves
-//! and removals, so what a row holds (a typed password, its notes) never lands on
-//! another proxy; edits find their entry's place when they are made. When a removal or
-//! an address edit leaves a stored password that no entry uses any more
-//! (`stale_proxy_passwords`), it is deleted, and the row or the dialog says so.
+//! Every entry has an id (`ProxyEntry::id`); rows are keyed by it and every edit finds
+//! its entry by id when it is applied (`edit_proxy`), also when it is applied again on
+//! newer settings, so what a row holds (a typed password, its notes) never lands on
+//! another proxy. Stored passwords that no entry uses after a change are deleted by the
+//! engine when it applies the change (`stale_proxy_passwords`); the page only says what
+//! will happen (the removal dialog) and what did (a row's note, from the settings the
+//! engine confirmed).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use ferrofetch_shared::view::amounts::parse_whole;
 use ferrofetch_shared::view::list_edit::move_item;
 use ferrofetch_shared::{
-    check_proxy_host, check_proxy_port, default_user_agent, stale_proxy_passwords, ProxyEntry,
-    ProxyKind,
+    check_proxy_host, check_proxy_port, default_user_agent, edit_proxy, next_proxy_id,
+    proxy_address, stale_proxy_passwords, ProxyEntry, ProxyKind,
 };
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -99,40 +102,10 @@ pub fn ConnectionsPage() -> impl IntoView {
     }
 }
 
-/// The rows' identities, in list order, beside the proxies (which carry none). Every
-/// list edit on this page changes both together; a list changed elsewhere (a report from
-/// the engine with another length) gets fresh identities.
-#[derive(Clone, Copy)]
-struct RowIds {
-    ids: RwSignal<Vec<u64>>,
-    next: StoredValue<u64>,
-}
-
-impl RowIds {
-    fn new(len: usize) -> Self {
-        let rows = Self {
-            ids: RwSignal::new(Vec::new()),
-            next: StoredValue::new(0),
-        };
-        rows.renew(len);
-        rows
-    }
-
-    fn fresh(&self) -> u64 {
-        let id = self.next.get_value();
-        self.next.set_value(id + 1);
-        id
-    }
-
-    fn renew(&self, len: usize) {
-        let ids = (0..len).map(|_| self.fresh()).collect();
-        self.ids.set(ids);
-    }
-
-    /// The place of row `id` in the list now; `None` once it is gone.
-    fn index_of(&self, id: u64) -> Option<usize> {
-        self.ids
-            .with_untracked(|ids| ids.iter().position(|x| *x == id))
+/// Moves the entry with `id` to place `to` (by id, so it holds when applied again).
+fn move_proxy(list: &mut Vec<ProxyEntry>, id: u64, to: usize) {
+    if let Some(from) = list.iter().position(|p| p.id == id) {
+        move_item(list, from, to);
     }
 }
 
@@ -141,57 +114,73 @@ fn ProxyList() -> impl IntoView {
     let settings = stores().settings;
     let editable = editable();
     let proxies = Memo::new(move |_| settings.current.with(|s| s.connection.proxies.clone()));
+    let ids =
+        Memo::new(move |_| proxies.with(|list| list.iter().map(|p| p.id).collect::<Vec<_>>()));
     let len = Signal::derive(move || proxies.with(Vec::len));
-    let rows = RowIds::new(proxies.get_untracked().len());
-    // A list changed elsewhere: the rows start over.
-    Effect::new(move |_| {
-        let count = len.get();
-        if rows.ids.with_untracked(Vec::len) != count {
-            rows.renew(count);
+    // Rows whose old address lost its stored password: decided from what the engine
+    // confirmed, as it deletes them when it applies the change.
+    let old_password_removed = RwSignal::new(HashSet::<u64>::new());
+    let confirmed = Memo::new(move |_| settings.confirmed.with(|s| s.connection.proxies.clone()));
+    Effect::new(move |previous: Option<Vec<ProxyEntry>>| {
+        let now = confirmed.get();
+        if let Some(before) = previous {
+            let stale = stale_proxy_passwords(&before, &now);
+            for proxy in &now {
+                let old = before
+                    .iter()
+                    .find(|p| p.id == proxy.id)
+                    .and_then(|p| proxy_address(&p.host, p.port));
+                let new = proxy_address(&proxy.host, proxy.port);
+                if old
+                    .as_ref()
+                    .is_some_and(|old| Some(old) != new.as_ref() && stale.contains(old))
+                {
+                    old_password_removed.update(|rows| {
+                        rows.insert(proxy.id);
+                    });
+                }
+            }
         }
+        now
     });
-    // Only this page edits the proxy list, so a list edit may set the whole list.
-    let set_list =
-        move |list: Vec<ProxyEntry>| settings.change(move |s| s.connection.proxies = list.clone());
     let move_to = Callback::new(move |(from, to): (usize, usize)| {
-        let mut list = proxies.get_untracked();
-        if from >= list.len() {
+        let Some(id) = proxies.with_untracked(|list| list.get(from).map(|p| p.id)) else {
             return;
-        }
-        move_item(&mut list, from, to);
-        rows.ids.update(|ids| move_item(ids, from, to));
-        set_list(list);
+        };
+        settings.change(move |s| move_proxy(&mut s.connection.proxies, id, to));
     });
     let drag = DragState::new(LIST_ID, move_to);
     let confirm = RwSignal::new(None::<ConfirmRequest>);
     let add = move |_| {
-        let mut list = proxies.get_untracked();
+        let id = proxies.with_untracked(|list| next_proxy_id(list));
         // Off until it has a host: an entry without one cannot be used.
-        list.push(ProxyEntry {
-            enabled: false,
-            kind: ProxyKind::Http,
-            host: String::new(),
-            port: DEFAULT_PROXY_PORT,
-            username: None,
+        settings.change(move |s| {
+            if s.connection.proxies.iter().all(|p| p.id != id) {
+                s.connection.proxies.push(ProxyEntry {
+                    id,
+                    enabled: false,
+                    kind: ProxyKind::Http,
+                    host: String::new(),
+                    port: DEFAULT_PROXY_PORT,
+                    username: None,
+                });
+            }
         });
-        let id = rows.fresh();
-        rows.ids.update(|ids| ids.push(id));
-        set_list(list);
     };
     view! {
         <section class="settings-group" aria-labelledby="proxies-title">
             <h3 class="group-title" id="proxies-title">{move || t(Key::Proxies)}</h3>
             <p class="page-note">{move || t(Key::ProxiesNote)}</p>
             <ul class="card-list" id=LIST_ID>
-                <For each=move || rows.ids.get() key=|id| *id let:id>
+                <For each=move || ids.get() key=|id| *id let:id>
                     <ProxyRow
                         id=id
-                        rows=rows
                         proxies=proxies
                         len=len
                         drag=drag
                         move_to=move_to
                         confirm=confirm
+                        old_password_removed=old_password_removed
                     />
                 </For>
             </ul>
@@ -216,52 +205,40 @@ fn kind_options() -> Vec<(ProxyKind, Key)> {
     ]
 }
 
-/// What a row says about its stored password after an address edit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum AddressNote {
-    /// The old address's password was deleted: enter it again.
-    OldRemoved,
-    /// The old address is still used by another entry, so nothing was deleted; the new
-    /// address has no password yet.
-    EnterAgain,
-}
-
 #[component]
 fn ProxyRow(
     id: u64,
-    rows: RowIds,
     proxies: Memo<Vec<ProxyEntry>>,
     len: Signal<usize>,
     drag: DragState,
     move_to: Callback<(usize, usize)>,
     confirm: RwSignal<Option<ConfirmRequest>>,
+    old_password_removed: RwSignal<HashSet<u64>>,
 ) -> impl IntoView {
     let settings = stores().settings;
     let editable = editable();
-    let index = Memo::new(move |_| rows.ids.with(|ids| ids.iter().position(|x| *x == id)));
+    let index = Memo::new(move |_| proxies.with(|list| list.iter().position(|p| p.id == id)));
     let place = Signal::derive(move || index.get().unwrap_or_default());
     let entry = Memo::new(move |_| {
-        let at = index.get();
-        proxies.with(|list| at.and_then(|i| list.get(i).cloned()).unwrap_or_default())
+        proxies.with(|list| {
+            list.iter()
+                .find(|p| p.id == id)
+                .cloned()
+                .unwrap_or_default()
+        })
     });
-    // The row's entry, found by the row's identity when the edit is made; a row that is
-    // gone edits nothing.
-    let edit = move |change: Box<dyn Fn(&mut ProxyEntry)>| {
-        let Some(at) = rows.index_of(id) else { return };
-        let change: std::rc::Rc<dyn Fn(&mut ProxyEntry)> = change.into();
+    // Every edit finds the entry by its id when it is applied; a gone entry is left alone.
+    let edit = move |change: std::rc::Rc<dyn Fn(&mut ProxyEntry)>| {
         settings.change(move |s| {
-            if let Some(proxy) = s.connection.proxies.get_mut(at) {
-                change(proxy);
-            }
+            edit_proxy(&mut s.connection.proxies, id, |p| change(p));
         });
     };
     let dom_id = move |field: &str| format!("proxy-{id}-{field}");
 
     let password = RwSignal::new(String::new());
     let status = RwSignal::new(None::<Key>);
-    let note = RwSignal::new(None::<AddressNote>);
-    // A typed password belongs to the entry and the place it was typed for: when the row
-    // moves or its address changes before it is saved, it is dropped.
+    // A typed password belongs to the entry at the place and address it was typed for:
+    // when the row moves or its address changes before it is saved, it is dropped.
     Effect::new(move |previous: Option<(Option<usize>, String, u16)>| {
         let now = (
             index.get(),
@@ -274,61 +251,24 @@ fn ProxyRow(
         now
     });
 
-    // An address edit: the list before and after decide which stored password no entry
-    // uses any more; that one is deleted and the row says so.
-    let change_address = move |apply: std::rc::Rc<dyn Fn(&mut ProxyEntry)>| {
-        let Some(at) = rows.index_of(id) else { return };
-        let before = proxies.get_untracked();
-        let mut after = before.clone();
-        if let Some(proxy) = after.get_mut(at) {
-            apply(proxy);
-        }
-        if after == before {
-            return;
-        }
-        let had_host = before.get(at).is_some_and(|p| !p.host.trim().is_empty());
-        let stale = stale_proxy_passwords(&before, &after);
-        let apply_again = apply.clone();
-        settings.change(move |s| {
-            if let Some(proxy) = s.connection.proxies.get_mut(at) {
-                apply_again(proxy);
-            }
-        });
-        status.set(None);
-        if stale.is_empty() {
-            note.set(had_host.then_some(AddressNote::EnterAgain));
-            return;
-        }
-        for address in stale {
-            spawn_local(async move {
-                match backend::set_proxy_password(address.host, address.port, None).await {
-                    Ok(()) => {
-                        note.try_set(Some(AddressNote::OldRemoved));
-                    }
-                    Err(error) => notices::action_failed(error),
-                }
-            });
-        }
-    };
-
     let host_commit: Commit = {
-        let change_address = send_wrapper::SendWrapper::new(change_address);
+        let edit = send_wrapper::SendWrapper::new(edit);
         Arc::new(move |text: &str| {
             check_proxy_host(text).map_err(FieldError::Problem)?;
             let host = text.trim().to_string();
-            change_address(std::rc::Rc::new(move |p: &mut ProxyEntry| {
+            edit(std::rc::Rc::new(move |p: &mut ProxyEntry| {
                 p.host = host.clone()
             }));
             Ok(())
         })
     };
     let port_commit: Commit = {
-        let change_address = send_wrapper::SendWrapper::new(change_address);
+        let edit = send_wrapper::SendWrapper::new(edit);
         Arc::new(move |text: &str| {
             let number = parse_whole(text).ok_or(FieldError::NotANumber)?;
             check_proxy_port(number).map_err(FieldError::Problem)?;
             let port = u16::try_from(number).map_err(|_| FieldError::NotANumber)?;
-            change_address(std::rc::Rc::new(move |p: &mut ProxyEntry| p.port = port));
+            edit(std::rc::Rc::new(move |p: &mut ProxyEntry| p.port = port));
             Ok(())
         })
     };
@@ -336,14 +276,17 @@ fn ProxyRow(
         let edit = send_wrapper::SendWrapper::new(edit);
         Arc::new(move |text: &str| {
             let user = text.trim().to_string();
-            edit(Box::new(move |p| {
+            edit(std::rc::Rc::new(move |p: &mut ProxyEntry| {
                 p.username = (!user.is_empty()).then(|| user.clone());
             }));
             Ok(())
         })
     };
-    let set_kind = Callback::new(move |kind: ProxyKind| edit(Box::new(move |p| p.kind = kind)));
-    let set_enabled = move |on: bool| edit(Box::new(move |p| p.enabled = on));
+    let set_kind = Callback::new(move |kind: ProxyKind| {
+        edit(std::rc::Rc::new(move |p: &mut ProxyEntry| p.kind = kind))
+    });
+    let set_enabled =
+        move |on: bool| edit(std::rc::Rc::new(move |p: &mut ProxyEntry| p.enabled = on));
 
     let has_host = move || entry.with(|e| check_proxy_host(&e.host).is_ok());
     let has_user =
@@ -362,7 +305,9 @@ fn ProxyRow(
             match backend::set_proxy_password(host, port, value).await {
                 Ok(()) => {
                     status.try_set(Some(done));
-                    note.try_set(None);
+                    old_password_removed.try_update(|rows| {
+                        rows.remove(&id);
+                    });
                 }
                 Err(error) => notices::action_failed(error),
             }
@@ -378,12 +323,11 @@ fn ProxyRow(
     };
     let forget_password = move |_| store_password(None);
 
+    // The dialog says what the engine will do when it applies the removal.
     let ask_remove = move |_| {
-        let Some(at) = rows.index_of(id) else { return };
         let before = proxies.get_untracked();
-        let mut after = before.clone();
-        after.remove(at);
-        let has_address = before.get(at).is_some_and(|p| !p.host.trim().is_empty());
+        let after: Vec<ProxyEntry> = before.iter().filter(|p| p.id != id).cloned().collect();
+        let has_address = entry.with_untracked(|e| !e.host.trim().is_empty());
         let text = if !stale_proxy_passwords(&before, &after).is_empty() {
             Key::RemoveProxyText
         } else if has_address {
@@ -399,23 +343,7 @@ fn ProxyRow(
             option: None,
             deletes: true,
             on_confirm: Arc::new(move |_| {
-                // Decided again now: the list may have changed while the dialog was open.
-                let Some(at) = rows.index_of(id) else { return };
-                let before = proxies.get_untracked();
-                let mut after = before.clone();
-                after.remove(at);
-                let stale = stale_proxy_passwords(&before, &after);
-                rows.ids.update(|ids| {
-                    ids.remove(at);
-                });
-                settings.change(move |s| s.connection.proxies = after.clone());
-                for address in stale {
-                    crate::state::perform(backend::set_proxy_password(
-                        address.host,
-                        address.port,
-                        None,
-                    ));
-                }
+                settings.change(move |s| s.connection.proxies.retain(|p| p.id != id));
             }),
         }));
     };
@@ -499,9 +427,23 @@ fn ProxyRow(
                 <Show
                     when=has_user
                     fallback=move || view! {
+                        // No field without a user name (the engine would not use the
+                        // password), but a password stored earlier can still be removed.
                         <div class="setting-row">
                             <span class="setting-label">{move || t(Key::PromptPasswordLabel)}</span>
-                            <p class="field-hint setting-control">{move || t(Key::ProxyPasswordNeedsUser)}</p>
+                            <div class="setting-control">
+                                <p class="field-hint">{move || t(Key::ProxyPasswordNeedsUser)}</p>
+                                <div class="setting-line">
+                                    <button
+                                        type="button"
+                                        class="button button-quiet"
+                                        disabled=move || !editable.get() || !has_host()
+                                        on:click=forget_password
+                                    >
+                                        {move || t(Key::RemoveStoredPassword)}
+                                    </button>
+                                </div>
+                            </div>
                         </div>
                     }
                 >
@@ -525,13 +467,9 @@ fn ProxyRow(
                         </button>
                     </Row>
                 </Show>
-                {move || note.get().map(|n| {
-                    let key = match n {
-                        AddressNote::OldRemoved => Key::ProxyOldPasswordRemoved,
-                        AddressNote::EnterAgain => Key::ProxyEnterPasswordAgain,
-                    };
-                    view! { <p class="row-warning" role="status">{move || t(key)}</p> }
-                })}
+                <Show when=move || old_password_removed.with(|rows| rows.contains(&id))>
+                    <p class="row-warning" role="status">{move || t(Key::ProxyOldPasswordRemoved)}</p>
+                </Show>
                 {move || status.get().map(|key| view! { <p class="row-status" role="status">{move || t(key)}</p> })}
             </div>
         </li>

@@ -32,12 +32,17 @@ pub struct SettingsStore {
     /// What the UI shows: the engine's settings with the user's unconfirmed edits
     /// (defaults until the engine has reported them; nothing can be edited until then).
     pub current: RwSignal<Settings>,
+    /// The settings the engine reported or confirmed saving, without the edits still
+    /// waiting (defaults until the first report). For what has really happened, such as
+    /// a proxy address the engine has taken over.
+    pub confirmed: RwSignal<Settings>,
 }
 
 impl SettingsStore {
     pub fn new() -> Self {
         Self {
             current: RwSignal::new(Settings::default()),
+            confirmed: RwSignal::new(Settings::default()),
         }
     }
 
@@ -100,6 +105,12 @@ impl SettingsStore {
     }
 
     fn publish(&self) {
+        let confirmed = with_sync(|sync| sync.reported().cloned());
+        if let Some(confirmed) = confirmed {
+            if self.confirmed.with_untracked(|s| *s != confirmed) {
+                self.confirmed.set(confirmed);
+            }
+        }
         let Some(local) = with_sync(|sync| sync.local()) else {
             return;
         };

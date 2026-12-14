@@ -64,10 +64,8 @@ pub(super) fn assign_proxy_ids(list: &mut [ProxyEntry]) {
             seen.push(proxy.id);
         }
     }
-    let mut next = next_proxy_id(list);
-    for index in needs_id {
-        list[index].id = next;
-        next += 1;
+    for (id, index) in (next_proxy_id(list)..).zip(needs_id) {
+        list[index].id = id;
     }
 }
 

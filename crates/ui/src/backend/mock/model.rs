@@ -6,7 +6,7 @@ use std::hash::Hash;
 use std::time::Duration;
 
 use ferrofetch_shared::view::sort::{self, Column};
-use ferrofetch_shared::{normalize_settings, proxy_address};
+use ferrofetch_shared::{normalize_settings, proxy_address, stale_proxy_passwords};
 use ferrofetch_shared::{
     AppInfo, Availability, EngineEvent, ExtractState, LinkId, LinkInfo, LinkPatch, LinkState,
     ListKind, LoginHost, MoveTarget, Notice, PackageId, PackageInfo, PackagePatch, Priority,
@@ -59,6 +59,12 @@ pub struct Model {
     /// The next write or delete in the "credential store" (a login or proxy password)
     /// fails, as a locked Windows Credential Manager would. For the debug trigger.
     pub fail_next_secret: bool,
+    /// The next `update_settings` fails (not as stale): its edits are dropped. For the
+    /// debug trigger.
+    pub fail_next_save: bool,
+    /// This many next saves are refused as stale (as if the engine kept changing its
+    /// settings), so the page gives up on them. For the debug trigger.
+    pub refuse_saves: u32,
 }
 
 pub(super) type Outcome = Result<(Value, Vec<EngineEvent>), String>;
@@ -232,6 +238,14 @@ impl Model {
                 // with the engine's own function, and a folder that is not a full path
                 // keeps the current one.
                 let mut new: Settings = arg(args, "s")?;
+                if std::mem::take(&mut self.fail_next_save) {
+                    return Err("The settings could not be saved (mock failure).".into());
+                }
+                if self.refuse_saves > 0 {
+                    self.refuse_saves -= 1;
+                    self.refused_saves += 1;
+                    return Err(SETTINGS_CHANGED_MEANWHILE.into());
+                }
                 if new.revision != self.settings.revision {
                     self.refused_saves += 1;
                     return Err(SETTINGS_CHANGED_MEANWHILE.into());
@@ -242,8 +256,26 @@ impl Model {
                 }
                 new.login_hosts = self.settings.login_hosts.clone();
                 new.revision = self.settings.revision + 1;
+                // As the engine: passwords no entry uses any more go with the update.
+                let stale = stale_proxy_passwords(
+                    &self.settings.connection.proxies,
+                    &new.connection.proxies,
+                );
                 self.settings = new;
-                done(vec![EngineEvent::SettingsChanged(self.settings.clone())])
+                let mut events = vec![EngineEvent::SettingsChanged(self.settings.clone())];
+                for address in stale {
+                    let address = address.to_string();
+                    if std::mem::take(&mut self.fail_next_secret) {
+                        events.push(EngineEvent::Notice(Notice::Warning {
+                            text: format!(
+                                "The stored password of the proxy {address} could not be deleted; it stays in the credential store."
+                            ),
+                        }));
+                    } else {
+                        self.proxy_passwords.remove(&address);
+                    }
+                }
+                done(events)
             }
             "set_login" => {
                 // The engine keeps one entry per host, compared without case or blanks.

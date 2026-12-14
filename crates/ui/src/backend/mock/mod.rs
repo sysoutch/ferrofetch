@@ -11,7 +11,9 @@
 //!   `PromptClosed`; `__ferrofetchMock.resync()` then plays the shell's resync;
 //! - `__ferrofetchMock.failNextSnapshot()` makes the next `snapshot` fail once;
 //! - `__ferrofetchMock.failNextSecret()` makes the next login or proxy password change
-//!   fail once, as a credential store that refuses it;
+//!   fail once, as a credential store that refuses it (also a deletion after a save);
+//! - `__ferrofetchMock.failNextSave()` makes the next `update_settings` fail;
+//!   `__ferrofetchMock.refuseNextSaves(n)` refuses the next `n` as stale;
 //! - `__ferrofetchMock.dump()` returns the mock's lists (both orders, each package's
 //!   name, priority, folder and links, each link's state, flags and name) and what was
 //!   last opened, to check from the console that a command changed the model;
@@ -240,6 +242,20 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
             let count = n.as_f64().unwrap_or_default() as usize;
             let events = i.model.borrow_mut().big_paste(count);
             i.emit(events);
+        }),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "failNextSave",
+        Closure::new(move |_: JsValue| i.model.borrow_mut().fail_next_save = true),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "refuseNextSaves",
+        Closure::new(move |n: JsValue| {
+            i.model.borrow_mut().refuse_saves = n.as_f64().unwrap_or_default() as u32
         }),
     );
     let i = Rc::clone(inner);

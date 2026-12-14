@@ -432,7 +432,6 @@ pub fn text(key: Key) -> &'static str {
         Key::ProxyNeedsHost => "Enter a host to turn this proxy on.",
         Key::ProxyPasswordNeedsUser => "A password is used only together with a user name. Enter a user name first.",
         Key::ProxyOldPasswordRemoved => "The stored password belonged to the old address and was removed: enter it again.",
-        Key::ProxyEnterPasswordAgain => "The new address has no stored password yet: enter it again.",
         Key::RemoveProxyTextPlain => "The proxy leaves the list.",
         Key::RemoveProxyTextShared => "The proxy leaves the list. A password stored for its address stays: another entry uses the same address.",
     }

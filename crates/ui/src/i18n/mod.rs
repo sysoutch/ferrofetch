@@ -451,7 +451,6 @@ pub enum Key {
     ProxyNeedsHost,
     ProxyPasswordNeedsUser,
     ProxyOldPasswordRemoved,
-    ProxyEnterPasswordAgain,
     RemoveProxyTextPlain,
     RemoveProxyTextShared,
 }
