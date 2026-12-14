@@ -1,10 +1,9 @@
 //! Links before they are downloads: finding them in pasted text, telling duplicates
-//! apart, and checking them online.
+//! apart, and checking them online. Finding and de-duplicating live in
+//! `ferrofetch_shared::links` (the front end counts links with them too) and are
+//! re-exported here unchanged.
 
 mod checker;
-mod dedupe;
-mod extract;
 
 pub use checker::Checker;
-pub use dedupe::normalize_for_dedupe;
-pub use extract::find_urls;
+pub use ferrofetch_shared::links::{find_urls, normalize_for_dedupe};

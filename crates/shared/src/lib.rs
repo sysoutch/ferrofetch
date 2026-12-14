@@ -3,6 +3,7 @@
 mod events;
 mod ids;
 mod link;
+pub mod links;
 mod package;
 mod requests;
 mod rules;
