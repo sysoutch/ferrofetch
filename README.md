@@ -30,9 +30,13 @@
 - **Settings** for connections, proxies, logins, extraction and appearance. Passwords
   are kept in the Windows Credential Manager, not in the settings file.
 - **English and German**, light and dark theme, comfortable and compact density.
+- **In the background**: a tray icon with start, pause, stop and the speed limit,
+  optional clipboard watching, Windows notifications when a package finishes or fails,
+  and an action when all downloads are finished (quit, sleep or shut down, with a
+  countdown you can cancel).
 
-Not there yet: tray icon, clipboard watching, notifications, an action when all
-downloads are finished, and plugins for hosting sites.
+Not there yet: plugins for hosting sites, FTP and streams, and builds that have been
+tried on Linux or macOS (they are compiled, but nobody has run them).
 
 ## Screenshots
 
@@ -64,11 +68,33 @@ cargo tauri build
 The program is written to `target/release/ferrofetch.exe` and the installers to
 `target/release/bundle`.
 
-Run the tests:
+## Running the tests
 
 ```powershell
-cargo test --workspace
+cargo test --workspace --exclude ferrofetch-ui
+cargo clippy --workspace --exclude ferrofetch-ui -- -D warnings
+cargo clippy -p ferrofetch-ui --target wasm32-unknown-unknown -- -D warnings
 ```
+
+The engine's tests run against `crates/testserver`, a local HTTP server that can refuse
+ranges, throttle, drop connections and ask for a login. It also runs on its own for
+trying the app by hand:
+
+```powershell
+cargo run -p ferrofetch-testserver -- --port 8765 --dir <folder>
+```
+
+It serves every file in the folder; `.html` files are served as web pages, and files in
+a `no-range` subfolder are served without range support.
+
+## How it was checked
+
+The real app was driven end to end on Windows 11 against that test server: pasting
+links, the Link Grabber, page scans, downloads with pause, stop and resume, a kill in
+the middle of a download, checksum failures, extraction with password questions, every
+settings page in both themes and both languages, and a list of 10,000 links. What was
+seen, with screenshots and numbers, and what was not covered, is in
+[docs/testing/2026-12-e2e.md](docs/testing/2026-12-e2e.md).
 
 ## Layout
 
@@ -79,7 +105,7 @@ cargo test --workspace
 | `crates/app` | The Tauri shell that hosts the engine and the window |
 | `crates/ui` | The interface, a Leptos app compiled to WebAssembly |
 | `crates/testserver` | A local HTTP server used by the tests |
-| `docs` | The design and the implementation plan |
+| `docs` | The design, the implementation plan and the end-to-end test results |
 
 ## Licence
 
