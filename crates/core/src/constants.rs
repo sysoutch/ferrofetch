@@ -73,6 +73,14 @@ pub const PROGRESS_INTERVAL_MS: u64 = 250;
 /// much, which the `.part.state` beside each file makes harmless.
 pub const STORE_FLUSH_MS: u64 = 2000;
 
+/// Further tries of a list save that fails while the engine shuts down. Nothing can
+/// write it afterwards, so it is worth a short wait; few, because each try may already
+/// have waited out the database's own busy timeout.
+pub const SHUTDOWN_SAVE_RETRIES: u32 = 2;
+
+/// Pause before each of those tries.
+pub const SHUTDOWN_SAVE_RETRY_PAUSE_MS: u64 = 250;
+
 /// The "retrying in N s" countdown of a waiting link ticks at this pace.
 pub const COUNTDOWN_INTERVAL_MS: u64 = 1000;
 

@@ -4,6 +4,7 @@ use std::collections::HashSet;
 
 use ferrofetch_shared::{LinkId, ListKind, PackageId};
 
+use super::persist::Unsaved;
 use super::Model;
 use crate::storage::ChangeSet;
 
@@ -48,6 +49,18 @@ impl Dirty {
     pub fn removed_link(&mut self, id: LinkId) {
         self.removed_links.insert(id);
         self.urgent = true;
+    }
+
+    /// What a failed save named is pending again. Not urgent: it is tried with the next
+    /// periodic flush (or with the next change), not at once in a tight loop. Complete
+    /// because a failed save writes nothing at all (one transaction), so exactly the
+    /// rows it named are behind the model, and `take` reads each of them, or its
+    /// absence, from the model as it is when the retry is made.
+    pub fn put_back(&mut self, unsaved: Unsaved) {
+        self.packages.extend(unsaved.packages);
+        self.links.extend(unsaved.links);
+        self.removed_packages.extend(unsaved.removed_packages);
+        self.removed_links.extend(unsaved.removed_links);
     }
 
     pub fn is_empty(&self) -> bool {

@@ -320,6 +320,14 @@ impl Engine {
         self.shared.persist.abort().await;
     }
 
+    /// Makes the next `count` saves of the list database fail (`u32::MAX`: all of them
+    /// until called with 0), as a full disk or a file locked by another program would.
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn fail_list_saves_for_tests(&self, count: u32) {
+        self.shared.persist.fail_next_saves(count);
+    }
+
     async fn ask<T>(&self, make: impl FnOnce(Reply<T>) -> Command) -> Option<T> {
         let (reply, answer) = oneshot::channel();
         self.tx.send(Msg::Command(make(reply))).ok()?;

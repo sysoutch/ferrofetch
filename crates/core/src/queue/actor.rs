@@ -29,7 +29,10 @@ use super::prompts::OpenPrompt;
 use super::scheduler::{self, Busy, Limits};
 use super::transfer::{self, ExistsChoice, Job};
 use super::{Clients, Command, Internal, Model, Msg, Outcome, Persist, Reply};
-use crate::constants::{COUNTDOWN_INTERVAL_MS, PROGRESS_INTERVAL_MS, STORE_FLUSH_MS};
+use crate::constants::{
+    COUNTDOWN_INTERVAL_MS, PROGRESS_INTERVAL_MS, SHUTDOWN_SAVE_RETRIES, SHUTDOWN_SAVE_RETRY_PAUSE_MS,
+    STORE_FLUSH_MS,
+};
 use crate::events::{EventBus, Feed};
 use crate::plugins::Registry;
 use crate::storage::SecretStore;
@@ -481,8 +484,37 @@ impl Actor {
     }
 
     fn save_now(&mut self) {
+        self.take_back_failed_saves();
         if !self.dirty.is_empty() {
             self.persist.save(self.dirty.take(&self.model));
+        }
+    }
+
+    /// Marks what a failed save named as changed again, and tells the user the one time
+    /// saving starts to fail (the snapshot's warning lasts until a save works again).
+    fn take_back_failed_saves(&mut self) {
+        let report = self.persist.take_report();
+        for unsaved in report.unsaved {
+            self.dirty.put_back(unsaved);
+        }
+        if let Some(text) = report.started_failing {
+            self.emit(EngineEvent::Notice(Notice::Warning { text }));
+        }
+    }
+
+    /// The last saves before the database closes: everything pending is written, and
+    /// what fails is tried again a few times, since nothing can write it afterwards.
+    async fn save_before_closing(&mut self) {
+        for attempt in 0..=SHUTDOWN_SAVE_RETRIES {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(SHUTDOWN_SAVE_RETRY_PAUSE_MS)).await;
+            }
+            self.save_now();
+            self.persist.settled().await;
+            self.take_back_failed_saves();
+            if self.dirty.is_empty() {
+                break;
+            }
         }
     }
 
@@ -1060,6 +1092,7 @@ impl Actor {
         // Retry timers and cleanup waiters have nothing left to report to.
         let mut tasks = std::mem::take(&mut *self.tasks.lock().unwrap_or_else(|p| p.into_inner()));
         tasks.shutdown().await;
+        self.save_before_closing().await;
         self.persist.close().await;
     }
 }
