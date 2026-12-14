@@ -58,12 +58,7 @@
     font-weight: var(--font-weight-strong);
 }
 
-/* Settings */
-
-.settings-page {
-    max-width: var(--settings-width);
-    padding: var(--space-7) var(--space-8);
-}
+/* Settings: shared parts (the pages themselves are in settings.css) */
 
 .section-title {
     margin-bottom: var(--space-6);

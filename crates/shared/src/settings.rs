@@ -7,7 +7,7 @@ use crate::rules::{FilterRule, PackagizerRule};
 mod keys;
 mod validate;
 
-pub use keys::{all_keys, choices, set_key, SettingEntry};
+pub use keys::{all_keys, choices, key_value, set_key, SettingEntry};
 pub use validate::{
     check_proxy_host, check_proxy_port, check_setting, normalize_settings, Bounds, SettingProblem,
     CHECK_PARALLEL_BOUNDS, CHECK_PER_HOST_BOUNDS, MAX_CHUNKS_BOUNDS, MAX_DOWNLOADS_BOUNDS,

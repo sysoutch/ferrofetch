@@ -1,0 +1,563 @@
+/* The Settings tab: the page list, the pages, their rows, lists, the rule editor, the
+   test box and the All settings table. Every value comes from tokens.css. */
+
+/* Layout: the list at the side stays; only the page scrolls. */
+
+.settings {
+    display: grid;
+    grid-template-columns: var(--settings-nav-width) minmax(0, 1fr);
+    height: 100%;
+    min-height: 0;
+}
+
+.settings-nav {
+    min-height: 0;
+    padding: var(--space-6) var(--space-4);
+    border-right: var(--border-width) solid var(--c-line);
+    background: var(--c-surface);
+}
+
+.settings-entries {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+}
+
+.settings-entry {
+    position: relative;
+    display: block;
+    width: 100%;
+    min-height: var(--control-height);
+    padding: var(--space-3) var(--space-5);
+    border: 0;
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--c-text-muted);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color var(--motion-fast) var(--motion-ease);
+}
+
+.settings-entry:hover {
+    background: var(--c-raised);
+    color: var(--c-text);
+}
+
+.settings-entry[aria-selected="true"] {
+    background: var(--c-accent-soft);
+    color: var(--c-accent-ink);
+    font-weight: var(--font-weight-strong);
+}
+
+/* The amber edge marks the page shown, as the tab indicator marks the tab. */
+.settings-entry[aria-selected="true"]::before {
+    content: "";
+    position: absolute;
+    top: var(--space-3);
+    bottom: var(--space-3);
+    left: 0;
+    width: var(--tab-indicator);
+    border-radius: var(--radius-pill);
+    background: var(--c-accent);
+}
+
+.settings-entry:focus-visible {
+    outline-offset: calc(-1 * var(--focus-width));
+}
+
+.settings-content {
+    min-height: 0;
+    overflow: auto;
+}
+
+.settings-page {
+    max-width: var(--settings-page-width);
+    padding: var(--space-7) var(--space-8) var(--space-8);
+}
+
+.page-note {
+    max-width: var(--hint-width);
+    margin: calc(-1 * var(--space-4)) 0 var(--space-5);
+    color: var(--c-text-muted);
+}
+
+.settings-group .page-note {
+    margin-top: 0;
+}
+
+.settings-group {
+    margin-top: var(--space-7);
+    padding-top: var(--space-5);
+    border-top: var(--border-width) solid var(--c-line);
+}
+
+.group-title {
+    margin-bottom: var(--space-4);
+    padding: 0;
+    color: var(--c-text);
+    font-size: var(--text-md);
+    font-weight: var(--font-weight-strong);
+}
+
+/* Rows: label left, control right. A long label wraps instead of being cut. */
+
+.setting-row {
+    display: grid;
+    grid-template-columns: var(--setting-label-width) minmax(0, 1fr);
+    align-items: start;
+    gap: var(--space-2) var(--space-6);
+    padding: var(--space-3) 0;
+}
+
+.setting-label {
+    padding-top: var(--space-3);
+    color: var(--c-text-muted);
+    overflow-wrap: anywhere;
+}
+
+.setting-row-toggle .setting-label {
+    padding-top: 0;
+}
+
+.setting-control {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+    min-width: 0;
+}
+
+.setting-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-4);
+    min-width: 0;
+}
+
+.setting-aside {
+    color: var(--c-text-muted);
+}
+
+.setting-aside.is-off {
+    color: var(--c-text-disabled);
+}
+
+.field-hint {
+    max-width: var(--hint-width);
+    color: var(--c-text-muted);
+    font-size: var(--text-sm);
+}
+
+.toggle-hint {
+    padding-left: calc(var(--check-size) + var(--space-4));
+}
+
+.field-error {
+    display: block;
+    flex-basis: 100%;
+    /* Under the whole line, after a unit or a button beside the input. */
+    order: 1;
+    color: var(--c-danger);
+    font-size: var(--text-sm);
+    font-weight: var(--font-weight-strong);
+}
+
+.text-input[aria-invalid="true"] {
+    border-color: var(--c-danger);
+}
+
+.text-input:disabled,
+.select:disabled {
+    color: var(--c-text-disabled);
+    cursor: default;
+}
+
+.input-wide {
+    flex: 1 1 var(--input-wide-min);
+    min-width: var(--input-wide-min);
+    width: auto;
+}
+
+.input-number {
+    width: var(--input-number-width);
+    font-variant-numeric: tabular-nums;
+}
+
+.input-short {
+    width: var(--input-short-width);
+    max-width: 100%;
+}
+
+.setting-control .password-input {
+    flex: 1 1 var(--input-wide-min);
+    min-width: var(--input-wide-min);
+}
+
+/* The segments of a choice line up with the rows' controls. A legend cannot be a grid
+   item of its fieldset, so it floats in the label column instead. */
+.settings-page .choice {
+    display: flow-root;
+    padding: var(--space-3) 0;
+    border-bottom: 0;
+}
+
+.settings-page .choice-legend {
+    float: left;
+    width: var(--setting-label-width);
+    margin-right: var(--space-6);
+    padding: var(--space-3) 0 0;
+    color: var(--c-text-muted);
+}
+
+.settings-page .segments {
+    max-width: 100%;
+}
+
+/* Lists: rows that can be dragged, moved, removed. */
+
+.edit-list,
+.card-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--card-gap);
+    margin: 0 0 var(--space-4);
+}
+
+.edit-row,
+.card {
+    position: relative;
+    border: var(--border-width) solid var(--c-line);
+    border-radius: var(--radius-control);
+    background: var(--c-surface);
+}
+
+.edit-row {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-2) var(--space-3);
+}
+
+.edit-row-gap {
+    flex: 1 1 auto;
+}
+
+.edit-row.is-moving,
+.card.is-moving {
+    opacity: var(--moving-opacity);
+}
+
+/* The line where a dragged row would land. */
+.edit-row[data-drop]::after,
+.card[data-drop]::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: var(--drop-line);
+    border-radius: var(--radius-pill);
+    background: var(--c-drop);
+}
+
+.edit-row[data-drop="before"]::after,
+.card[data-drop="before"]::after {
+    top: calc(-1 * (var(--card-gap) + var(--drop-line)) / 2);
+}
+
+.edit-row[data-drop="after"]::after,
+.card[data-drop="after"]::after {
+    bottom: calc(-1 * (var(--card-gap) + var(--drop-line)) / 2);
+}
+
+.drag-handle {
+    display: inline-grid;
+    place-items: center;
+    width: var(--control-height);
+    height: var(--control-height);
+    flex: none;
+    border-radius: var(--radius-control);
+    color: var(--c-text-muted);
+    cursor: grab;
+    touch-action: none;
+}
+
+.drag-handle:hover {
+    background: var(--c-pressed);
+    color: var(--c-text);
+}
+
+.drag-handle:active {
+    cursor: grabbing;
+}
+
+.drag-handle.is-off {
+    color: var(--c-text-disabled);
+    cursor: default;
+}
+
+.icon-button:disabled {
+    color: var(--c-text-disabled);
+    background: transparent;
+    cursor: default;
+}
+
+.password-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-family: var(--font-mono);
+}
+
+.password-text.is-masked {
+    color: var(--c-text-muted);
+    letter-spacing: var(--masked-tracking);
+}
+
+.add-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-4);
+    margin-top: var(--space-4);
+}
+
+.add-bar .setting-label {
+    padding-top: 0;
+}
+
+.add-bar .password-input {
+    flex: 0 1 var(--input-short-width);
+}
+
+/* Cards: a proxy, a login, a rule. */
+
+.card-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    min-height: calc(var(--control-height) + 2 * var(--space-2));
+    padding: var(--space-2) var(--space-3);
+}
+
+.card-title {
+    font-weight: var(--font-weight-strong);
+    overflow-wrap: anywhere;
+}
+
+.card-detail {
+    color: var(--c-text-muted);
+    overflow-wrap: anywhere;
+}
+
+.card-body {
+    padding: var(--space-2) var(--space-5) var(--space-4);
+    border-top: var(--border-width) solid var(--c-line);
+    background: var(--c-bg);
+    border-radius: 0 0 var(--radius-control) var(--radius-control);
+}
+
+.row-warning {
+    margin-top: var(--space-3);
+    padding: var(--space-3) var(--space-5);
+    border-left: var(--toast-edge) solid var(--c-warn);
+    border-radius: var(--radius-control);
+    background: var(--c-warn-soft);
+}
+
+.row-status {
+    margin-top: var(--space-2);
+    color: var(--c-ok);
+    font-size: var(--text-sm);
+}
+
+.rule-card.is-off .rule-text {
+    color: var(--c-text-muted);
+}
+
+.rule-check {
+    width: var(--check-size);
+    height: var(--check-size);
+    margin: 0 var(--space-2);
+    flex: none;
+    accent-color: var(--c-accent);
+}
+
+.rule-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    flex: 0 1 auto;
+}
+
+.rule-number {
+    color: var(--c-text-muted);
+    font-weight: var(--font-weight-regular);
+}
+
+.rule-summary {
+    font-size: var(--text-sm);
+}
+
+/* The rule editor */
+
+.modal.rule-editor {
+    width: min(var(--rule-editor-width), calc(100vw - 2 * var(--space-7)));
+    max-height: calc(100vh - 2 * var(--space-6));
+}
+
+.rule-editor-body {
+    max-height: calc(100vh - 2 * var(--space-6) - 4 * var(--control-height) - 2 * var(--space-7));
+    margin: var(--space-4) calc(-1 * var(--space-2)) 0;
+    padding: 0 var(--space-2);
+    overflow: auto;
+}
+
+.rule-editor .settings-group {
+    margin-top: var(--space-5);
+}
+
+.placeholder-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2);
+}
+
+.chip {
+    min-height: auto;
+    padding: var(--space-1) var(--space-4);
+    border: var(--border-width) solid var(--c-line-strong);
+    border-radius: var(--radius-pill);
+    background: var(--c-raised);
+    color: var(--c-text);
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    cursor: pointer;
+}
+
+.chip:hover {
+    background: var(--c-pressed);
+}
+
+/* The test box */
+
+.test-output {
+    margin: var(--space-3) 0 0;
+    padding: var(--space-4) var(--space-5);
+    border: var(--border-width) solid var(--c-line);
+    border-radius: var(--radius-control);
+    background: var(--c-surface);
+}
+
+.test-line {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-4);
+    margin-bottom: var(--space-3);
+}
+
+.test-label {
+    color: var(--c-text-muted);
+}
+
+.test-rules {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--space-2) var(--space-5);
+    padding: 0;
+    list-style: decimal inside;
+    font-weight: var(--font-weight-strong);
+}
+
+.test-result {
+    display: grid;
+    grid-template-columns: var(--setting-label-width) minmax(0, 1fr);
+    gap: var(--space-2) var(--space-6);
+}
+
+.test-result dt {
+    color: var(--c-text-muted);
+}
+
+.test-value {
+    font-family: var(--font-mono);
+    overflow-wrap: anywhere;
+}
+
+.test-verdict {
+    margin-bottom: var(--space-3);
+    padding-left: var(--space-4);
+    border-left: var(--toast-edge) solid var(--c-ok);
+    font-weight: var(--font-weight-strong);
+}
+
+.test-verdict.is-dropped {
+    border-left-color: var(--c-danger);
+}
+
+/* All settings */
+
+.all-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-4);
+    margin-bottom: var(--space-5);
+}
+
+.all-table {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.all-table th,
+.all-table td {
+    padding: var(--space-3) var(--space-4);
+    border-bottom: var(--border-width) solid var(--c-line);
+    text-align: left;
+    vertical-align: middle;
+}
+
+.all-table thead th {
+    color: var(--c-text-muted);
+    font-size: var(--text-sm);
+    font-weight: var(--font-weight-strong);
+}
+
+.all-key {
+    width: var(--all-key-width);
+    font-weight: var(--font-weight-regular);
+}
+
+.all-key label {
+    font-family: var(--font-mono);
+    font-size: var(--text-sm);
+    overflow-wrap: anywhere;
+}
+
+.all-table tr.is-changed .all-key label {
+    color: var(--c-accent-ink);
+    font-weight: var(--font-weight-strong);
+}
+
+.changed-mark {
+    display: block;
+    color: var(--c-accent-ink);
+    font-size: var(--text-xs);
+}
+
+.all-field {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-4);
+}
+
+.all-check {
+    width: var(--check-size);
+    height: var(--check-size);
+    accent-color: var(--c-accent);
+}
+
+.all-actions {
+    width: 1%;
+    white-space: nowrap;
+}

@@ -24,7 +24,7 @@ use crate::backend;
 
 pub use lists::Lists;
 pub use notices::{perform, NoticeStore};
-pub use prefs::{Prefs, Tab};
+pub use prefs::{Prefs, SettingsPage, Tab};
 pub use prompts::PromptStore;
 pub use recent_folders::RecentFolders;
 pub use run::RunStore;

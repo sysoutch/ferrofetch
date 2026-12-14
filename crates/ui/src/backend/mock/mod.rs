@@ -252,6 +252,25 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
         "notice",
         Closure::new(move |kind: JsValue| i.emit(model::debug_notice(&kind_of(kind)))),
     );
+    // `settings()`: the mock's whole settings, to check from the console that a page
+    // saved what it shows. `proxyPasswords()`: the proxy addresses with a password
+    // "stored" (addresses only; the mock never keeps a password).
+    let i = Rc::clone(inner);
+    let whole = Closure::<dyn Fn() -> JsValue>::new(move || {
+        let text = serde_json::to_string(&i.model.borrow().settings).unwrap_or_default();
+        js_sys::JSON::parse(&text).unwrap_or(JsValue::NULL)
+    });
+    let _ = js_sys::Reflect::set(&triggers, &"settings".into(), whole.as_ref());
+    whole.forget();
+    let i = Rc::clone(inner);
+    let proxies = Closure::<dyn Fn() -> JsValue>::new(move || {
+        let mut addresses: Vec<String> = i.model.borrow().proxy_passwords.iter().cloned().collect();
+        addresses.sort();
+        let text = serde_json::to_string(&addresses).unwrap_or_default();
+        js_sys::JSON::parse(&text).unwrap_or(JsValue::NULL)
+    });
+    let _ = js_sys::Reflect::set(&triggers, &"proxyPasswords".into(), proxies.as_ref());
+    proxies.forget();
     // `settingsStats()`: what the mock's settings look like, to check saves from the console.
     let i = Rc::clone(inner);
     let stats = Closure::<dyn Fn() -> JsValue>::new(move || {

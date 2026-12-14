@@ -4,6 +4,7 @@ pub mod clipboard;
 pub mod context_menu;
 pub mod dialogs;
 pub mod empty_state;
+pub mod form;
 pub mod icon;
 pub mod link_intake;
 pub mod load_failed;

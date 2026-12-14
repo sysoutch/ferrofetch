@@ -24,6 +24,8 @@
     --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
     --font-weight-regular: 400;
     --font-weight-strong: 600;
+    /* Technical names (setting keys) and placeholders, which are typed as they are. */
+    --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, "Courier New", monospace;
     /* A scale on 13px: small labels, body, headings. Comfortable density. */
     --text-xs: 11px;
     --text-sm: 12px;
@@ -77,8 +79,19 @@
     --toast-edge: 3px;            /* the coloured edge that tells the kind */
     --badge-min-width: 2.2ch;     /* a one-digit badge stays round */
     --hint-width: 52ch;           /* comfortable reading length for hints */
-    --settings-width: 640px;
     --legend-width: 14ch;         /* "Farbschema" and "Sprache" line up */
+
+    /* The settings pages */
+    --settings-nav-width: 228px;  /* "Infobereich und Hinweise" on one line */
+    --settings-page-width: 860px; /* a label column and a folder field beside it */
+    --setting-label-width: 30ch;  /* "Gleichzeitige Downloads je Host" on one line; longer ones wrap */
+    --input-number-width: 11ch;   /* "1099511627776" bytes, the largest speed limit */
+    --input-short-width: 26ch;    /* a user name */
+    --input-wide-min: 24ch;       /* a folder or user agent never shrinks below this */
+    --card-gap: var(--space-4);
+    --rule-editor-width: 780px;   /* condition kind, text and the German labels in a row */
+    --all-key-width: 36ch;        /* "connection.connect_timeout_secs" and its mark */
+    --masked-tracking: 0.12em;    /* the dots of a hidden password stand apart */
     --toast-stack-gap: var(--space-4);
 
     /* The Link Grabber and its dialogs */

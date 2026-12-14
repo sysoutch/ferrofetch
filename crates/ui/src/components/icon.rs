@@ -37,6 +37,18 @@ pub enum IconName {
     Hourglass,
     /// The quick filters: a funnel.
     Funnel,
+    /// Move up in a list.
+    ArrowUp,
+    /// Move down in a list.
+    ArrowDown,
+    /// The place to grab a row to drag it: two columns of dots.
+    Grip,
+    /// Edit: a pencil.
+    Edit,
+    /// Duplicate: two sheets.
+    Duplicate,
+    /// Remove: a bin.
+    Trash,
 }
 
 /// Path data per icon. Filled shapes say so with `F:`; everything else is stroked.
@@ -93,6 +105,14 @@ fn shapes(name: IconName) -> &'static [&'static str] {
         ],
         IconName::Hourglass => &["M4.5 2h7M4.5 14h7", "M5.2 2c0 3.2 5.6 3.4 5.6 6s-5.6 2.8-5.6 6M10.8 2c0 3.2-5.6 3.4-5.6 6s5.6 2.8 5.6 6"],
         IconName::Funnel => &["M2.2 3h11.6L9.2 8.6v4.6l-2.4-1.2V8.6z"],
+        IconName::ArrowUp => &["M8 13V3.5M4 7.3L8 3.3l4 4"],
+        IconName::ArrowDown => &["M8 3v9.5M4 8.7l4 4 4-4"],
+        IconName::Grip => &[
+            "F:M5.2 3.2h1.6v1.6H5.2zM9.2 3.2h1.6v1.6H9.2zM5.2 7.2h1.6v1.6H5.2zM9.2 7.2h1.6v1.6H9.2zM5.2 11.2h1.6v1.6H5.2zM9.2 11.2h1.6v1.6H9.2z",
+        ],
+        IconName::Edit => &["M10.6 2.6l2.8 2.8L6 12.8l-3.4.6.6-3.4z", "M9.2 4l2.8 2.8"],
+        IconName::Duplicate => &["M5.5 5.5h8v8h-8z", "M10.5 5.5V2.5h-8v8h3"],
+        IconName::Trash => &["M2.8 4.2h10.4", "M6.2 4.2V2.6h3.6v1.6", "M4 4.2l.7 9.2h6.6l.7-9.2", "M6.7 6.6v4.6M9.3 6.6v4.6"],
         IconName::Eye => &[
             "M1.8 8c1.6-2.9 3.7-4.3 6.2-4.3s4.6 1.4 6.2 4.3c-1.6 2.9-3.7 4.3-6.2 4.3S3.4 10.9 1.8 8z",
             "M8 6.2a1.8 1.8 0 1 0 0 3.6a1.8 1.8 0 1 0 0-3.6z",

@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::time::Duration;
 
+use ferrofetch_shared::normalize_settings;
 use ferrofetch_shared::view::sort::{self, Column};
 use ferrofetch_shared::{
     AppInfo, Availability, EngineEvent, ExtractState, LinkId, LinkInfo, LinkPatch, LinkState,
@@ -52,6 +53,9 @@ pub struct Model {
     /// The links of each paste added with "start at once" whose checks are not all
     /// done yet.
     pub auto_start: Vec<Vec<LinkId>>,
+    /// Which proxy addresses have a password "stored" (`host:port`). The password itself
+    /// goes nowhere: the mock keeps none, as nothing of a secret belongs in the page.
+    pub proxy_passwords: HashSet<String>,
 }
 
 pub(super) type Outcome = Result<(Value, Vec<EngineEvent>), String>;
@@ -221,11 +225,17 @@ impl Model {
             }
             "update_settings" => {
                 // The engine's rule: only a save based on the current revision is taken;
-                // the login list stays the engine's own.
+                // the login list stays the engine's own; values are brought into range
+                // with the engine's own function, and a folder that is not a full path
+                // keeps the current one.
                 let mut new: Settings = arg(args, "s")?;
                 if new.revision != self.settings.revision {
                     self.refused_saves += 1;
                     return Err(SETTINGS_CHANGED_MEANWHILE.into());
+                }
+                normalize_settings(&mut new);
+                if new.general.download_dir.is_empty() {
+                    new.general.download_dir = self.settings.general.download_dir.clone();
                 }
                 new.login_hosts = self.settings.login_hosts.clone();
                 new.revision = self.settings.revision + 1;
@@ -233,23 +243,50 @@ impl Model {
                 done(vec![EngineEvent::SettingsChanged(self.settings.clone())])
             }
             "set_login" => {
-                let host: String = arg(args, "host")?;
+                // The engine keeps one entry per host, compared without case or blanks.
+                let host = login_host(&arg::<String>(args, "host")?);
                 let user: String = arg(args, "user")?;
                 // The password would go to the credential store; the mock keeps none.
                 let _: String = arg(args, "password")?;
-                self.settings.login_hosts.retain(|h| h.host != host);
-                self.settings.login_hosts.push(LoginHost {
-                    host,
-                    username: user,
-                });
+                match self
+                    .settings
+                    .login_hosts
+                    .iter_mut()
+                    .find(|h| login_host(&h.host) == host)
+                {
+                    Some(existing) => {
+                        existing.host = host;
+                        existing.username = user;
+                    }
+                    None => self.settings.login_hosts.push(LoginHost {
+                        host,
+                        username: user,
+                    }),
+                }
                 self.settings.revision += 1;
                 done(vec![EngineEvent::SettingsChanged(self.settings.clone())])
             }
             "remove_login" => {
-                let host: String = arg(args, "host")?;
-                self.settings.login_hosts.retain(|h| h.host != host);
+                let host = login_host(&arg::<String>(args, "host")?);
+                self.settings
+                    .login_hosts
+                    .retain(|h| login_host(&h.host) != host);
                 self.settings.revision += 1;
                 done(vec![EngineEvent::SettingsChanged(self.settings.clone())])
+            }
+            "set_proxy_password" => {
+                // As the engine: the address is the trimmed host and the port; `null`
+                // deletes. Nothing of the password is kept, and the settings do not change.
+                let host: String = arg(args, "host")?;
+                let port: u16 = arg(args, "port")?;
+                let password: Option<String> = arg(args, "password")?;
+                let address = format!("{}:{port}", host.trim());
+                if password.is_some() {
+                    self.proxy_passwords.insert(address);
+                } else {
+                    self.proxy_passwords.remove(&address);
+                }
+                done(Vec::new())
             }
             "answer_prompt" => self.answer_prompt(arg(args, "id")?, arg(args, "answer")?),
             "app_info" => Ok((
@@ -1194,6 +1231,11 @@ fn safe_file_name(raw: &str) -> String {
 }
 
 /// Notices on demand, for checking the toast host.
+/// A login's host as the engine stores it.
+fn login_host(host: &str) -> String {
+    host.trim().to_lowercase()
+}
+
 pub fn debug_notice(kind: &str) -> Vec<EngineEvent> {
     let notice = match kind {
         "finished" => Notice::PackageFinished {

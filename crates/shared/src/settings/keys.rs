@@ -78,6 +78,11 @@ fn collect(prefix: &str, value: &Value, out: &mut Vec<(String, Value)>) {
     }
 }
 
+/// The value of `key` in `s`, or `None` when no single-value setting has that key.
+pub fn key_value(s: &Settings, key: &str) -> Option<Value> {
+    leaves(s).into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
 /// The default value of `key`, or `None` when no setting has that key.
 pub(super) fn default_of(key: &str) -> Option<Value> {
     leaves(&Settings::default())
@@ -175,6 +180,16 @@ mod tests {
             .unwrap();
         assert_eq!(entry.value, json!(7));
         assert_eq!(entry.default, json!(3));
+    }
+
+    #[test]
+    fn key_value_reads_one_setting() {
+        let mut s = Settings::default();
+        s.grabber.check_parallel = 9;
+        assert_eq!(key_value(&s, "grabber.check_parallel"), Some(json!(9)));
+        assert_eq!(key_value(&s, "general.speed_limit_bps"), Some(json!(null)));
+        assert_eq!(key_value(&s, "connection.proxies"), None, "a list is not a key");
+        assert_eq!(key_value(&s, "general"), None);
     }
 
     #[test]

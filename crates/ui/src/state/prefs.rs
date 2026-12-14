@@ -1,5 +1,6 @@
 //! What the user chose in the window itself and the engine does not keep: open tab,
-//! search text, whether the add-links dialog is open and the text it starts with.
+//! search text, whether the add-links dialog is open and the text it starts with, and
+//! the settings page last shown (for the session).
 
 use leptos::prelude::*;
 
@@ -14,6 +15,37 @@ impl Tab {
     pub const ALL: [Tab; 3] = [Tab::Downloads, Tab::Grabber, Tab::Settings];
 }
 
+/// The pages of the Settings tab, in the order the page list shows them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SettingsPage {
+    #[default]
+    General,
+    Connections,
+    Grabber,
+    Packagizer,
+    Filters,
+    Extraction,
+    Logins,
+    Appearance,
+    Tray,
+    All,
+}
+
+impl SettingsPage {
+    pub const ALL: [SettingsPage; 10] = [
+        SettingsPage::General,
+        SettingsPage::Connections,
+        SettingsPage::Grabber,
+        SettingsPage::Packagizer,
+        SettingsPage::Filters,
+        SettingsPage::Extraction,
+        SettingsPage::Logins,
+        SettingsPage::Appearance,
+        SettingsPage::Tray,
+        SettingsPage::All,
+    ];
+}
+
 #[derive(Clone, Copy)]
 pub struct Prefs {
     pub tab: RwSignal<Tab>,
@@ -22,6 +54,9 @@ pub struct Prefs {
     pub add_links_open: RwSignal<bool>,
     /// What the add-links dialog holds; a paste into a list puts its text here.
     pub add_links_text: RwSignal<String>,
+    /// The settings page shown; kept while the app runs, so coming back to the Settings
+    /// tab shows the page left.
+    pub settings_page: RwSignal<SettingsPage>,
 }
 
 impl Prefs {
@@ -31,6 +66,7 @@ impl Prefs {
             search: RwSignal::new(String::new()),
             add_links_open: RwSignal::new(false),
             add_links_text: RwSignal::new(String::new()),
+            settings_page: RwSignal::new(SettingsPage::default()),
         }
     }
 }

@@ -9,7 +9,7 @@ use crate::i18n::{t, Key};
 
 #[component]
 pub fn PasswordInput(
-    id: &'static str,
+    #[prop(into)] id: String,
     value: RwSignal<String>,
     /// Lets the owner put focus in the field.
     #[prop(optional)]
@@ -28,7 +28,7 @@ pub fn PasswordInput(
         <div class="password-input">
             <input
                 node_ref=node
-                id=id
+                id=id.clone()
                 class="text-input"
                 type=move || if visible.get() { "text" } else { "password" }
                 autocomplete="off"

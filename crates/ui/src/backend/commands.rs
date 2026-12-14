@@ -147,6 +147,19 @@ pub async fn remove_login(host: String) -> Result<(), String> {
     invoke("remove_login", json!({ "host": host })).await
 }
 
+/// `password: None` deletes the stored password of the proxy at `host:port`.
+pub async fn set_proxy_password(
+    host: String,
+    port: u16,
+    password: Option<String>,
+) -> Result<(), String> {
+    invoke(
+        "set_proxy_password",
+        json!({ "host": host, "port": port, "password": password }),
+    )
+    .await
+}
+
 // Prompts
 
 pub async fn answer_prompt(id: u64, answer: PromptAnswer) -> Result<(), String> {

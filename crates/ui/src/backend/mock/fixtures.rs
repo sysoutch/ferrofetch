@@ -2,7 +2,7 @@
 //! every `LinkState`, every `Availability`, both lists, one package being extracted and
 //! a download about to finish. `generated` builds a large list for performance checks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use ferrofetch_shared::{
     Availability, ExtractState, LinkId, LinkInfo, LinkState, ListKind, PackageId, PackageInfo,
@@ -169,6 +169,7 @@ impl Builder {
             last_remove_mode: None,
             checks: Vec::new(),
             auto_start: Vec::new(),
+            proxy_passwords: HashSet::new(),
         }
     }
 }
