@@ -1,4 +1,4 @@
-//! Moving one file from a URL to disk.
+//! Moving one file from a URL to disk, by HTTP or by running the video tool.
 
 mod checksum;
 mod chunks;
@@ -12,6 +12,7 @@ mod plan;
 mod retry;
 mod single;
 mod state_file;
+pub mod tool;
 mod worker;
 mod writer;
 

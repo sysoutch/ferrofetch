@@ -39,6 +39,9 @@ pub trait ProgressSink: Send + Sync {
     fn add(&self, bytes: u64);
     fn set_total(&self, total: Option<u64>);
     fn set_connections(&self, n: u8);
+    /// The whole count so far, for a transfer that learns it as a figure (an external
+    /// program's progress lines) instead of as added bytes. Ignored unless implemented.
+    fn set_loaded(&self, _bytes: u64) {}
 }
 
 /// Downloads `req.url` into `req.target` and returns the final path.

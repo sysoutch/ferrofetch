@@ -5,8 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-# Fault injection for tests (see `transfer::fault`); never enabled in a release build.
+# Fault injection for tests (see `transfer::fault`) and the fake video tool
+# (`ferrofetch-faketool`); never enabled in a release build.
 test-util = []
+
+# Stands in for the video tool in the tests; never part of an ordinary build.
+[[bin]]
+name = "ferrofetch-faketool"
+path = "src/bin/faketool.rs"
+required-features = ["test-util"]
 
 [dependencies]
 async-trait = "0.1.92"
@@ -22,6 +29,7 @@ hex = "0.4.3"
 keyring = "4.2.0"
 md-5 = "0.11.0"
 percent-encoding = "2.3.2"
+process-wrap = { version = "11.1.0", default-features = false, features = ["tokio1", "creation-flags", "job-object", "kill-on-drop", "process-group"] }
 regex = "1.13.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream", "socks"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
@@ -51,7 +59,7 @@ ferrofetch-core = { path = ".", features = ["test-util"] }
 tempfile = "3.27.0"
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation"] }
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Foundation", "Win32_System_Threading"] }
 
 # Windows' linker prints that it created an import library for some executables (the
 # examples and test programs here); that is its progress text, not a problem in the code.

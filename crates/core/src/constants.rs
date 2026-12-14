@@ -143,3 +143,25 @@ pub const SEVENZ_MEMORY_LIMIT_KB: usize = 2 * 1024 * 1024;
 
 /// Names of unsafe entries listed in the warning about them; the rest are only counted.
 pub const UNSAFE_NAMES_SHOWN: usize = 5;
+
+/// Work folder of one link run by the video tool, inside its package folder
+/// (`.ferrofetch-tool-<link id>`). The tool writes only there; the finished file is moved
+/// out, and a stopped run leaves its partial files there for the next run to continue.
+pub const TOOL_WORK_PREFIX: &str = ".ferrofetch-tool-";
+
+/// What the tool is told to name its output inside the work folder; the file is renamed
+/// after the link when it is moved out.
+pub const TOOL_STEM: &str = "media";
+
+/// Suffixes of the tool's unfinished files, which are never taken as its output.
+pub const TOOL_PARTIAL_SUFFIXES: &[&str] = &[".part", ".ytdl", ".temp"];
+
+/// No output line from the tool for this long and it is taken as hung and ended. Long
+/// enough for a slow site's extraction or a merge of large files.
+pub const TOOL_STALL_SECS: u64 = 120;
+
+/// Last lines of the tool's error output kept to word a failure.
+pub const TOOL_STDERR_LINES: usize = 20;
+
+/// Longest failure reason taken from the tool's own words, as shown in the link row.
+pub const MAX_TOOL_MESSAGE_CHARS: usize = 300;

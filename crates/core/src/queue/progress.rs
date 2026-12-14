@@ -66,6 +66,11 @@ impl ProgressSink for LinkProgress {
     fn set_connections(&self, n: u8) {
         self.connections.store(n, Ordering::SeqCst);
     }
+
+    fn set_loaded(&self, bytes: u64) {
+        self.bytes.store(bytes, Ordering::SeqCst);
+        self.reported.store(true, Ordering::SeqCst);
+    }
 }
 
 /// Smoothed bytes per second from successive byte counts.
@@ -166,5 +171,16 @@ mod tests {
         assert_eq!(p.bytes(), None);
         p.add(20);
         assert_eq!(p.bytes(), Some(20));
+    }
+
+    #[test]
+    fn a_set_count_replaces_the_sum_and_counts_as_reported() {
+        let p = LinkProgress::new();
+        p.add(50);
+        p.set_loaded(30);
+        assert_eq!(p.bytes(), Some(30));
+        p.new_attempt();
+        p.set_loaded(0);
+        assert_eq!(p.bytes(), Some(0));
     }
 }
