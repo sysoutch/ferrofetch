@@ -217,6 +217,19 @@ fn safe_join_rejects_every_way_out_and_every_reserved_name() {
     }
 }
 
+/// Names `sanitize_file_name` leaves alone but Windows reserves: the folder an archive
+/// would get with one folder per archive is refused, so nothing can be made for it.
+#[test]
+fn reserved_archive_names_give_no_folder() {
+    use ferrofetch_core::extract::output_name;
+    let dir = Path::new("C:/dl");
+    for name in ["COM\u{b9}.zip", "CONIN$.zip", "conout$.7z", "LPT\u{b3}.tar.gz"] {
+        let set = the_set(&[dir.join(name)]);
+        let folder = output_name(&set);
+        assert_eq!(safe_join(dir, &folder), None, "{name} -> {folder}");
+    }
+}
+
 #[test]
 fn safe_join_normalises_harmless_names() {
     let root = Path::new("C:/out");
@@ -1937,6 +1950,73 @@ mod engine {
         assert!(seen.contains(&ExtractState::Idle), "stopped for the move, then resumed: {seen:?}");
         assert_eq!(std::fs::read(elsewhere.join("huge.bin")).unwrap(), data(EXTRACT_BLOCK * 4, 6));
         no_temp_files(&elsewhere);
+    }
+
+    /// An archive whose name gives no usable folder (here `CONIN$.zip`, which no file can
+    /// be called on Windows, so the package is stored as if it had been downloaded) fails
+    /// with a reason when every archive gets its own folder, and nothing is made.
+    #[tokio::test]
+    async fn an_archive_name_without_a_usable_folder_fails_and_writes_nothing() {
+        use ferrofetch_core::storage::{ChangeSet, Store};
+        use ferrofetch_shared::{Availability, LinkId, PackageId};
+        let data = TempDir::new().unwrap();
+        let downloads = data.path().join("downloads");
+        let dir = data.path().join("engine");
+        let link = LinkInfo {
+            id: LinkId(1),
+            package_id: PackageId(1),
+            url: "http://127.0.0.1:9/CONIN$.zip".into(),
+            name: "CONIN$.zip".into(),
+            host: "127.0.0.1".into(),
+            size: Some(100),
+            state: LinkState::Finished,
+            availability: Availability::Online,
+            enabled: true,
+            priority: Priority::Default,
+            resumable: None,
+            checksum: None,
+            bytes_loaded: 100,
+            speed_bps: 0,
+            eta_secs: None,
+            connections: 0,
+            added_at: 0,
+            finished_at: Some(0),
+            comment: String::new(),
+            pending_intake: None,
+        };
+        let p = PackageInfo {
+            id: PackageId(1),
+            list: ListKind::Downloads,
+            name: "reserved".into(),
+            save_to: downloads.display().to_string(),
+            comment: String::new(),
+            priority: Priority::Default,
+            archive_password: None,
+            auto_extract: true,
+            extract_state: ExtractState::Idle,
+            links: vec![LinkId(1)],
+            added_at: 0,
+            finish_announced: true,
+            extracted: Vec::new(),
+        };
+        {
+            let store = Store::open(&dir).unwrap();
+            let changes = ChangeSet { upsert_packages: vec![(p.clone(), 0)], upsert_links: vec![link], ..ChangeSet::default() };
+            store.save_batch(&changes).unwrap();
+        }
+        let engine = Engine::open(config(&dir, &downloads)).await.unwrap();
+        let mut s = engine.snapshot().await.settings;
+        s.extraction.target = ExtractTarget::SubfolderPerArchive;
+        engine.update_settings(s).await;
+        let mut rx = engine.subscribe();
+        engine.extract_now(pkgs(&[&p])).await;
+        let snap = engine.snapshot().await;
+        let ExtractState::Failed { reason } = state(&snap, &p) else { panic!("{:?}", state(&snap, &p)) };
+        assert!(reason.contains("CONIN$.zip") && reason.contains("folder"), "{reason}");
+        let warned = warnings(&drain(&mut rx));
+        assert!(warned.iter().any(|w| w.contains("reserved") && w.contains("CONIN$.zip")), "{warned:?}");
+        assert!(names_in(&downloads).is_empty(), "nothing made: {:?}", names_in(&downloads));
+        engine.shutdown().await;
     }
 
     #[tokio::test]
