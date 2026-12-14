@@ -7,7 +7,8 @@
 //! playlists; `/gone` fails, `/garbage` prints no JSON, `/hang` never ends.
 //! Query parameters (download): `size`, `steps`, `step_ms`, `fail=403`, `exit_at=<bytes>`,
 //! `hang=1`, `child=1` (with `beat_dir=<dir>` for where its heartbeat goes, the `-P`
-//! folder otherwise), and `log=<path>` (also for queries), which records every call.
+//! folder otherwise), and `log=<path>` (also for queries), which records every call
+//! (its arguments and the folder it was started in).
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -107,7 +108,9 @@ fn main() {
             .as_ref()
             .and_then(|d| d.as_ref().ok())
             .and_then(Download::resumed_from);
-        let line = json!({ "args": args, "resumed_from": resumed });
+        // The folder it was started in, so tests see that it never runs from theirs.
+        let cwd = std::env::current_dir().ok();
+        let line = json!({ "args": args, "resumed_from": resumed, "cwd": cwd });
         let mut file = OpenOptions::new()
             .create(true)
             .append(true)
@@ -199,11 +202,15 @@ struct Url {
     query: HashMap<String, String>,
     /// The URL without its query and fragment.
     page: String,
+    /// The URL without its fragment: what a video reports as its own page, so a query
+    /// such as `log=` stays on the links made from it.
+    link: String,
 }
 
 impl Url {
     fn parse(url: &str) -> Url {
         let page = url.split(['?', '#']).next().unwrap_or(url).to_string();
+        let link = url.split('#').next().unwrap_or(url).to_string();
         let query_text = url
             .split('#')
             .next()
@@ -227,6 +234,7 @@ impl Url {
             path: page[path_start..].to_string(),
             query,
             page,
+            link,
         }
     }
 
@@ -305,7 +313,7 @@ fn video(id: &str, title: &str, url: &Url) -> Value {
         "_type": "video",
         "id": id,
         "title": title,
-        "webpage_url": url.page,
+        "webpage_url": url.link,
         "ext": "mp4",
         "filesize_approx": APPROX_SIZE,
         "subtitles": { "en": [{}], "de": [{}] },

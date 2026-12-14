@@ -173,6 +173,9 @@ const FIRST_PROMPT_ID: u64 = 1;
 
 impl Actor {
     pub fn new(parts: ActorParts) -> Actor {
+        // Plugins that read settings (which hosts are video sites) know them before the
+        // first link is looked at.
+        parts.registry.settings_changed(&parts.settings);
         let mut actor = Actor {
             grabber: GrabberState::new(&parts.settings),
             verifications: Verifications::default(),

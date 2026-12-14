@@ -43,6 +43,8 @@ impl Actor {
             self.grabber.checker = Arc::new(checker_for(&new));
         }
         self.settings = Arc::new(new);
+        // Plugins see the change before anything below schedules or checks a link.
+        self.registry.settings_changed(&self.settings);
         // A password goes only once the settings without its entry are on disk: if the
         // file could not be written, a restart would bring the entry back, and its
         // password must still be there (the failed write is already a warning).
@@ -126,6 +128,7 @@ impl Actor {
             Ok(Ok(mut settings)) => {
                 settings.revision = next_revision(self.settings.revision);
                 self.settings = Arc::new(settings);
+                self.registry.settings_changed(&self.settings);
                 self.save_settings_file().await;
                 self.emit(EngineEvent::SettingsChanged(Box::new((*self.settings).clone())));
                 Ok(())

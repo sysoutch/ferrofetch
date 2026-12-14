@@ -173,3 +173,20 @@ pub const TOOL_MIN_RATE_BPS: u64 = 1024;
 /// Reason shown on a video part link that no plugin takes any more.
 pub const VIDEO_SITES_OFF_REASON: &str =
     "Video sites are switched off, or this host is no longer on the list (Settings, Video sites)";
+
+/// Longest a question to the video tool (what is behind a page) may take before it and
+/// everything it started are ended. Long enough for a slow site's extraction of a large
+/// playlist; a crawl or a check never waits longer than this.
+pub const TOOL_QUERY_SECS: u64 = 60;
+
+/// Most of the tool's JSON answer that is read. A flat playlist of thousands of entries
+/// is a few MB; anything beyond is not an answer worth holding in memory.
+pub const TOOL_JSON_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// Most videos of one playlist taken in; the rest are left out, so one page cannot flood
+/// the Link Grabber.
+pub const MAX_PLAYLIST_ENTRIES: usize = 5000;
+
+/// Most videos whose title and size the video plugin remembers between a crawl and the
+/// checks of its parts. A forgotten video only costs one more question to the tool.
+pub const MEDIA_CACHE_ENTRIES: usize = 2000;

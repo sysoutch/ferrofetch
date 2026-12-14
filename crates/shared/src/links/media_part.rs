@@ -68,19 +68,22 @@ pub fn has_media_part(url: &str) -> bool {
 }
 
 /// Whether `host` is one of `hosts` or a subdomain of one, ignoring ASCII case. An
-/// empty host or entry matches nothing.
+/// empty host or entry matches nothing. Allocates nothing: it is asked for every link
+/// while the engine schedules.
 pub fn host_listed(host: &str, hosts: &[String]) -> bool {
-    let host = host.to_ascii_lowercase();
+    let host = host.as_bytes();
     if host.is_empty() {
         return false;
     }
     hosts.iter().any(|entry| {
-        let entry = entry.to_ascii_lowercase();
+        let entry = entry.as_bytes();
+        let Some(front_len) = host.len().checked_sub(entry.len()) else {
+            return false;
+        };
+        let (front, tail) = host.split_at(front_len);
         !entry.is_empty()
-            && (host == entry
-                || host
-                    .strip_suffix(&entry)
-                    .is_some_and(|front| front.ends_with('.')))
+            && tail.eq_ignore_ascii_case(entry)
+            && (front.is_empty() || front.ends_with(b"."))
     })
 }
 

@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
-use ferrofetch_shared::{Availability, Checksum};
+use ferrofetch_shared::{Availability, Checksum, Settings};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
@@ -87,6 +87,14 @@ pub struct ToolSlot {
     pub rate_limit_bps: Option<u64>,
 }
 
+/// What a crawl found behind a page: its links in page order, and the name the page
+/// gives them together (a playlist's or a video's title), if it gives one.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct Crawled {
+    pub package_name: Option<String>,
+    pub links: Vec<Url>,
+}
+
 /// What the engine lends a plugin for one call.
 #[derive(Clone)]
 pub struct PluginContext {
@@ -107,8 +115,17 @@ pub trait HostPlugin: Send + Sync {
     fn handles(&self, url: &Url) -> bool;
     /// Limits for `host`. Cheap and synchronous: called while scheduling.
     fn rules(&self, host: &str) -> HostRules;
+    /// The engine's settings, at start and after every change. Cheap and never blocks:
+    /// called on the engine task. A plugin that reads no settings ignores it.
+    fn settings_changed(&self, _settings: &Settings) {}
     /// The file links found behind `url` (a folder or page), in page order.
     async fn crawl(&self, cx: &PluginContext, url: &Url) -> Result<Vec<Url>, PluginError>;
+    /// `crawl`, with the name the page gives its links together. Plugins whose pages
+    /// name nothing keep this default: the links without a name.
+    async fn crawl_named(&self, cx: &PluginContext, url: &Url) -> Result<Crawled, PluginError> {
+        let links = self.crawl(cx, url).await?;
+        Ok(Crawled { package_name: None, links })
+    }
     /// Name, size and availability, without downloading the file.
     async fn check(&self, cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError>;
     /// What to download right now. `answer` is the user's reply to this link's last
