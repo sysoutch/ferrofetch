@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use ferrofetch_core::Engine;
 use tokio::sync::watch;
@@ -19,7 +20,9 @@ enum Startup {
 pub struct AppState {
     /// The window loads while the engine opens, so commands wait here instead of failing.
     startup: watch::Sender<Startup>,
-    data_dir: PathBuf,
+    /// Known only once Tauri's path resolver exists; the state itself is managed earlier
+    /// so a second launch can never find it missing.
+    data_dir: OnceLock<PathBuf>,
     /// Set by the first close request so a second one cannot start another shutdown.
     closing: AtomicBool,
     /// Set once the engine is shut down (or never opened): the next exit request may pass.
@@ -27,17 +30,21 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(data_dir: PathBuf) -> AppState {
+    pub fn new() -> AppState {
         AppState {
             startup: watch::channel(Startup::Opening).0,
-            data_dir,
+            data_dir: OnceLock::new(),
             closing: AtomicBool::new(false),
             exit_allowed: AtomicBool::new(false),
         }
     }
 
-    pub fn data_dir(&self) -> &PathBuf {
-        &self.data_dir
+    pub fn set_data_dir(&self, dir: PathBuf) {
+        let _ = self.data_dir.set(dir);
+    }
+
+    pub fn data_dir(&self) -> PathBuf {
+        self.data_dir.get().cloned().unwrap_or_default()
     }
 
     pub fn publish(&self, engine: Engine) {
@@ -79,21 +86,59 @@ impl AppState {
     }
 }
 
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn only_the_first_close_request_runs_the_shutdown() {
-        let state = AppState::new(PathBuf::new());
+        let state = AppState::new();
         assert!(state.begin_close());
         assert!(!state.begin_close());
     }
 
     #[tokio::test]
     async fn a_failed_start_gives_commands_an_error_instead_of_waiting_forever() {
-        let state = AppState::new(PathBuf::new());
+        let state = AppState::new();
         state.fail();
         assert_eq!(state.engine().await.err().as_deref(), Some(NOT_RUNNING));
+    }
+
+    #[tokio::test]
+    async fn work_that_arrives_before_the_engine_is_open_waits_and_then_gets_it() {
+        use ferrofetch_core::plugins::Registry;
+        use ferrofetch_core::storage::MemorySecrets;
+        use ferrofetch_core::EngineConfig;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let state = Arc::new(AppState::new());
+        let waiting = tokio::spawn({
+            let state = state.clone();
+            async move { state.started_engine().await.is_some() }
+        });
+        // Still opening: the second launch's links are held, not dropped or failed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished());
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = ferrofetch_core::Engine::open(EngineConfig {
+            data_dir: dir.path().to_path_buf(),
+            default_download_dir: dir.path().to_path_buf(),
+            secrets: Arc::new(MemorySecrets::default()),
+            retry_scale_ms: None,
+            registry: Arc::new(Registry::with_builtin()),
+        })
+        .await
+        .unwrap();
+        state.publish(engine.clone());
+        assert!(waiting.await.unwrap());
+        engine.shutdown().await;
     }
 }

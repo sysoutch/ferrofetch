@@ -4,11 +4,13 @@
 pub mod cli;
 pub mod commands;
 pub mod events;
+pub mod shutdown;
 pub mod state;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use ferrofetch_core::plugins::Registry;
 use ferrofetch_core::storage::KeyringSecrets;
@@ -16,6 +18,7 @@ use ferrofetch_core::{Engine, EngineConfig};
 use tauri::{AppHandle, Manager, RunEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
+use crate::shutdown::{run_bounded, SHUTDOWN_TIMEOUT_SECS};
 use crate::state::AppState;
 
 /// Set this to keep the lists and settings somewhere else (tests, a second profile).
@@ -27,18 +30,21 @@ const MAIN_WINDOW: &str = "main";
 /// Exit code of a start that failed; any non-zero value tells a caller it did not run.
 const EXIT_START_FAILED: i32 = 1;
 
-const EXIT_OK: i32 = 0;
-
 const START_FAILED_TITLE: &str = "Ferrofetch cannot start";
 
 pub fn run() {
     let built = tauri::Builder::default()
-        // Must come first: a second launch has to be caught before anything else starts.
+        // Managed before any plugin can call back, so a second launch finds it even while
+        // this one is still starting; its links wait inside `started_engine`.
+        .manage(AppState::new())
+        // Must be the first plugin: a second launch has to be caught before anything else starts.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             show_main_window(app);
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
-                let state = app.state::<AppState>();
+                let Some(state) = app.try_state::<AppState>() else {
+                    return;
+                };
                 // Waits if the first launch is still opening its engine.
                 if let Some(engine) = state.started_engine().await {
                     cli::add_links_from_args(&engine, &args).await;
@@ -48,7 +54,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let data_dir = data_dir(std::env::var_os(DATA_DIR_ENV), app.path().app_data_dir())?;
-            app.manage(AppState::new(data_dir.clone()));
+            app.state::<AppState>().set_data_dir(data_dir.clone());
             let config = EngineConfig {
                 data_dir,
                 default_download_dir: default_download_dir(app.handle()),
@@ -160,9 +166,18 @@ fn on_run_event(app: &AppHandle, event: RunEvent) {
         // A close during startup waits for the engine to open, then shuts it down; if
         // opening failed, the error dialog is already on its way to exiting.
         if let Some(engine) = state.started_engine().await {
-            engine.shutdown().await;
+            // Whatever happens to the shutdown, the process ends: the window is already
+            // gone, so a stuck exit would leave an invisible process.
+            let outcome = run_bounded(
+                async move { engine.shutdown().await },
+                Duration::from_secs(SHUTDOWN_TIMEOUT_SECS),
+            )
+            .await;
+            if let Some(line) = outcome.message() {
+                eprintln!("{line}");
+            }
             state.allow_exit();
-            app.exit(EXIT_OK);
+            app.exit(outcome.exit_code());
         }
     });
 }
