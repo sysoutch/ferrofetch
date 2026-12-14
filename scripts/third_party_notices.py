@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Regenerates the list of third-party crates in THIRD-PARTY.md.
 
-Usage, from the repository root (needs only Python 3 and cargo):
+Usage, from the repository root (needs only Python 3.10 or newer and cargo):
 
     python scripts/third_party_notices.py           # rewrite the section
     python scripts/third_party_notices.py --check   # exit 1 if it is out of date
