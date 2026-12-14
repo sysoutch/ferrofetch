@@ -1,3 +1,6 @@
 target/
 dist/
 crates/app/gen/
+
+# Local task-board link (holds a path on the developer's machine)
+taskitty.json
