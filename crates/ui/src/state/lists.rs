@@ -6,7 +6,8 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use ferrofetch_shared::view::filters::{passes, FilterCounts, FilterOff, LinkFacts};
+use ferrofetch_shared::view::filters::{passes, FilterCounts, FilterOff};
+use ferrofetch_shared::view::grabber_counts::GrabberIndex;
 use ferrofetch_shared::{LinkId, LinkInfo, ListKind, PackageId, PackageInfo, ProgressTick};
 use indexmap::IndexMap;
 use leptos::prelude::*;
@@ -46,10 +47,10 @@ pub struct Lists {
     /// so neither a progress tick nor a check result that changes nothing re-runs them.
     pub filter_revision: RwSignal<u64>,
     /// What the quick filters count, over the Link Grabber's links, kept link by link
-    /// (`refresh_grabber`): one link's check result changes it by that link only.
+    /// (`view::grabber_counts::GrabberIndex`, tested in shared): one link's check
+    /// result changes it by that link only.
     pub grabber_counts: RwSignal<FilterCounts>,
-    /// The facts each Grabber link is counted with now, to take them out again.
-    grabber_facts: StoredValue<HashMap<LinkId, LinkFacts>>,
+    grabber_index: StoredValue<GrabberIndex>,
 }
 
 impl Lists {
@@ -65,7 +66,7 @@ impl Lists {
             filter_off: RwSignal::new(FilterOff::default()),
             filter_revision: RwSignal::new(0),
             grabber_counts: RwSignal::new(FilterCounts::default()),
-            grabber_facts: StoredValue::new(HashMap::new()),
+            grabber_index: StoredValue::new(GrabberIndex::new()),
         }
     }
 
@@ -76,6 +77,11 @@ impl Lists {
     /// Takes over a snapshot. Items that still exist keep their signal (rows stay
     /// mounted after a resync); a signal is only written when its value changed.
     pub fn replace_all(&self, packages: Vec<PackageInfo>, links: Vec<LinkInfo>) {
+        debug_counters::full_recount();
+        self.count(|index| {
+            index.snapshot(&packages, &links);
+            true
+        });
         let mut old_packages = self.packages.get_untracked();
         let mut new_packages = IndexMap::with_capacity(packages.len());
         let mut grabber = Vec::new();
@@ -121,97 +127,26 @@ impl Lists {
         set_if_changed(self.order.downloads, downloads);
         dispose_later(old_packages.into_values().collect());
         dispose_later(old_links.into_values().collect());
-        self.recount_grabber();
     }
 
-    /// Counts the Grabber's links from scratch (a snapshot replaced everything).
-    fn recount_grabber(&self) {
-        debug_counters::full_recount();
-        let mut facts = HashMap::new();
-        let mut counts = FilterCounts::default();
-        self.links.with_untracked(|links| {
-            self.packages.with_untracked(|packages| {
-                for id in self.order.grabber.get_untracked() {
-                    let Some(ids) = packages
-                        .get(&id)
-                        .and_then(|p| p.try_with_untracked(|p| p.links.clone()))
-                    else {
-                        continue;
-                    };
-                    for link in ids {
-                        if let Some(f) = links
-                            .get(&link)
-                            .and_then(|l| l.try_with_untracked(LinkFacts::of))
-                        {
-                            counts.add(&f);
-                            facts.insert(link, f);
-                        }
-                    }
-                }
-            })
-        });
-        self.grabber_facts.set_value(facts);
-        self.grabber_counts.set(counts);
-    }
-
-    /// Brings the counts up to date for `ids` only: a link counts while it exists and
-    /// its package is in the Grabber. The counts signal changes once, if at all.
-    fn refresh_grabber(&self, ids: impl IntoIterator<Item = LinkId>) {
-        let mut changes: Vec<(Option<LinkFacts>, Option<LinkFacts>)> = Vec::new();
-        self.links.with_untracked(|links| {
-            self.packages.with_untracked(|packages| {
-                self.grabber_facts.update_value(|stored| {
-                    for id in ids {
-                        let now = links.get(&id).and_then(|l| {
-                            l.try_with_untracked(|l| {
-                                let in_grabber = packages
-                                    .get(&l.package_id)
-                                    .and_then(|p| {
-                                        p.try_with_untracked(|p| p.list == ListKind::Grabber)
-                                    })
-                                    .unwrap_or(false);
-                                in_grabber.then(|| LinkFacts::of(l))
-                            })
-                            .flatten()
-                        });
-                        let before = stored.get(&id).cloned();
-                        if before == now {
-                            continue;
-                        }
-                        match &now {
-                            Some(f) => stored.insert(id, f.clone()),
-                            None => stored.remove(&id),
-                        };
-                        changes.push((before, now));
-                    }
-                })
-            })
-        });
-        if changes.is_empty() {
-            return;
+    /// Feeds one event to the Grabber's counts and publishes them if they changed.
+    fn count(&self, apply: impl FnOnce(&mut GrabberIndex) -> bool) {
+        let mut changed = false;
+        self.grabber_index
+            .update_value(|index| changed = apply(index));
+        if changed {
+            let counts = self
+                .grabber_index
+                .with_value(|index| index.counts().clone());
+            self.grabber_counts.set(counts);
         }
-        self.grabber_counts.update(|counts| {
-            for (before, now) in &changes {
-                if let Some(f) = before {
-                    counts.remove(f);
-                }
-                if let Some(f) = now {
-                    counts.add(f);
-                }
-            }
-        });
     }
 
     pub fn upsert_packages(&self, packages: Vec<PackageInfo>) {
+        self.count(|index| index.packages_upserted(&packages));
         let mut added = Vec::new();
-        // The links of these packages, before and after: their list may have changed.
-        let mut affected: Vec<LinkId> = Vec::new();
         for info in packages {
-            affected.extend(info.links.iter().copied());
             let existing = self.packages.with_untracked(|m| m.get(&info.id).copied());
-            if let Some(signal) = existing {
-                signal.with_untracked(|p| affected.extend(p.links.iter().copied()));
-            }
             match existing {
                 Some(signal) => {
                     let old_list = signal.with_untracked(|p| p.list);
@@ -226,7 +161,6 @@ impl Lists {
             }
         }
         if added.is_empty() {
-            self.refresh_grabber(affected);
             return;
         }
         for info in &added {
@@ -240,11 +174,10 @@ impl Lists {
                 map.insert(info.id, RwSignal::new(info));
             }
         });
-        self.refresh_grabber(affected);
     }
 
     pub fn upsert_links(&self, links: Vec<LinkInfo>) {
-        let ids: Vec<LinkId> = links.iter().map(|l| l.id).collect();
+        self.count(|index| index.links_upserted(&links));
         let mut added = Vec::new();
         let mut text_changed = false;
         let mut filtered_changed = false;
@@ -276,21 +209,11 @@ impl Lists {
                 }
             });
         }
-        self.refresh_grabber(ids);
     }
 
     pub fn remove(&self, packages: &[PackageId], links: &[LinkId]) {
-        // The links of removed packages leave the counts too.
-        let mut affected: Vec<LinkId> = links.to_vec();
-        self.packages.with_untracked(|map| {
-            for id in packages {
-                if let Some(p) = map.get(id) {
-                    p.try_with_untracked(|p| affected.extend(p.links.iter().copied()));
-                }
-            }
-        });
+        self.count(|index| index.removed(packages, links));
         self.remove_items(packages, links);
-        self.refresh_grabber(affected);
     }
 
     fn remove_items(&self, packages: &[PackageId], links: &[LinkId]) {

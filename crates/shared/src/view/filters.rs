@@ -257,6 +257,11 @@ impl FilterCounts {
         }
     }
 
+    /// Each combination of facts with how many links have it.
+    pub fn combinations(&self) -> impl Iterator<Item = (&LinkFacts, usize)> {
+        self.joint.iter().map(|(f, n)| (f, *n))
+    }
+
     /// Links counted.
     pub fn total(&self) -> usize {
         self.joint.values().sum()
@@ -597,9 +602,15 @@ mod tests {
         for l in &links {
             counts.add(&LinkFacts::of(l));
         }
-        let refs: Vec<&LinkInfo> = links.iter().collect();
         let mut off = FilterOff::default();
-        assert_eq!(counts.groups(&off), build_quick_filters(&refs, &off));
+        // Written out, not built by the same code.
+        assert_eq!(
+            counts.groups(&off).hosts,
+            vec![
+                ("a.example".to_string(), 3, true),
+                ("c.example".to_string(), 1, true)
+            ]
+        );
         assert_eq!(counts.total(), 4);
         // Movable: online or unknown, not being checked (links 1 and 4).
         assert_eq!(counts.movable_shown(&off), 2);
@@ -607,15 +618,25 @@ mod tests {
         off.set_host("c.example", false);
         assert_eq!(counts.movable_shown(&off), 1);
         assert_eq!(counts.hidden(&off), 1);
-        assert_eq!(counts.groups(&off), build_quick_filters(&refs, &off));
+        assert_eq!(
+            counts.groups(&off).hosts[1],
+            ("c.example".to_string(), 1, false)
+        );
 
         // A check result: the old facts go, the new ones come.
         let before = LinkFacts::of(&links[3]);
         links[3].state = LinkState::Checking;
         counts.remove(&before);
         counts.add(&LinkFacts::of(&links[3]));
-        let refs: Vec<&LinkInfo> = links.iter().collect();
-        assert_eq!(counts.groups(&off), build_quick_filters(&refs, &off));
+        assert_eq!(
+            counts.groups(&off).availability,
+            vec![
+                (E::Is(Availability::Online), 1, true),
+                (E::Checking, 1, true),
+                (E::Is(Availability::WebPage), 1, true),
+                (E::Is(Availability::Offline), 1, true),
+            ]
+        );
         assert_eq!(counts.movable_shown(&FilterOff::default()), 1);
         // Removing every link leaves nothing, not zero entries.
         for l in &links {

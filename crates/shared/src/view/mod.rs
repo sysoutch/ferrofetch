@@ -5,6 +5,7 @@ pub mod confirm_outcome;
 pub mod filters;
 pub mod format;
 pub mod frame_gate;
+pub mod grabber_counts;
 pub mod open_prompts;
 pub mod prompt_memory;
 pub mod recent_folders;
