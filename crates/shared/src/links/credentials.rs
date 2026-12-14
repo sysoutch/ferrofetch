@@ -42,11 +42,16 @@ pub fn strip_url_credentials(text: &str) -> String {
     out
 }
 
-/// The authority of a URL ends at its path, query or fragment, or where the URL itself
-/// ends inside a sentence (a blank, a quote, a closing bracket).
+/// The authority of a URL ends at its path, query or fragment, at a blank, or at a
+/// character that can never stand unencoded in a user name or password (the `url` crate
+/// always percent-encodes these there). Nothing else ends it: brackets, quotes, commas
+/// and the like are legal in a password as typed, so a closing bracket after the host
+/// is simply kept with the host. When in doubt this takes too much for the login: a
+/// word too many gone from an error text costs nothing, a password left in does.
 fn ends_authority(c: char) -> bool {
-    matches!(c, '/' | '?' | '#' | '\\' | '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';')
+    matches!(c, '/' | '?' | '#' | '\\' | '"' | '<' | '>' | '`' | '{' | '}' | '[' | ']' | '^' | '|' | ';' | '=')
         || c.is_whitespace()
+        || c.is_control()
 }
 
 #[cfg(test)]
@@ -109,6 +114,83 @@ mod tests {
             "Zeitüberschreitung bei https://bücher.example/ä.zip",
         ] {
             assert_eq!(strip_url_credentials(text), text);
+        }
+    }
+
+    /// Characters the `url` crate leaves as they are in a user name or password.
+    const UNENCODED_IN_USERINFO: &str = "!$&'()*+,-._~";
+
+    #[test]
+    fn a_password_with_punctuation_the_parser_leaves_alone_goes_too() {
+        for mark in ['(', ')', '\'', ',', '!', '*', '$', '&', '+'] {
+            let password = format!("pa{mark}ss{mark}");
+            let typed = Url::parse(&format!("http://bob:{password}@host.test/page.html")).unwrap();
+            assert!(typed.as_str().contains(&password), "the parser keeps {mark} as typed");
+            let text = format!("No file links were found on {typed}.");
+            assert_eq!(
+                strip_url_credentials(&text),
+                "No file links were found on http://host.test/page.html.",
+                "{mark}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_password_with_an_at_sign_goes_whole() {
+        // Typed raw, the parser encodes all but the last `@`; either form is removed.
+        let typed = Url::parse("http://bob:p@ss@w0rd@host.test/x").unwrap();
+        assert_eq!(typed.as_str(), "http://bob:p%40ss%40w0rd@host.test/x");
+        assert_eq!(strip_url_credentials(&format!("failed: {typed}")), "failed: http://host.test/x");
+        assert_eq!(strip_url_credentials("failed: http://bob:p@ss@w0rd@host.test/x"), "failed: http://host.test/x");
+    }
+
+    #[test]
+    fn what_wraps_a_url_in_a_sentence_survives() {
+        for (text, clean) in [
+            ("error for url (http://bob:pa(ss@host.test): refused", "error for url (http://host.test): refused"),
+            ("error for url (http://bob:pw@host.test/a b): refused", "error for url (http://host.test/a b): refused"),
+            ("tried \"https://bob:p',w@host.test\", gave up", "tried \"https://host.test\", gave up"),
+            ("tried 'https://bob:pw@host.test', gave up", "tried 'https://host.test', gave up"),
+            ("see <http://bob:p)w@host.test:8080> and [http://a:b@[::1]:80/x]", "see <http://host.test:8080> and [http://[::1]:80/x]"),
+            ("one http://a:(1)@one.test/x, two http://b:2,2@two.test.", "one http://one.test/x, two http://two.test."),
+        ] {
+            assert_eq!(strip_url_credentials(text), clean);
+        }
+    }
+
+    #[test]
+    fn no_generated_password_survives_in_a_sentence() {
+        // A small fixed generator: every password is built from the characters the
+        // parser leaves unencoded, in changing order and length.
+        let marks: Vec<char> = UNENCODED_IN_USERINFO.chars().collect();
+        let mut state: u32 = 0x9E37_79B9;
+        let mut next = move || {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) as usize
+        };
+        for round in 0..500 {
+            let len = 4 + next() % 9;
+            // A marker no host or sentence here contains, then the punctuation.
+            let mut password = String::from("Zq9");
+            for _ in 0..len {
+                password.push(marks[next() % marks.len()]);
+                if next() % 3 == 0 {
+                    password.push('x');
+                }
+            }
+            let user = if round % 2 == 0 { "bob" } else { "b(o,b" };
+            let url = Url::parse(&format!("https://{user}:{password}@files.example.org:8443/a/b.zip?q=1")).unwrap();
+            assert!(url.as_str().contains(&password), "the parser changed {password}");
+            for sentence in [
+                format!("error sending request for url ({url}): connection refused"),
+                format!("{url} could not be read"),
+                format!("tried \"{url}\", then '{url}'."),
+            ] {
+                let clean = strip_url_credentials(&sentence);
+                assert!(!clean.contains(&password), "{password} survived in: {clean}");
+                assert!(!clean.contains("Zq9") && !clean.contains(user), "{clean}");
+                assert!(clean.contains("https://files.example.org:8443/a/b.zip?q=1"), "{clean}");
+            }
         }
     }
 }
