@@ -95,4 +95,9 @@ pub struct Snapshot {
     /// loaded), one line each. Sent here because events before the UI subscribes are lost.
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Questions still waiting for an answer, oldest first. A window that loads the
+    /// snapshot (at start or after missing events) shows them even if it never saw
+    /// their `Prompt` event, and drops any it holds that are no longer open.
+    #[serde(default)]
+    pub prompts: Vec<UserPrompt>,
 }

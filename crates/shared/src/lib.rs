@@ -227,14 +227,20 @@ mod tests {
             run_state: RunState::Running,
             settings: Settings::default(),
             warnings: vec!["one row could not be read".into()],
+            prompts: vec![UserPrompt {
+                id: 3,
+                kind: PromptKind::Plugin { text: "?".into() },
+            }],
         };
         let back: Snapshot = serde_json::from_str(&serde_json::to_string(&snapshot).unwrap()).unwrap();
         assert_eq!(back, snapshot);
         // Snapshots from before `warnings` existed still read.
         let mut old = serde_json::to_value(&snapshot).unwrap();
         old.as_object_mut().unwrap().remove("warnings");
+        old.as_object_mut().unwrap().remove("prompts");
         let back: Snapshot = serde_json::from_value(old).unwrap();
         assert!(back.warnings.is_empty());
+        assert!(back.prompts.is_empty());
 
         let moves = [
             MoveTarget::Top,

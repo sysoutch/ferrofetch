@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use ferrofetch_shared::{
     Checksum, EngineEvent, LinkId, LinkInfo, LinkState, ListKind, Notice, PackageId, RunState,
-    Settings, Snapshot,
+    Settings, Snapshot, UserPrompt,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, WeakUnboundedSender};
 use tokio::sync::watch;
@@ -133,6 +133,10 @@ pub(crate) struct Actor {
     affected: Vec<PackageId>,
     /// Open prompts, each with the link it is about.
     pub(super) prompts: BTreeMap<u64, OpenPrompt>,
+    /// Every question sent out and not yet closed, as it was sent, for the snapshot.
+    /// Kept by `emit` from the `Prompt` and `PromptClosed` events themselves, so each
+    /// kind of question (file exists, host plugin, archive password) is covered.
+    asked: BTreeMap<u64, UserPrompt>,
     pub(super) next_prompt: u64,
     next_run: u64,
     pub(super) limiter: Arc<Limiter>,
@@ -184,6 +188,7 @@ impl Actor {
             host_answer: HashMap::new(),
             affected: Vec::new(),
             prompts: BTreeMap::new(),
+            asked: BTreeMap::new(),
             next_prompt: FIRST_PROMPT_ID,
             next_run: 0,
             limiter: parts.limiter,
@@ -432,6 +437,15 @@ impl Actor {
     /// Sends `event` after the list changes made before it, so subscribers see the state
     /// an event refers to before the event itself.
     pub(super) fn emit(&mut self, event: EngineEvent) {
+        match &event {
+            EngineEvent::Prompt(prompt) => {
+                self.asked.insert(prompt.id, prompt.clone());
+            }
+            EngineEvent::PromptClosed(id) => {
+                self.asked.remove(id);
+            }
+            _ => {}
+        }
         self.publish_feed();
         self.bus.send(event);
     }
@@ -504,6 +518,13 @@ impl Actor {
             run_state: self.run_state,
             settings: (*self.settings).clone(),
             warnings,
+            // Only questions still waiting on an answer; the map is in id order.
+            prompts: self
+                .asked
+                .values()
+                .filter(|p| self.prompts.contains_key(&p.id) || self.extractions.is_asking(p.id))
+                .cloned()
+                .collect(),
         }
     }
 

@@ -56,6 +56,13 @@ pub(super) struct Extractions {
     next_run: u64,
 }
 
+impl Extractions {
+    /// Whether password question `id` is still waiting for its answer.
+    pub(super) fn is_asking(&self, id: u64) -> bool {
+        self.asking.contains_key(&id)
+    }
+}
+
 /// Unpacking one package's archives, one after the other.
 struct Job {
     package: PackageId,

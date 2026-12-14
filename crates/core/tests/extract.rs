@@ -1738,8 +1738,10 @@ mod engine {
         let mut rx = h.engine.subscribe();
         h.engine.start().await;
         let prompt = next_prompt(&mut rx).await;
+        assert_eq!(h.engine.snapshot().await.prompts, vec![prompt.clone()], "the open password question");
         h.engine.answer_prompt(prompt.id, PromptAnswer::Cancel).await;
         let snap = h.until("ended", |s| ended(s, &p)).await;
+        assert!(snap.prompts.is_empty(), "{:?}", snap.prompts);
         let ExtractState::Failed { reason } = state(&snap, &p) else { panic!("{:?}", state(&snap, &p)) };
         assert!(reason.contains("locked.zip") && reason.to_lowercase().contains("password"), "{reason}");
         assert_eq!(std::fs::read(h.target("huge.bin")).unwrap(), data(EXTRACT_BLOCK * 4, 6));

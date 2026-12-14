@@ -884,6 +884,40 @@ async fn remove_with_files_deletes_part_and_finished_file() {
 
 // ---------------------------------------------------------------- prompts, settings, network
 
+/// A window that loads the snapshot (at start, or after missing events) sees every open
+/// question, and none that has been answered.
+#[tokio::test]
+async fn snapshot_carries_open_prompts_until_they_are_answered() {
+    let mut h = harness().await;
+    std::fs::create_dir_all(&h.downloads).unwrap();
+    for n in ["a.bin", "b.bin"] {
+        std::fs::write(h.target(n), b"already here").unwrap();
+    }
+    let list = urls(&h, &["a.bin", "b.bin"], 2_000, None);
+    h.add("p", &list).await;
+    assert!(h.engine.snapshot().await.prompts.is_empty());
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let mut asked: Vec<UserPrompt> = Vec::new();
+    wait_for(&mut rx, |e| {
+        if let EngineEvent::Prompt(p) = e {
+            asked.push(p.clone());
+        }
+        asked.len() == 2
+    })
+    .await;
+    asked.sort_by_key(|p| p.id);
+    assert_eq!(h.engine.snapshot().await.prompts, asked, "open questions, in id order");
+
+    h.engine.answer_prompt(asked[0].id, PromptAnswer::Skip).await;
+    wait_for(&mut rx, |e| *e == EngineEvent::PromptClosed(asked[0].id)).await;
+    assert_eq!(h.engine.snapshot().await.prompts, vec![asked[1].clone()]);
+
+    h.engine.answer_prompt(asked[1].id, PromptAnswer::Cancel).await;
+    wait_for(&mut rx, |e| *e == EngineEvent::PromptClosed(asked[1].id)).await;
+    assert!(h.engine.snapshot().await.prompts.is_empty());
+}
+
 #[tokio::test]
 async fn file_exists_ask_prompts_and_honours_answer() {
     let mut h = harness().await;
@@ -2537,10 +2571,16 @@ async fn ask_prompts_then_downloads_with_answer() {
     assert_eq!(state_of(&snap, l[0].id), LinkState::NeedsInput { prompt_id: id });
     assert_eq!(snap.run_state, RunState::Running, "an open question keeps the run going");
     assert_eq!(h.server.hits("/s/a.bin"), 0);
+    assert_eq!(
+        snap.prompts,
+        vec![UserPrompt { id, kind: PromptKind::Plugin { text: "Password?".into() } }],
+        "the snapshot carries the open plugin question"
+    );
 
     h.engine.answer_prompt(id, PromptAnswer::Text("secret".into())).await;
     wait_for(&mut rx, |e| *e == EngineEvent::PromptClosed(id)).await;
     let snap = h.until("asked link finished", all_finished).await;
+    assert!(snap.prompts.is_empty());
     assert_eq!(state_of(&snap, l[0].id), LinkState::Finished);
     assert_eq!(plugin.calls("/s/a.bin"), [None, Some("secret".to_string())]);
     assert_eq!(std::fs::read(h.target("a.bin")).unwrap(), pattern_bytes(6_000, 3));

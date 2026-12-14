@@ -130,6 +130,7 @@ impl Engine {
             run_state: RunState::Stopped,
             settings: Settings::default(),
             warnings: vec!["The engine has shut down.".into()],
+            prompts: Vec::new(),
         })
     }
 

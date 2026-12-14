@@ -205,6 +205,7 @@ mod tests {
             run_state: RunState::Stopped,
             settings: Settings::default(),
             warnings: vec![],
+            prompts: vec![],
         }
     }
 
