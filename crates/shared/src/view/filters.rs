@@ -75,9 +75,19 @@ const DISK_IMAGE: &[&str] = &[
     "iso", "img", "dmg", "vhd", "vhdx", "vmdk", "qcow2", "nrg", "mdf",
 ];
 
+/// Digits in the number of a split archive's part (`.001`), as the engine reads them.
+const SPLIT_DIGITS: usize = 3;
+/// Digits after the letter of an old-style volume (`.r00`, `.z01`).
+const VOLUME_DIGITS: usize = 2;
+
+fn all_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// The type of a file named `name`, from its last extension. Parts of split archives
-/// count as archives: `.part1.rar` (by its `.rar`), `.7z.001` and `.001` (a number),
-/// `.r00` and `.z01` (a letter and a number). No extension: `Other`.
+/// count as archives: `.part1.rar` (by its `.rar`), `.7z.001` and `.001` (exactly three
+/// digits), `.r00` and `.z01` (a letter and two digits). Any other number (a version,
+/// a year) is not an extension: the one before it counts. No extension: `Other`.
 pub fn file_type(name: &str) -> FileType {
     let Some((stem, ext)) = name.rsplit_once('.') else {
         return FileType::Other;
@@ -87,12 +97,27 @@ pub fn file_type(name: &str) -> FileType {
         return FileType::Other;
     }
     let ext = ext.to_ascii_lowercase();
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let numbered_part =
-        digits(&ext) || (ext.len() >= 2 && matches!(&ext[..1], "r" | "z") && digits(&ext[1..]));
-    if numbered_part {
+    if all_digits(&ext) {
+        if ext.len() == SPLIT_DIGITS {
+            return FileType::Archive;
+        }
+        return match stem.rsplit_once('.') {
+            Some((inner, before)) if !inner.is_empty() && !all_digits(before) => {
+                by_extension(&before.to_ascii_lowercase())
+            }
+            _ => FileType::Other,
+        };
+    }
+    let volume =
+        ext.len() == VOLUME_DIGITS + 1 && matches!(&ext[..1], "r" | "z") && all_digits(&ext[1..]);
+    if volume {
         return FileType::Archive;
     }
+    by_extension(&ext)
+}
+
+/// The type a lower-case extension stands for.
+fn by_extension(ext: &str) -> FileType {
     let groups: [(&[&str], FileType); 7] = [
         (ARCHIVE, FileType::Archive),
         (VIDEO, FileType::Video),
@@ -104,7 +129,7 @@ pub fn file_type(name: &str) -> FileType {
     ];
     groups
         .into_iter()
-        .find(|(list, _)| list.contains(&ext.as_str()))
+        .find(|(list, _)| list.contains(&ext))
         .map_or(FileType::Other, |(_, kind)| kind)
 }
 
@@ -269,6 +294,16 @@ mod tests {
             (".hidden", Other),
             ("strange.xyz", Other),
             ("", Other),
+            // A number is a split part only with exactly three digits; any other
+            // number is a version or a year, and the extension before it counts.
+            ("kernel-6.1", Other),
+            ("v1.2", Other),
+            ("report.2023", Other),
+            ("report.pdf.2023", Document),
+            ("setup.exe.12", Executable),
+            ("movie.mkv.001", Archive),
+            ("old.r1", Other),
+            ("old.z1", Other),
         ];
         for (name, want) in cases {
             assert_eq!(file_type(name), want, "{name}");
