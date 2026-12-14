@@ -24,7 +24,8 @@
 - **Packages**: links are grouped into packages with their own folder, priority and
   archive password.
 - **Extraction**: ZIP, 7z, RAR and tar archives are unpacked when a package finishes,
-  including multi-part archives.
+  including multi-part ZIP and 7z archives. Multi-part RAR is implemented but not
+  tested yet: there was no tool at hand to make RAR test files.
 - **Rules**: packagizer and filter rules decide where files go and which links are
   ignored.
 - **Settings** for connections, proxies, logins, extraction and appearance. Passwords
