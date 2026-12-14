@@ -3,14 +3,22 @@
 
 use std::sync::Arc;
 
-use ferrofetch_shared::{EngineEvent, Settings};
+use ferrofetch_shared::{EngineEvent, Settings, SETTINGS_CHANGED_MEANWHILE};
 
 use super::actor::Actor;
 use super::grabber::checker_for;
+use crate::error::EngineError;
 use crate::storage::{remove_login, save_settings, set_login};
 
 impl Actor {
-    pub(super) async fn update_settings(&mut self, new: Settings) {
+    /// Saves `new` if it is based on the current revision (see `Settings::revision`);
+    /// the login list is kept as it is, since only `set_login` and `remove_login` change it.
+    pub(super) async fn update_settings(&mut self, mut new: Settings) -> Result<(), EngineError> {
+        if new.revision != self.settings.revision {
+            return Err(EngineError(SETTINGS_CHANGED_MEANWHILE.into()));
+        }
+        new.login_hosts = self.settings.login_hosts.clone();
+        new.revision = self.settings.revision + 1;
         let connection_changed = new.connection != self.settings.connection;
         let check_limits = (new.grabber.check_parallel, new.grabber.check_per_host);
         if check_limits != (self.settings.grabber.check_parallel, self.settings.grabber.check_per_host) {
@@ -35,6 +43,7 @@ impl Actor {
         self.emit(EngineEvent::SettingsChanged((*self.settings).clone()));
         // Raised limits start more transfers now; lowered ones let running ones finish.
         self.schedule();
+        Ok(())
     }
 
     pub(super) async fn set_login(&mut self, host: String, user: String, password: String) {
@@ -60,7 +69,8 @@ impl Actor {
         })
         .await;
         match result {
-            Ok(Ok(settings)) => {
+            Ok(Ok(mut settings)) => {
+                settings.revision = self.settings.revision + 1;
                 self.settings = Arc::new(settings);
                 self.save_settings_file().await;
                 self.emit(EngineEvent::SettingsChanged((*self.settings).clone()));

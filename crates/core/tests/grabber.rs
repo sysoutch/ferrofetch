@@ -220,7 +220,7 @@ impl Harness {
     async fn settings(&self, f: impl FnOnce(&mut Settings)) {
         let mut s = self.engine.snapshot().await.settings;
         f(&mut s);
-        self.engine.update_settings(s).await;
+        self.engine.update_settings(s).await.unwrap();
     }
 
     fn file(&self, path: &str, len: usize, seed: u8) -> String {

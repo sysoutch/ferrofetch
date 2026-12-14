@@ -101,6 +101,12 @@ pub const EVENT_ENGINE: &str = "engine";
 /// reload the snapshot, because its copy may be out of date.
 pub const EVENT_RESYNC: &str = "engine-resync";
 
+/// The error `update_settings` answers with when the settings it was given are based on
+/// an older `Settings::revision` than the engine's: nothing was changed, and the caller
+/// should apply its edits again to the newest settings. Compared by equality.
+pub const SETTINGS_CHANGED_MEANWHILE: &str =
+    "The settings were changed meanwhile, so this change was not saved.";
+
 /// What the `app_info` command returns.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct AppInfo {

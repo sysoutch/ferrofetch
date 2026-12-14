@@ -217,6 +217,11 @@ impl Default for TraySettings {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct Settings {
+    /// Counts every change the engine has applied to the settings, whoever made it (a
+    /// save from the UI, a login added or removed, a learned archive password, the
+    /// download folder filled in at first start). A save based on an older revision is
+    /// refused (`SETTINGS_CHANGED_MEANWHILE`), so it cannot undo a change it never saw.
+    pub revision: u64,
     pub general: GeneralSettings,
     pub connection: ConnectionSettings,
     pub grabber: GrabberSettings,

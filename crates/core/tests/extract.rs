@@ -1094,7 +1094,7 @@ mod engine {
         pub async fn settings(&self, f: impl FnOnce(&mut Settings)) {
             let mut s = self.engine.snapshot().await.settings;
             f(&mut s);
-            self.engine.update_settings(s).await;
+            self.engine.update_settings(s).await.unwrap();
         }
 
         /// Serves `bytes` as `/name`; the downloaded file is `name`.
@@ -1417,6 +1417,31 @@ mod engine {
             matches!(e, EngineEvent::SettingsChanged(s) if s.extraction.passwords == ["secret".to_string()])
         });
         assert!(changed, "the new password is announced with the settings");
+    }
+
+    /// A password the engine learned meanwhile is not lost by a save built before it.
+    #[tokio::test]
+    async fn a_learned_password_survives_an_older_save() {
+        let mut h = harness().await;
+        let urls = vec![h.serve("s.zip", zip_bytes(&small(), Some("secret")))];
+        let (p, _) = h.add("pack", &urls, None, None).await;
+        let mut rx = h.engine.subscribe();
+        h.engine.start().await;
+        let UserPrompt { id, .. } = next_prompt(&mut rx).await;
+        let mut stale = h.engine.snapshot().await.settings;
+        stale.extraction.overwrite = true;
+        h.engine.answer_prompt(id, PromptAnswer::Password("secret".into())).await;
+        let snap = h.until("done", |s| ended(s, &p)).await;
+        assert_eq!(snap.settings.extraction.passwords, vec!["secret".to_string()]);
+        assert!(snap.settings.revision > stale.revision, "learning a password is a change");
+
+        assert!(h.engine.update_settings(stale).await.is_err(), "built before the password was learned");
+        let mut rebased = h.engine.snapshot().await.settings;
+        rebased.extraction.overwrite = true;
+        h.engine.update_settings(rebased).await.unwrap();
+        let s = h.engine.snapshot().await.settings;
+        assert!(s.extraction.overwrite);
+        assert_eq!(s.extraction.passwords, vec!["secret".to_string()]);
     }
 
     #[tokio::test]
@@ -2009,7 +2034,7 @@ mod engine {
         let engine = Engine::open(config(&dir, &downloads)).await.unwrap();
         let mut s = engine.snapshot().await.settings;
         s.extraction.target = ExtractTarget::SubfolderPerArchive;
-        engine.update_settings(s).await;
+        engine.update_settings(s).await.unwrap();
         let mut rx = engine.subscribe();
         engine.extract_now(pkgs(&[&p])).await;
         let snap = engine.snapshot().await;

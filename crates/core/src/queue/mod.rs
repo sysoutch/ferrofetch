@@ -64,7 +64,7 @@ pub(crate) enum Command {
     UpdateLink(LinkPatch, Reply),
     Merge(Selection, String, Reply),
     Split(Vec<LinkId>, String, Reply),
-    UpdateSettings(Settings, Reply),
+    UpdateSettings(Settings, Reply<Result<(), EngineError>>),
     SetLogin { host: String, user: String, password: String, reply: Reply },
     RemoveLogin(String, Reply),
     AnswerPrompt(u64, PromptAnswer, Reply),

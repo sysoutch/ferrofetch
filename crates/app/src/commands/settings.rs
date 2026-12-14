@@ -8,8 +8,14 @@ use crate::state::AppState;
 
 #[tauri::command]
 pub async fn update_settings(state: State<'_, AppState>, s: Settings) -> Result<(), String> {
-    state.engine().await?.update_settings(s).await;
-    Ok(())
+    // A save based on an older revision fails with `SETTINGS_CHANGED_MEANWHILE`, word
+    // for word, so the front end can recognise it and try again on the newest settings.
+    state
+        .engine()
+        .await?
+        .update_settings(s)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

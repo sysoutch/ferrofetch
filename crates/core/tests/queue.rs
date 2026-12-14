@@ -14,7 +14,7 @@ use ferrofetch_shared::{
     AddLinksRequest, Availability, EngineEvent, ExtractState, FileExistsPolicy, LinkId, LinkInfo,
     LinkPatch, LinkState, ListKind, MoveTarget, Notice, PackageId, PackageInfo, PackagePatch,
     Priority, PromptAnswer, PromptKind, ProxyEntry, ProxyKind, RemoveMode, RunState, Selection,
-    Settings, Snapshot, UserPrompt,
+    Settings, Snapshot, UserPrompt, LoginHost, SETTINGS_CHANGED_MEANWHILE,
 };
 use ferrofetch_testserver::{pattern_bytes, Behaviour, TestServer};
 use tempfile::TempDir;
@@ -94,7 +94,7 @@ impl Harness {
     async fn settings(&self, f: impl FnOnce(&mut Settings)) {
         let mut s = self.engine.snapshot().await.settings;
         f(&mut s);
-        self.engine.update_settings(s).await;
+        self.engine.update_settings(s).await.unwrap();
     }
 
     fn file(&self, path: &str, len: usize, seed: u8, bps: Option<u64>) -> String {
@@ -1082,6 +1082,100 @@ async fn stored_login_is_used() {
     h.engine.remove_login("127.0.0.1".into()).await;
     assert!(h.engine.snapshot().await.settings.login_hosts.is_empty());
     let _ = &h.secrets;
+}
+
+// ---------------------------------------------------------------- settings revisions
+
+/// The revision counts every change the engine applies, whoever made it.
+#[tokio::test]
+async fn the_settings_revision_counts_every_kind_of_change() {
+    let data = TempDir::new().unwrap();
+    let downloads = data.path().join("downloads");
+    let secrets = Arc::new(MemorySecrets::default());
+    let engine = Engine::open(config(&data.path().join("engine"), &downloads, secrets)).await.unwrap();
+    let first = engine.snapshot().await.settings;
+    assert_eq!(first.revision, 1, "filling in the download folder at first start is a change");
+    let mut rx = engine.subscribe();
+
+    let mut s = first.clone();
+    s.general.max_downloads = 7;
+    engine.update_settings(s).await.unwrap();
+    assert_eq!(engine.snapshot().await.settings.revision, 2);
+    engine.set_login("example.test".into(), "u".into(), "p".into()).await;
+    assert_eq!(engine.snapshot().await.settings.revision, 3);
+    engine.remove_login("example.test".into()).await;
+    let last = engine.snapshot().await.settings;
+    assert_eq!(last.revision, 4);
+    let mut echoed = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        if let EngineEvent::SettingsChanged(s) = event {
+            echoed.push(s.revision);
+        }
+    }
+    assert_eq!(echoed, [2, 3, 4], "every SettingsChanged carries the new revision");
+    // It is saved with the settings, so it goes on counting after a restart.
+    let file = std::fs::read_to_string(data.path().join("engine").join("settings.json")).unwrap();
+    assert!(file.contains("\"revision\": 4"), "{file}");
+    engine.shutdown().await;
+}
+
+/// A save built before another change is refused and changes nothing; built again on
+/// the newest settings it goes through and both changes are kept.
+#[tokio::test]
+async fn a_save_based_on_an_older_revision_is_refused() {
+    let h = harness().await;
+    let stale = h.engine.snapshot().await.settings;
+    let mut first = stale.clone();
+    first.general.max_downloads = 7;
+    h.engine.update_settings(first).await.unwrap();
+
+    let mut late = stale.clone();
+    late.general.max_retries = 9;
+    let refused = h.engine.update_settings(late).await.unwrap_err();
+    assert_eq!(refused.to_string(), SETTINGS_CHANGED_MEANWHILE);
+    let now = h.engine.snapshot().await.settings;
+    assert_eq!(now.revision, stale.revision + 1, "a refused save changes nothing");
+    assert_eq!((now.general.max_downloads, now.general.max_retries), (7, stale.general.max_retries));
+
+    let mut rebased = now.clone();
+    rebased.general.max_retries = 9;
+    h.engine.update_settings(rebased).await.unwrap();
+    let after = h.engine.snapshot().await.settings;
+    assert_eq!((after.general.max_downloads, after.general.max_retries), (7, 9));
+    assert_eq!(after.revision, stale.revision + 2);
+}
+
+/// A login added by `set_login` meanwhile is not lost by a save built before it.
+#[tokio::test]
+async fn a_login_added_meanwhile_survives_an_older_save() {
+    let h = harness().await;
+    let mut stale = h.engine.snapshot().await.settings;
+    stale.general.max_downloads = 6;
+    h.engine.set_login("example.test".into(), "alice".into(), "pw".into()).await;
+    assert!(h.engine.update_settings(stale).await.is_err(), "built before the login was added");
+    let mut rebased = h.engine.snapshot().await.settings;
+    rebased.general.max_downloads = 6;
+    h.engine.update_settings(rebased).await.unwrap();
+    let s = h.engine.snapshot().await.settings;
+    assert_eq!(s.general.max_downloads, 6);
+    assert_eq!(s.login_hosts.len(), 1);
+    assert_eq!((s.login_hosts[0].host.as_str(), s.login_hosts[0].username.as_str()), ("example.test", "alice"));
+}
+
+/// `update_settings` never touches the login list; only `set_login` and `remove_login` do.
+#[tokio::test]
+async fn update_settings_leaves_the_login_list_alone() {
+    let h = harness().await;
+    h.engine.set_login("example.test".into(), "alice".into(), "pw".into()).await;
+    let mut s = h.engine.snapshot().await.settings;
+    s.login_hosts.clear();
+    s.login_hosts.push(LoginHost { host: "other.test".into(), username: "mallory".into() });
+    s.general.max_downloads = 5;
+    h.engine.update_settings(s).await.unwrap();
+    let now = h.engine.snapshot().await.settings;
+    assert_eq!(now.general.max_downloads, 5);
+    assert_eq!(now.login_hosts.len(), 1);
+    assert_eq!(now.login_hosts[0].host, "example.test");
 }
 
 #[tokio::test]

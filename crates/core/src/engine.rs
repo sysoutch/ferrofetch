@@ -75,6 +75,8 @@ impl Engine {
 
         if settings.general.download_dir.trim().is_empty() {
             settings.general.download_dir = cfg.default_download_dir.display().to_string();
+            // A change like any other: a save built on the settings before it is refused.
+            settings.revision += 1;
             let (dir, s) = (cfg.data_dir.clone(), settings.clone());
             if let Err(e) = blocking(move || save_settings(&dir, &s)).await? {
                 warnings.push(e.to_string());
@@ -242,8 +244,14 @@ impl Engine {
         self.call(|r| Command::Split(links, name, r)).await
     }
 
-    pub async fn update_settings(&self, s: Settings) {
-        self.call(|r| Command::UpdateSettings(s, r)).await
+    /// Saves `s` when it is based on the engine's current `Settings::revision`; then the
+    /// revision goes up by one. Otherwise nothing changes and the answer is the error
+    /// `SETTINGS_CHANGED_MEANWHILE`. `login_hosts` is never taken from `s`: only
+    /// `set_login` and `remove_login` change that list.
+    pub async fn update_settings(&self, s: Settings) -> Result<()> {
+        self.ask(|r| Command::UpdateSettings(s, r))
+            .await
+            .unwrap_or_else(|| Err(EngineError("The engine has shut down.".into())))
     }
 
     pub async fn set_login(&self, host: String, user: String, password: String) {

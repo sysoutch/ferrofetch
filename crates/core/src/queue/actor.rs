@@ -363,8 +363,9 @@ impl Actor {
             Command::Merge(sel, name, reply) => self.merge_packages(sel, name, reply),
             Command::Split(links, name, reply) => self.split_to_new_package(links, name, reply),
             Command::UpdateSettings(s, reply) => {
-                self.update_settings(s).await;
-                self.reply(reply);
+                let result = self.update_settings(s).await;
+                self.publish();
+                let _ = reply.send(result);
             }
             Command::SetLogin { host, user, password, reply } => {
                 self.set_login(host, user, password).await;
