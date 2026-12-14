@@ -1,7 +1,14 @@
 //! Total speed over the last `GRAPH_SECONDS`, one thin bar per second like iron
 //! filings standing in a field; the newest second in the accent colour. Drawn on a
-//! canvas when a sample arrives (at most once per progress tick), never while the
-//! window is hidden.
+//! canvas in at most one animation frame per change (a progress tick, the idle sample,
+//! a theme or size change), none while the window is hidden, and once when it shows
+//! again.
+
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use ferrofetch_shared::view::frame_gate::FrameGate;
 
 use leptos::html;
 use leptos::prelude::*;
@@ -32,39 +39,75 @@ const VAR_BASELINE: &str = "--graph-baseline";
 pub fn SpeedGraph() -> impl IntoView {
     let canvas = NodeRef::<html::Canvas>::new();
     let history = stores().totals.history;
-    let appearance = stores().settings.current;
+    let settings = stores().settings.current;
+    let gate = Rc::new(RefCell::new(FrameGate::new()));
 
+    // One way in for every reason to redraw: at most one frame pending, none while
+    // hidden (`FrameGate`). The frame comes after the theme attribute is applied.
+    let schedule = {
+        let gate = Rc::clone(&gate);
+        move || {
+            if !gate.borrow_mut().want_frame(document_hidden()) {
+                return;
+            }
+            let gate = Rc::clone(&gate);
+            request_animation_frame(move || {
+                gate.borrow_mut().frame_ran();
+                if let Some(element) = canvas.get_untracked() {
+                    redraw(&element, history);
+                }
+            });
+        }
+    };
+
+    // A new sample, or a theme or density change (other colours, another size).
+    let on_change = schedule.clone();
     Effect::new(move |_| {
         history.track();
-        // A theme switch changes the colours; redraw with the new ones.
-        appearance.with(|s| s.appearance);
-        if let Some(element) = canvas.get() {
-            // On the next frame: after the theme attribute is applied, and never while
-            // the window is hidden (browsers hold frames back then).
-            request_animation_frame(move || redraw(&element, history));
+        settings.with(|s| (s.appearance.theme, s.appearance.density));
+        if canvas.get().is_some() {
+            on_change();
         }
     });
 
-    // Back from hidden: draw what was skipped.
-    if let Some(document) = web_sys::window().and_then(|w| w.document()) {
-        let listener = Closure::<dyn Fn()>::new(move || {
-            if let Some(element) = canvas.get_untracked() {
-                redraw(&element, history);
-            }
-        });
+    // Back from hidden: one redraw for everything skipped.
+    let on_visible = schedule.clone();
+    let visibility = Closure::<dyn Fn()>::new(on_visible);
+    let document = web_sys::window().and_then(|w| w.document());
+    if let Some(document) = &document {
         let _ = document.add_event_listener_with_callback(
             "visibilitychange",
-            listener.as_ref().unchecked_ref(),
+            visibility.as_ref().unchecked_ref(),
         );
-        let held = SendWrapper::new((document, listener));
-        on_cleanup(move || {
-            let (document, listener) = held.take();
-            let _ = document.remove_event_listener_with_callback(
-                "visibilitychange",
-                listener.as_ref().unchecked_ref(),
-            );
+    }
+
+    // The canvas changed size (density, system theme, zoom): redraw sharp at the new size.
+    let on_resize = schedule;
+    let resized = Closure::<dyn Fn()>::new(on_resize);
+    let observer = web_sys::ResizeObserver::new(resized.as_ref().unchecked_ref()).ok();
+    if let Some(observer) = observer.clone() {
+        Effect::new(move |_| {
+            if let Some(element) = canvas.get() {
+                observer.observe(&element);
+            }
         });
     }
+
+    // Page objects are not `Send`; the page is single-threaded, so the wrapper only
+    // satisfies the cleanup's signature.
+    let held = SendWrapper::new((document, visibility, observer, resized));
+    on_cleanup(move || {
+        let (document, visibility, observer, _resized) = held.take();
+        if let Some(document) = document {
+            let _ = document.remove_event_listener_with_callback(
+                "visibilitychange",
+                visibility.as_ref().unchecked_ref(),
+            );
+        }
+        if let Some(observer) = observer {
+            observer.disconnect();
+        }
+    });
 
     view! {
         <canvas
@@ -76,11 +119,14 @@ pub fn SpeedGraph() -> impl IntoView {
     }
 }
 
-fn redraw(canvas: &HtmlCanvasElement, history: RwSignal<std::collections::VecDeque<Sample>>) {
-    let hidden = web_sys::window()
+fn document_hidden() -> bool {
+    web_sys::window()
         .and_then(|w| w.document())
-        .is_none_or(|d| d.hidden());
-    if hidden {
+        .is_none_or(|d| d.hidden())
+}
+
+fn redraw(canvas: &HtmlCanvasElement, history: RwSignal<VecDeque<Sample>>) {
+    if document_hidden() {
         return;
     }
     let buckets = history.with_untracked(|h| per_second(h.iter(), now_ms()));
