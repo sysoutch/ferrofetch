@@ -679,6 +679,19 @@ impl Actor {
                     }
                 }
             }
+            Command::Split(links, ..) => {
+                // The new package takes the first link's folder; files of links from a
+                // package in another folder move there.
+                let links = m.selected_links(links);
+                if let Some(home) = links.first().and_then(|l| package_of(*l)) {
+                    let home_folder = folder_of(home);
+                    for l in links {
+                        if let Some(source) = package_of(l).filter(|s| folder_of(*s) != home_folder) {
+                            packages.push(source);
+                        }
+                    }
+                }
+            }
             Command::Merge(sel, ..) => {
                 // Everything moves into the first package; files only from other folders.
                 let selected = m.selected_packages(&sel.packages);

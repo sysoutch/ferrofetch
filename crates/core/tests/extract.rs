@@ -1913,6 +1913,32 @@ mod engine {
         }
     }
 
+    /// A split that pulls a link out of a package in another folder moves its file: the
+    /// package's extraction gives way first and resumes afterwards.
+    #[tokio::test]
+    async fn a_split_that_moves_files_gives_way_and_the_extraction_resumes() {
+        let mut h = harness().await;
+        let home_urls = vec![h.serve("home.txt", b"home".to_vec())];
+        let (_, home) = h.add("home", &home_urls, None, Some(false)).await;
+        let urls = vec![h.serve("c.zip", zip_bytes(&big(), None)), h.serve("note.txt", b"note".to_vec())];
+        let (p, l) = h.add("pack", &urls, None, None).await;
+        let elsewhere = h.data.path().join("elsewhere");
+        // Nothing downloaded yet: only the folder changes.
+        h.engine.update_package(move_to(&p, &elsewhere)).await;
+        let hold = fault::hold_after_first_block(&elsewhere.join("c.zip"));
+        h.engine.start().await;
+        reached(&hold).await;
+        let mut rx = h.engine.subscribe();
+        // Into the home link's folder: note.txt moves from `elsewhere` to downloads.
+        h.engine.split_to_new_package(vec![home[0].id, l[1].id], "split".into()).await;
+        assert!(h.target("note.txt").exists() && !elsewhere.join("note.txt").exists());
+        drop(hold);
+        let seen = extract_states_until(&mut rx, &p, |s| *s == ExtractState::Done).await;
+        assert!(seen.contains(&ExtractState::Idle), "stopped for the move, then resumed: {seen:?}");
+        assert_eq!(std::fs::read(elsewhere.join("huge.bin")).unwrap(), data(EXTRACT_BLOCK * 4, 6));
+        no_temp_files(&elsewhere);
+    }
+
     #[tokio::test]
     async fn packages_are_unpacked_one_at_a_time() {
         let mut h = harness().await;
