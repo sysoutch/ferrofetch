@@ -139,14 +139,18 @@ impl Model {
                 done(self.set_run_state(target))
             }
             "force_start" => {
-                let ids = self.selected_links(&arg(args, "sel")?);
-                let mut events = self
-                    .edit_links(&ids, |l| l.state = LinkState::Downloading)?
-                    .1;
-                if self.run_state == RunState::Stopped {
-                    events.extend(self.set_run_state(RunState::Running));
-                }
-                done(events)
+                // Like the engine: the links start now, whatever the run state, which
+                // stays as it is. Finished links are left alone.
+                let ids: Vec<LinkId> = self
+                    .selected_links(&arg(args, "sel")?)
+                    .into_iter()
+                    .filter(|id| {
+                        self.links
+                            .get(id)
+                            .is_some_and(|l| l.state != LinkState::Finished)
+                    })
+                    .collect();
+                self.edit_links(&ids, |l| l.state = LinkState::Downloading)
             }
             "stop_items" => {
                 let ids = self.selected_links(&arg(args, "sel")?);
@@ -253,10 +257,11 @@ impl Model {
     /// extraction advances.
     pub fn tick(&mut self, dt: Duration) -> Vec<EngineEvent> {
         let mut events = self.tick_extraction();
-        if self.run_state == RunState::Stopped {
+        let downloading: Vec<LinkId> = self.downloading();
+        // Stopped, only links started by hand (force start) move.
+        if self.run_state == RunState::Stopped && downloading.is_empty() {
             return events;
         }
-        let downloading: Vec<LinkId> = self.downloading();
         let limit = if self.run_state == RunState::Paused {
             // Like the engine: paused transfers keep trickling, whatever the limit is.
             Some(PAUSE_TRICKLE_BPS)
