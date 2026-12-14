@@ -1,6 +1,6 @@
 //! Filter rules: links the user never wants to see are dropped from the grabber.
 
-use ferrofetch_shared::{FilterRule, LinkInfo};
+use crate::{FilterRule, LinkInfo};
 
 use super::matching::matches;
 

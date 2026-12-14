@@ -1,7 +1,9 @@
 //! Where a checked link goes: its package, folder and settings, from what the user asked
 //! for when adding it, the packagizer rules and the defaults, in that order.
 
-use ferrofetch_shared::{AddLinksRequest, IntakeChoices, LinkInfo, Priority, Settings};
+use url::Url;
+
+use crate::{AddLinksRequest, IntakeChoices, LinkInfo, Priority, Settings};
 
 use super::grouping::package_name_for;
 use super::packagizer::apply_packagizer;
@@ -110,6 +112,11 @@ pub fn place(link: &LinkInfo, source: &str, overrides: &Overrides, settings: &Se
         enabled: actions.enabled.unwrap_or(true),
         auto_start: overrides.auto_start || actions.auto_start == Some(true),
     }
+}
+
+/// The host a link is listed under: the URL's host in lower case, empty when it has none.
+pub fn link_host(url: &Url) -> String {
+    url.host_str().unwrap_or_default().to_ascii_lowercase()
 }
 
 /// The last extension without the dot; empty when there is none.

@@ -17,7 +17,7 @@ use super::grouper::{insert_in_order, Grouper};
 use crate::constants::NO_LINKS_FOUND;
 use crate::error::EngineError;
 use crate::links::{find_urls, normalize_for_dedupe, Checker};
-use crate::packaging::{is_filtered, place, LocalDate, Overrides, Placement};
+use crate::packaging::{is_filtered, link_host, place, LocalDate, Overrides, Placement};
 use crate::plugins::CheckResult;
 use crate::transfer::{file_name_from_response, sanitize_file_name};
 
@@ -526,7 +526,7 @@ fn grabber_link(id: LinkId, url: &Url, now: i64, supported: bool) -> LinkInfo {
         package_id: PackageId(0),
         url: url.to_string(),
         name: file_name_from_response(url, None),
-        host: url.host_str().unwrap_or_default().to_ascii_lowercase(),
+        host: link_host(url),
         size: None,
         state: if supported { LinkState::Checking } else { LinkState::Queued },
         availability: if supported { Availability::Unknown } else { Availability::Unsupported },

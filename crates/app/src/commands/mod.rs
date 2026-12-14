@@ -49,6 +49,7 @@ command_table! {
     settings::update_settings,
     settings::set_login,
     settings::remove_login,
+    settings::set_proxy_password,
     prompts::answer_prompt,
     system::app_info,
     system::open_folder,

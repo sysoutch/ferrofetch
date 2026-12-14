@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
-use ferrofetch_shared::{LinkInfo, RuleConditions, TextMatch};
+use crate::{LinkInfo, RuleConditions, TextMatch};
 use regex::{Regex, RegexBuilder};
 
 /// Most memory one compiled rule pattern may take. A pattern needing more is treated as
@@ -75,6 +75,12 @@ fn wildcard(pattern: &str, text: &str) -> bool {
         }
     }
     p[pi..].iter().all(|c| *c == '*')
+}
+
+/// Whether a rule's regular expression is usable: it compiles within the size limit.
+/// A pattern that is not usable never matches, so the settings pages refuse it.
+pub fn pattern_compiles(pattern: &str) -> bool {
+    compiled(pattern).is_some()
 }
 
 /// The pattern compiled, or `None` when it does not compile (or is too large).

@@ -141,6 +141,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "set_login",
     "set_paused",
     "set_priority",
+    "set_proxy_password",
     "snapshot",
     "sort_list",
     "split_to_new_package",

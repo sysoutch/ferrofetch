@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use ferrofetch_shared::{
-    AddLinksRequest, EngineEvent, LinkId, LinkPatch, ListKind, MoveTarget, PackagePatch, Priority,
-    PromptAnswer, RemoveMode, RunState, Selection, Settings, Snapshot,
+    normalize_settings, AddLinksRequest, EngineEvent, LinkId, LinkPatch, ListKind, MoveTarget, PackagePatch,
+    Priority, PromptAnswer, RemoveMode, RunState, Selection, Settings, Snapshot,
 };
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -58,6 +58,9 @@ impl Engine {
         let dir = cfg.data_dir.clone();
         let loaded_settings = blocking(move || load_settings(&dir)).await?.map_err(storage)?;
         let mut settings = loaded_settings.settings;
+        // A hand-edited file may hold a zero or an absurd number; the engine runs on values
+        // in range (and so does every update, see `update_settings`).
+        normalize_settings(&mut settings);
         let mut warnings: Vec<String> = loaded_settings.warning.into_iter().collect();
 
         let dir = cfg.data_dir.clone();
@@ -260,6 +263,13 @@ impl Engine {
 
     pub async fn remove_login(&self, host: String) {
         self.call(|r| Command::RemoveLogin(host, r)).await
+    }
+
+    /// Keeps the password of the proxy at `host:port` in the credential store (`None`
+    /// deletes it); the proxies are set up again, so transfers started from now on use
+    /// it. The settings do not change: a password is never part of them.
+    pub async fn set_proxy_password(&self, host: String, port: u16, password: Option<String>) {
+        self.call(|reply| Command::SetProxyPassword { host, port, password, reply }).await
     }
 
     /// Unpacks the archives of the selected packages (and of the packages of selected

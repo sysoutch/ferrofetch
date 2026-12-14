@@ -67,6 +67,7 @@ pub(crate) enum Command {
     UpdateSettings(Settings, Reply<Result<(), EngineError>>),
     SetLogin { host: String, user: String, password: String, reply: Reply },
     RemoveLogin(String, Reply),
+    SetProxyPassword { host: String, port: u16, password: Option<String>, reply: Reply },
     AnswerPrompt(u64, PromptAnswer, Reply),
     ScanPage(LinkId, Reply),
     DownloadAnyway(LinkId, Reply),

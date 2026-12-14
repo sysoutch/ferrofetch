@@ -5,6 +5,7 @@ mod ids;
 mod link;
 pub mod links;
 mod package;
+pub mod packaging;
 mod requests;
 mod rules;
 mod settings;

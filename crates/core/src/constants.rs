@@ -1,14 +1,10 @@
 //! Named values shared across the engine.
 
-/// Longest file name we create; well under the 255 limit of common file systems
-/// so a `.part` suffix and a numeric de-duplication suffix still fit.
-pub const MAX_FILE_NAME_LEN: usize = 200;
-
-/// Longest tail after the last dot that still counts as an extension when truncating.
-pub const MAX_EXTENSION_LEN: usize = 16;
-
-/// Name used when nothing usable is left after cleaning.
-pub const FALLBACK_FILE_NAME: &str = "download";
+/// The naming values the rule code shares with the engine live in the shared crate.
+pub use ferrofetch_shared::packaging::constants::{
+    DEFAULT_PACKAGE_NAME, FALLBACK_FILE_NAME, FIRST_COPY_NUMBER, FORBIDDEN_NAME_CHARS,
+    MAX_EXTENSION_LEN, MAX_FILE_NAME_LEN, RESERVED_DEVICE_NAMES,
+};
 
 /// Suffix of the file a transfer writes into until it is complete.
 pub const PART_SUFFIX: &str = ".part";
@@ -40,15 +36,6 @@ pub const CHUNK_RETRY_PAUSE_MS: u64 = 500;
 /// typical 16 KiB piece size).
 pub const WRITE_QUEUE_DEPTH: usize = 64;
 
-/// Characters Windows (and some servers' paths) do not allow in a file name.
-pub const FORBIDDEN_NAME_CHARS: &[char] = &['\\', '/', ':', '*', '?', '"', '<', '>', '|'];
-
-/// Windows device names that cannot be used as file names, with or without extension.
-pub const RESERVED_DEVICE_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-];
-
 /// Largest piece read from the network and charged to the speed limiter at once. Small
 /// enough that pause mode reacts within a fraction of a second, large enough that the
 /// per-piece bookkeeping stays negligible.
@@ -66,10 +53,6 @@ pub const RETRY_MAX_SECS: u64 = 60;
 
 /// Base wait used by `RetryPolicy::for_tests`, so retry tests finish in milliseconds.
 pub const TEST_RETRY_BASE_MS: u64 = 10;
-
-/// Number given to the first renamed copy of an existing file (`a (2).zip`), since the
-/// original counts as the first.
-pub const FIRST_COPY_NUMBER: u32 = 2;
 
 /// Bytes read from disk at a time while hashing; large enough for throughput, small
 /// enough that hashing a multi-GB file never holds more than this in memory.
@@ -103,9 +86,6 @@ pub const SPEED_SMOOTHING_PERCENT: u64 = 30;
 /// Bytes copied at a time when a move crosses volumes; between blocks the copy checks
 /// whether the engine is closing, so a multi-GB copy never holds up a shutdown.
 pub const COPY_BLOCK: usize = 1024 * 1024;
-
-/// Package name used when links are added without one.
-pub const DEFAULT_PACKAGE_NAME: &str = "Downloads";
 
 /// Reason shown on a link skipped because its file is already there.
 pub const SKIPPED_EXISTS_REASON: &str = "The file already exists";

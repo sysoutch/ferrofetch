@@ -2,9 +2,7 @@
 //! `<date:PATTERN>`. Values that come from the link (host, package, extension) are made
 //! safe as one name first, so a hostile link can never add a path separator or `..`.
 
-use chrono::Datelike;
-
-use crate::transfer::sanitize_file_name;
+use super::file_name::sanitize_file_name;
 
 const HOST: &str = "host";
 const PACKAGE: &str = "package";
@@ -24,15 +22,19 @@ pub struct LocalDate {
     pub day: u32,
 }
 
+/// Reading the clock needs `chrono`, which only the engine enables (feature `clock`): the
+/// front end, built for the browser, gives its own date.
+#[cfg(feature = "clock")]
 impl LocalDate {
     pub fn today() -> LocalDate {
+        use chrono::Datelike;
         let now = chrono::Local::now();
         LocalDate { year: now.year(), month: now.month(), day: now.day() }
     }
 
     /// The local day of a moment in Unix seconds (today if it cannot be shown).
     pub fn of_unix(secs: i64) -> LocalDate {
-        use chrono::TimeZone;
+        use chrono::{Datelike, TimeZone};
         match chrono::Local.timestamp_opt(secs, 0).single() {
             Some(t) => LocalDate { year: t.year(), month: t.month(), day: t.day() },
             None => LocalDate::today(),

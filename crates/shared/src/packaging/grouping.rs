@@ -1,7 +1,7 @@
 //! Which links belong together: the package name a file name suggests (every volume of
 //! a split archive gives the same one), and unique names inside one package.
 
-use crate::constants::{DEFAULT_PACKAGE_NAME, FIRST_COPY_NUMBER, MAX_EXTENSION_LEN};
+use super::constants::{DEFAULT_PACKAGE_NAME, FIRST_COPY_NUMBER, MAX_EXTENSION_LEN};
 
 /// Extensions of archives that are split into numbered volumes (`movie.7z.001`) or that
 /// wrap another archive (`movie.tar.gz`); dropped together with the volume number.

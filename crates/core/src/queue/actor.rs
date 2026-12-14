@@ -375,6 +375,10 @@ impl Actor {
                 self.remove_login(host).await;
                 self.reply(reply);
             }
+            Command::SetProxyPassword { host, port, password, reply } => {
+                self.set_proxy_password(host, port, password).await;
+                self.reply(reply);
+            }
             Command::AnswerPrompt(id, answer, reply) => {
                 self.answer_prompt(id, answer);
                 self.reply(reply);

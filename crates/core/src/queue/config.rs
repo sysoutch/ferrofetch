@@ -3,19 +3,25 @@
 
 use std::sync::Arc;
 
-use ferrofetch_shared::{EngineEvent, Settings, SETTINGS_CHANGED_MEANWHILE};
+use ferrofetch_shared::{normalize_settings, EngineEvent, Settings, SETTINGS_CHANGED_MEANWHILE};
 
 use super::actor::Actor;
 use super::grabber::checker_for;
 use crate::error::EngineError;
-use crate::storage::{remove_login, save_settings, set_login};
+use crate::storage::{proxy_key, remove_login, save_settings, set_login};
 
 impl Actor {
     /// Saves `new` if it is based on the current revision (see `Settings::revision`);
     /// the login list is kept as it is, since only `set_login` and `remove_login` change it.
+    /// Values out of range are brought into range first (`normalize_settings`); a
+    /// download folder that is not a full path keeps the current one.
     pub(super) async fn update_settings(&mut self, mut new: Settings) -> Result<(), EngineError> {
         if new.revision != self.settings.revision {
             return Err(EngineError(SETTINGS_CHANGED_MEANWHILE.into()));
+        }
+        normalize_settings(&mut new);
+        if new.general.download_dir.is_empty() {
+            new.general.download_dir.clone_from(&self.settings.general.download_dir);
         }
         new.login_hosts = self.settings.login_hosts.clone();
         new.revision = self.settings.revision + 1;
@@ -77,6 +83,30 @@ impl Actor {
             }
             Ok(Err(e)) => self.warn(e.to_string()),
             Err(e) => self.warn(format!("The login could not be changed: {e}")),
+        }
+    }
+
+    /// Stores or deletes a proxy's password off the runtime (the credential store may
+    /// block), then sets the proxies up again so the next transfer uses it. The key is
+    /// the proxy's address as the clients look it up (`proxy_key` of the trimmed host).
+    pub(super) async fn set_proxy_password(&mut self, host: String, port: u16, password: Option<String>) {
+        let (clients, secrets) = (self.clients.clone(), self.secrets.clone());
+        let connection = self.settings.connection.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let key = proxy_key(host.trim(), port);
+            let stored = match &password {
+                Some(password) => secrets.set(&key, password),
+                None => secrets.delete(&key),
+            };
+            // The store's error names the entry (host and port), never the password.
+            stored.map_err(|e| e.to_string())?;
+            clients.replace(&connection, secrets.as_ref())
+        })
+        .await;
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => self.warn(format!("The proxy password could not be changed: {e}")),
+            Err(e) => self.warn(format!("The proxy password could not be changed: {e}")),
         }
     }
 

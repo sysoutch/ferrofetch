@@ -29,6 +29,18 @@ pub async fn set_login(
     Ok(())
 }
 
+/// `password: None` deletes the stored password of the proxy at `host:port`.
+#[tauri::command]
+pub async fn set_proxy_password(
+    state: State<'_, AppState>,
+    host: String,
+    port: u16,
+    password: Option<String>,
+) -> Result<(), String> {
+    state.engine().await?.set_proxy_password(host, port, password).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn remove_login(state: State<'_, AppState>, host: String) -> Result<(), String> {
     state.engine().await?.remove_login(host).await;

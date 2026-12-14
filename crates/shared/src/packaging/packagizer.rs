@@ -1,6 +1,6 @@
 //! Packagizer rules: what the user's rules set for a link (folder, package, priority ...).
 
-use ferrofetch_shared::{LinkInfo, PackagizerRule, RuleActions};
+use crate::{LinkInfo, PackagizerRule, RuleActions};
 
 use super::matching::matches;
 
