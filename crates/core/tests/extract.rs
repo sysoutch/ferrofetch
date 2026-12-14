@@ -996,7 +996,7 @@ mod engine {
     use ferrofetch_core::storage::MemorySecrets;
     use ferrofetch_shared::{
         AddLinksRequest, EngineEvent, ExtractState, ExtractTarget, LinkInfo, LinkState, ListKind, Notice,
-        PackageInfo, Priority, PromptAnswer, PromptKind, RemoveMode, Selection, Settings, Snapshot, UserPrompt,
+        PackageInfo, PackagePatch, Priority, PromptAnswer, PromptKind, RemoveMode, Selection, Settings, Snapshot, UserPrompt,
     };
     use ferrofetch_testserver::{Behaviour, TestServer};
     use tokio::sync::broadcast::error::RecvError;
@@ -1487,6 +1487,28 @@ mod engine {
         h.engine.remove(pkgs(&[&p]), RemoveMode::WithFiles).await;
         let snap = h.engine.snapshot().await;
         assert!(snap.packages.iter().all(|x| x.id != p.id));
+        assert!(!h.target("c.zip").exists());
+        assert!(!h.target("huge.bin").exists());
+        no_temp_files(&h.downloads);
+    }
+
+    #[tokio::test]
+    async fn a_folder_change_mid_extraction_cancels_it_then_moves_the_files() {
+        let mut h = harness().await;
+        let (p, _, _hold) = held(&mut h, "c.zip").await;
+        let elsewhere = h.data.path().join("elsewhere");
+        let patch = PackagePatch {
+            id: p.id,
+            name: None,
+            save_to: Some(elsewhere.display().to_string()),
+            comment: None,
+            archive_password: None,
+            auto_extract: None,
+        };
+        h.engine.update_package(patch).await;
+        let snap = h.engine.snapshot().await;
+        assert_eq!(state(&snap, &p), ExtractState::Idle);
+        assert!(elsewhere.join("c.zip").exists(), "moved once the extraction stopped");
         assert!(!h.target("c.zip").exists());
         assert!(!h.target("huge.bin").exists());
         no_temp_files(&h.downloads);
