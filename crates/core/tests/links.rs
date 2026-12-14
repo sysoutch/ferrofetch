@@ -18,6 +18,23 @@ use url::Url;
 /// The fallback must not download the file: this is the brief's ceiling for a check.
 const CHECK_BYTES_CEILING: u64 = 64 * 1024;
 
+/// Longest any single wait may take before the test fails.
+const WAIT: Duration = Duration::from_secs(10);
+
+/// How often `wait_until` looks at server state, which sends no events.
+const POLL: Duration = Duration::from_millis(5);
+
+/// Waits until `cond` holds; fails after `WAIT`.
+async fn wait_until(what: &str, cond: impl Fn() -> bool) {
+    tokio::time::timeout(WAIT, async {
+        while !cond() {
+            tokio::time::sleep(POLL).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
 fn strs(urls: &[Url]) -> Vec<String> {
     urls.iter().map(|u| u.to_string()).collect()
 }
@@ -218,7 +235,8 @@ async fn check_falls_back_when_head_refused() {
 #[tokio::test]
 async fn check_fallback_without_ranges_reads_no_body() {
     let server = TestServer::start().await;
-    // The ranged GET gets a plain 200 with the whole body; the check must not read it.
+    // The ranged GET gets a plain 200 with the whole body; at 100 kB/s that body would
+    // take 40 s, far beyond `WAIT`, so a check that read it could not pass.
     let b = Behaviour {
         head_allowed: false,
         ignore_range: true,
@@ -226,16 +244,17 @@ async fn check_fallback_without_ranges_reads_no_body() {
         ..Behaviour::default()
     };
     let u = server.add_file("/big.bin", pattern_bytes(4 * 1024 * 1024, 3), b);
-    let started = std::time::Instant::now();
-    let got = DirectHttp.check(&cx(), &url(&u)).await.unwrap();
-    // At 100 kB/s the whole body would take 40 s.
-    assert!(started.elapsed() < Duration::from_secs(5));
+    let got = tokio::time::timeout(WAIT, DirectHttp.check(&cx(), &url(&u)))
+        .await
+        .expect("the check returns without reading the body")
+        .unwrap();
     assert_eq!(got.name, "big.bin");
     assert_eq!(got.size, Some(4 * 1024 * 1024));
     assert_eq!(got.resumable, Some(false));
     assert_eq!(got.availability, Availability::Online);
-    // Pieces the server had queued before it noticed the drop are all it may have sent.
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // The check dropped the connection: the server sees the response end long before
+    // the body could have been sent, and by then it had sent only what it queued first.
+    wait_until("the response to end", || server.in_flight("/big.bin") == 0).await;
     assert!(server.bytes_served("/big.bin") < CHECK_BYTES_CEILING, "{}", server.bytes_served("/big.bin"));
 }
 

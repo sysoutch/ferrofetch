@@ -125,6 +125,13 @@ impl TestServer {
         inner.entries.get(&normalise(path)).map_or(0, |e| e.max_parallel)
     }
 
+    /// GET responses for the path in flight right now: 0 once every body has ended or
+    /// its connection has gone.
+    pub fn in_flight(&self, path: &str) -> u32 {
+        let inner = self.shared.lock().unwrap();
+        inner.entries.get(&normalise(path)).map_or(0, |e| e.in_flight)
+    }
+
     /// Same as `max_parallel`, across every path.
     pub fn max_parallel_total(&self) -> u32 {
         self.shared.lock().unwrap().max_parallel_total
