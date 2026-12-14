@@ -121,6 +121,9 @@ pub struct AppInfo {
     pub version: String,
     /// Where the list database and the settings file live.
     pub data_dir: String,
+    /// The folder the licence texts and the third-party notices are installed in
+    /// (`THIRD-PARTY.md`, `LICENSE-MIT`, `LICENSE-APACHE`), for the About page.
+    pub notices_dir: String,
     /// How the system the engine runs on writes paths; the page checks typed folders
     /// against it (`set_page_path_style`).
     pub path_style: PathStyle,

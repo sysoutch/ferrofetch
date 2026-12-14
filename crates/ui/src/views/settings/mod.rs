@@ -3,6 +3,7 @@
 //! (and Home, End) move between pages. The page shown is remembered while the app runs
 //! (`Prefs::settings_page`). Only the page scrolls; the list stays.
 
+mod about;
 mod all;
 mod appearance;
 mod connections;
@@ -35,6 +36,7 @@ fn page_title(page: SettingsPage) -> Key {
         SettingsPage::Appearance => Key::SettingsAppearance,
         SettingsPage::Tray => Key::PageTray,
         SettingsPage::All => Key::PageAll,
+        SettingsPage::About => Key::PageAbout,
     }
 }
 
@@ -128,6 +130,7 @@ pub fn SettingsView() -> impl IntoView {
                     SettingsPage::Appearance => view! { <appearance::AppearancePage/> }.into_any(),
                     SettingsPage::Tray => view! { <tray::TrayPage/> }.into_any(),
                     SettingsPage::All => view! { <all::AllPage/> }.into_any(),
+                    SettingsPage::About => view! { <about::AboutPage/> }.into_any(),
                 }}
             </div>
         </div>

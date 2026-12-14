@@ -29,10 +29,11 @@ pub enum SettingsPage {
     Appearance,
     Tray,
     All,
+    About,
 }
 
 impl SettingsPage {
-    pub const ALL: [SettingsPage; 10] = [
+    pub const ALL: [SettingsPage; 11] = [
         SettingsPage::General,
         SettingsPage::Connections,
         SettingsPage::Grabber,
@@ -43,6 +44,7 @@ impl SettingsPage {
         SettingsPage::Appearance,
         SettingsPage::Tray,
         SettingsPage::All,
+        SettingsPage::About,
     ];
 }
 

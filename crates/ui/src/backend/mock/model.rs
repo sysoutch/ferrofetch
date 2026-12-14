@@ -344,6 +344,7 @@ impl Model {
                 serde_json::to_value(AppInfo {
                     version: env!("CARGO_PKG_VERSION").into(),
                     data_dir: "(browser mock, nothing is saved)".into(),
+                    notices_dir: "C:\\Program Files\\Ferrofetch".into(),
                     // The demo lists and their download folder are Windows paths.
                     path_style: PathStyle::Windows,
                 })

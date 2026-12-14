@@ -561,3 +561,17 @@
     width: 1%;
     white-space: nowrap;
 }
+
+/* About: read-only facts and the licence paragraphs. */
+.about-value {
+    /* On the label's line: a label leaves this room for the input beside it. */
+    padding-top: var(--space-3);
+    /* Folder paths are long and have no spaces to break at. */
+    overflow-wrap: anywhere;
+    user-select: text;
+}
+
+.about-text {
+    max-width: var(--hint-width);
+    margin-top: var(--space-3);
+}

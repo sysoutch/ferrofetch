@@ -6,7 +6,7 @@
 use std::path::{Component, Path, PathBuf};
 
 use ferrofetch_shared::{AppInfo, LinkId, LinkState, PathStyle, Snapshot};
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{AppHandle, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tokio::sync::oneshot;
 
@@ -18,6 +18,12 @@ pub fn app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
     AppInfo {
         version: app.package_info().version.to_string(),
         data_dir: state.data_dir().display().to_string(),
+        // Where the installer puts the bundle's resources (`tauri.conf.json`).
+        notices_dir: app
+            .path()
+            .resource_dir()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default(),
         path_style: PathStyle::native(),
     }
 }
