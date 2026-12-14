@@ -7,6 +7,7 @@ pub mod error;
 mod events;
 pub mod links;
 pub mod plugins;
+pub mod packaging;
 mod queue;
 pub mod storage;
 pub mod throttle;
