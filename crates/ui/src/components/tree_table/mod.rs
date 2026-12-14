@@ -17,11 +17,12 @@ mod header;
 mod keys;
 mod row;
 
-pub use cells::{column_label, priority_label};
+pub use cells::{availability_look, column_label, priority_label};
 
 use std::collections::{HashMap, HashSet};
 
-use ferrofetch_shared::view::rows::{flatten, link_matches, matches_search, shown_links, RowRef};
+use ferrofetch_shared::view::filters::{passes, shown_links_filtered, FilterOff};
+use ferrofetch_shared::view::rows::{flatten, link_matches, matches_search, RowRef};
 use ferrofetch_shared::view::selection::{ListAction, SelectionModel};
 use ferrofetch_shared::view::sort::Column;
 use ferrofetch_shared::view::window::visible_window;
@@ -96,6 +97,8 @@ impl TableState {
         let expanded = Memo::new(move |_| prefs.with(|p| p.expanded.clone()));
         let columns = Memo::new(move |_| prefs.with(TablePrefs::visible));
 
+        // Only the Link Grabber has quick filters.
+        let filters = (list == ListKind::Grabber).then_some(lists.filter_off);
         let rows = Memo::new(move |_| {
             debug_counters::rows_list_recomputed();
             let order = lists.order(list).get();
@@ -109,21 +112,33 @@ impl TableState {
             });
             let needle = search.get();
             let expanded = expanded.get();
-            if needle.trim().is_empty() {
+            let off = filters.map(|f| f.get()).unwrap_or_default();
+            let searching = !needle.trim().is_empty();
+            let filtering = !off.is_empty();
+            if !searching && !filtering {
                 return flatten(&order, &pkgs, &expanded, &|_| true);
             }
-            // While searching, the links' text is followed through the search
-            // revision (and the map, for links added or removed), never the links
-            // themselves: a progress tick does not re-run this.
-            lists.search_revision.track();
+            // While searching or filtering, the links are followed through the search
+            // and filter revisions (and the map, for links added or removed), never
+            // themselves: a progress tick, or a check result that changes nothing
+            // here, does not re-run this.
+            if searching {
+                lists.search_revision.track();
+            }
+            if filtering {
+                lists.filter_revision.track();
+            }
             lists.links.with(|links| {
                 let visible = |id: LinkId| {
                     links
                         .get(&id)
                         .and_then(|signal| {
                             signal.try_with_untracked(|link| {
-                                pkgs.get(&link.package_id)
-                                    .is_some_and(|p| matches_search(link, p, &needle))
+                                let searched = !searching
+                                    || pkgs
+                                        .get(&link.package_id)
+                                        .is_some_and(|p| matches_search(link, p, &needle));
+                                searched && passes(link, &off)
                             })
                         })
                         .unwrap_or(false)
@@ -168,34 +183,49 @@ impl TableState {
             .with_untracked(|s| s.selection_for(action, &|p| table.visible_links_of(p)))
     }
 
-    /// The links of package `id` the search shows, or `None` when it shows them all
-    /// (`rows::shown_links`, tested in shared).
+    /// The links of package `id` the search and the quick filters show, or `None`
+    /// when they show them all (`filters::shown_links_filtered`, tested in shared).
     fn visible_links_of(&self, id: PackageId) -> Option<Vec<LinkId>> {
         let s = stores();
         let needle = s.prefs.search.get_untracked();
-        if needle.trim().is_empty() {
+        let off = self.filter_off_now();
+        if needle.trim().is_empty() && off.is_empty() {
             return None;
         }
         let package = s.lists.packages.with_untracked(|m| m.get(&id).copied())?;
         s.lists.links.with_untracked(|links| {
+            let read = |l: LinkId, f: &dyn Fn(&LinkInfo) -> bool| {
+                links
+                    .get(&l)
+                    .and_then(|signal| signal.try_with_untracked(|link| f(link)))
+                    .unwrap_or(false)
+            };
             package.try_with_untracked(|p| {
-                shown_links(p, &needle, &|l| {
-                    links
-                        .get(&l)
-                        .and_then(|signal| {
-                            signal.try_with_untracked(|link| link_matches(link, &needle))
-                        })
-                        .unwrap_or(false)
-                })
+                shown_links_filtered(
+                    p,
+                    &needle,
+                    &|l| read(l, &|link| link_matches(link, &needle)),
+                    &|l| read(l, &|link| passes(link, &off)),
+                )
             })?
         })
     }
 
-    /// Whether the table shows link `l` of package `p`, as the search stands now (read
-    /// once, for an action about to be sent).
+    /// The quick filters' unticked entries now (none outside the Link Grabber).
+    fn filter_off_now(&self) -> FilterOff {
+        if self.list == ListKind::Grabber {
+            stores().lists.filter_off.get_untracked()
+        } else {
+            FilterOff::default()
+        }
+    }
+
+    /// Whether the table shows link `l` of package `p`, as the search and the quick
+    /// filters stand now (read once, for an action about to be sent).
     pub fn shown_test(&self) -> impl Fn(&LinkInfo, &PackageInfo) -> bool {
         let needle = stores().prefs.search.get_untracked();
-        move |l, p| matches_search(l, p, &needle)
+        let off = self.filter_off_now();
+        move |l, p| matches_search(l, p, &needle) && passes(l, &off)
     }
 
     /// The row the keyboard is on, if any.
@@ -314,9 +344,11 @@ impl TableState {
             .unwrap_or_default()
     }
 
-    /// Reads the row height and the space for rows from the page.
+    /// Reads the row height and the space for rows from the page. Runs from a frame
+    /// callback or the resize observer, which can come after the view that owns the
+    /// table has gone (a tab switched in the same frame): then there is nothing to do.
     fn measure(&self) {
-        let Some(scroller) = self.scroller.get_untracked() else {
+        let Some(scroller) = self.scroller.try_get_untracked().flatten() else {
             return;
         };
         if let Some(row_h) = css_px(&scroller, ROW_HEIGHT_VAR).filter(|h| *h > 0.0) {
@@ -483,24 +515,6 @@ pub fn TreeTable(table: TableState, label: Key, actions: TableActions) -> impl I
             drag::cancel(table);
         }
     });
-    // Ctrl+V: the page's paste event carries the clipboard text without asking for
-    // permission. A text field or an open dialog keeps its own paste.
-    let add_links_open = stores().prefs.add_links_open;
-    let add_links_text = stores().prefs.add_links_text;
-    let paste_handle = window_event_listener(ev::paste, move |e: web_sys::ClipboardEvent| {
-        if is_text_field(e.target()) || dialog_open() {
-            return;
-        }
-        let Some(text) = e.clipboard_data().and_then(|d| d.get_data("text").ok()) else {
-            return;
-        };
-        if text.trim().is_empty() {
-            return;
-        }
-        e.prevent_default();
-        add_links_text.set(text);
-        add_links_open.set(true);
-    });
     // Focus anywhere else in the page means the table no longer has it.
     let focus_handle = window_event_listener(ev::focusin, move |e| {
         let inside = table
@@ -516,7 +530,6 @@ pub fn TreeTable(table: TableState, label: Key, actions: TableActions) -> impl I
         up_handle.remove();
         cancel_handle.remove();
         escape_handle.remove();
-        paste_handle.remove();
         focus_handle.remove();
         let (observer, _resized) = held.take();
         if let Some(observer) = observer {
@@ -606,12 +619,4 @@ pub fn TreeTable(table: TableState, label: Key, actions: TableActions) -> impl I
             <ContextMenu request=table.menu/>
         </div>
     }
-}
-
-/// Whether a modal dialog is open (it owns the keyboard and pastes then).
-fn dialog_open() -> bool {
-    web_sys::window()
-        .and_then(|w| w.document())
-        .and_then(|d| d.query_selector("dialog[open]").ok().flatten())
-        .is_some()
 }

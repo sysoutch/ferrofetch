@@ -81,6 +81,15 @@
     --legend-width: 14ch;         /* "Farbschema" and "Sprache" line up */
     --toast-stack-gap: var(--space-4);
 
+    /* The Link Grabber and its dialogs */
+    --col-w-availability: 150px;  /* "Nicht unterstützt" beside its icon */
+    --qf-width: 244px;            /* the quick-filter panel; "Nicht unterstützt 9999" fits */
+    --qf-count-width: 5ch;        /* counts line up on the right */
+    --modal-wide-width: 680px;    /* the add-links dialog's form beside its labels */
+    --form-label-width: 27ch;     /* "Nach dem Download entpacken" on one line */
+    --drop-dash: 2px;             /* the drop hint's dashed edge */
+    --legend-tracking: 0.04em;    /* small capital group names read as labels */
+
     /* The lists (tree table). Default column widths fit the German header and the
        widest usual value ("1023.9 KB/s", "99d 23h", "Niedrigste"). */
     --col-w-name: 360px;
@@ -126,6 +135,7 @@
     --layer-table-head: 2;
     --layer-toasts: 30;
     --layer-menu: 40;
+    --layer-drop: 50;             /* the drop hint covers everything while dragging */
 }
 
 /* Dark ("graphite") is also what the window shows before the app has started,
@@ -173,6 +183,7 @@
     --c-drop-soft: rgb(240 167 58 / 0.18);
     --c-on-danger: #1c2027;        /* 6.1:1 on --c-danger */
     --c-danger-hover: #f48c86;
+    --c-drop-veil: rgb(28 32 39 / 0.78);  /* the window behind the drop hint */
 }
 
 /* Light ("drafting steel"). Also the pre-start look when the OS asks for light. */
@@ -218,6 +229,7 @@
     --c-drop-soft: rgb(240 167 58 / 0.22);
     --c-on-danger: #ffffff;        /* 5.9:1 on --c-danger */
     --c-danger-hover: #9c2c23;
+    --c-drop-veil: rgb(244 245 247 / 0.82);
 }
 
 /* Before the app sets data-theme, follow the OS for light too. */
@@ -253,6 +265,7 @@
     --menu-item-height: 24px;
     --props-height: 168px;
     --check-size: 12px;
+    --qf-width: 224px;
 }
 
 @media (prefers-reduced-motion: reduce) {

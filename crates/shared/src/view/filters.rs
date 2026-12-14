@@ -182,7 +182,7 @@ pub fn build_quick_filters(links: &[&LinkInfo], off: &FilterOff) -> QuickFilters
         .map(|(host, n)| (host.to_string(), n, !off.hosts.contains(host)))
         .collect();
     // Stable: equal counts keep the map's name order.
-    hosts.sort_by(|a, b| b.1.cmp(&a.1));
+    hosts.sort_by_key(|h| std::cmp::Reverse(h.1));
     QuickFilters {
         hosts,
         types: FileType::ALL

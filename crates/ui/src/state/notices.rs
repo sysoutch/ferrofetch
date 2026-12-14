@@ -28,6 +28,15 @@ pub struct Toast {
     pub details: Vec<String>,
     /// Stays until dismissed instead of fading after a while.
     pub sticky: bool,
+    /// A button the toast offers, besides dismissing it.
+    pub action: Option<ToastAction>,
+}
+
+/// What a toast's button does. Data, not a closure, so a toast stays comparable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastAction {
+    /// File-exists questions are shown again instead of answered for the session.
+    AskFileExistsAgain,
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +62,17 @@ impl NoticeStore {
     }
 
     pub fn push(&self, kind: ToastKind, title: Key, details: Vec<String>, sticky: bool) {
+        self.push_with_action(kind, title, details, sticky, None);
+    }
+
+    pub fn push_with_action(
+        &self,
+        kind: ToastKind,
+        title: Key,
+        details: Vec<String>,
+        sticky: bool,
+        action: Option<ToastAction>,
+    ) {
         let id = NEXT_TOAST.with(|n| {
             n.set(n.get() + 1);
             n.get()
@@ -64,6 +84,7 @@ impl NoticeStore {
                 title,
                 details,
                 sticky,
+                action,
             })
         });
     }

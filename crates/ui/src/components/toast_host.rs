@@ -7,7 +7,7 @@ use leptos::prelude::*;
 
 use crate::components::icon::{Icon, IconName};
 use crate::i18n::{t, Key};
-use crate::state::notices::{Toast, ToastKind};
+use crate::state::notices::{Toast, ToastAction, ToastKind};
 use crate::state::stores;
 
 /// More than this crowds the list area; the rest are queued.
@@ -60,6 +60,23 @@ fn ToastItem(toast: Toast) -> impl IntoView {
         ToastKind::Warning => (IconName::Warning, "warning"),
     };
     let title = toast.title;
+    let action = toast.action.map(|action| {
+        let label = match action {
+            ToastAction::AskFileExistsAgain => Key::AskEachTime,
+        };
+        view! {
+            <button
+                type="button"
+                class="button toast-action"
+                on:click=move |_| {
+                    run_action(action);
+                    notices.dismiss(id);
+                }
+            >
+                {move || t(label)}
+            </button>
+        }
+    });
     view! {
         <li class="toast" data-kind=kind>
             <span class="toast-icon">
@@ -72,6 +89,7 @@ fn ToastItem(toast: Toast) -> impl IntoView {
                     .into_iter()
                     .map(|line| view! { <p class="toast-detail">{line}</p> })
                     .collect_view()}
+                {action}
             </div>
             <button
                 type="button"
@@ -83,5 +101,13 @@ fn ToastItem(toast: Toast) -> impl IntoView {
                 <Icon name=IconName::Close/>
             </button>
         </li>
+    }
+}
+
+fn run_action(action: ToastAction) {
+    match action {
+        ToastAction::AskFileExistsAgain => {
+            stores().prompts.memory.update(|m| m.forget_file_exists())
+        }
     }
 }

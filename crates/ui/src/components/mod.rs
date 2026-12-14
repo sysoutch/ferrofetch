@@ -1,18 +1,19 @@
 //! The app frame's building blocks and the list views' parts.
 
-pub mod add_links_dialog;
 pub mod clipboard;
 pub mod context_menu;
 pub mod dialogs;
 pub mod empty_state;
 pub mod icon;
-pub mod list_summary;
+pub mod link_intake;
 pub mod load_failed;
 pub mod mark;
 pub mod modal;
+pub mod password_input;
 pub mod prompt_bodies;
 pub mod prompt_host;
 pub mod properties;
+pub mod quick_filters;
 pub mod speed_graph;
 pub mod status_bar;
 pub mod tab_bar;

@@ -3,7 +3,8 @@
 
 use leptos::prelude::*;
 
-use crate::components::add_links_dialog::AddLinksDialog;
+use crate::components::dialogs::add_links::AddLinksDialog;
+use crate::components::link_intake::LinkIntake;
 use crate::components::load_failed::LoadFailed;
 use crate::components::prompt_host::PromptHost;
 use crate::components::status_bar::StatusBar;
@@ -59,6 +60,7 @@ pub fn App() -> impl IntoView {
         </div>
         <PromptHost/>
         <AddLinksDialog/>
+        <LinkIntake/>
         <ToastHost/>
     }
 }

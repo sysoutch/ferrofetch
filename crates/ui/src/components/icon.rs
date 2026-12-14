@@ -27,6 +27,16 @@ pub enum IconName {
     Chevron,
     Columns,
     Eye,
+    /// A web page: a globe.
+    Globe,
+    /// Not supported: a circle struck through.
+    Blocked,
+    /// Not known yet: a question mark in a circle.
+    Question,
+    /// Being checked: an hourglass.
+    Hourglass,
+    /// The quick filters: a funnel.
+    Funnel,
 }
 
 /// Path data per icon. Filled shapes say so with `F:`; everything else is stroked.
@@ -70,6 +80,19 @@ fn shapes(name: IconName) -> &'static [&'static str] {
         IconName::Chevron => &["M6 3.8L10.2 8L6 12.2"],
         // Three columns of a table under a header rule.
         IconName::Columns => &["M2.5 3h11v10h-11z", "M2.5 5.8h11", "M6.2 5.8V13M9.8 5.8V13"],
+        IconName::Globe => &[
+            "M8 1.8a6.2 6.2 0 1 0 0 12.4a6.2 6.2 0 1 0 0-12.4z",
+            "M1.8 8h12.4",
+            "M8 1.8c-1.8 1.9-2.7 4-2.7 6.2s.9 4.3 2.7 6.2M8 1.8c1.8 1.9 2.7 4 2.7 6.2s-.9 4.3-2.7 6.2",
+        ],
+        IconName::Blocked => &["M8 1.8a6.2 6.2 0 1 0 0 12.4a6.2 6.2 0 1 0 0-12.4z", "M3.6 12.4l8.8-8.8"],
+        IconName::Question => &[
+            "M8 1.8a6.2 6.2 0 1 0 0 12.4a6.2 6.2 0 1 0 0-12.4z",
+            "M6.2 6.3a1.9 1.9 0 1 1 2.6 1.8c-.5.2-.8.6-.8 1.1v.4",
+            "M8 11.4v.3",
+        ],
+        IconName::Hourglass => &["M4.5 2h7M4.5 14h7", "M5.2 2c0 3.2 5.6 3.4 5.6 6s-5.6 2.8-5.6 6M10.8 2c0 3.2-5.6 3.4-5.6 6s5.6 2.8 5.6 6"],
+        IconName::Funnel => &["M2.2 3h11.6L9.2 8.6v4.6l-2.4-1.2V8.6z"],
         IconName::Eye => &[
             "M1.8 8c1.6-2.9 3.7-4.3 6.2-4.3s4.6 1.4 6.2 4.3c-1.6 2.9-3.7 4.3-6.2 4.3S3.4 10.9 1.8 8z",
             "M8 6.2a1.8 1.8 0 1 0 0 3.6a1.8 1.8 0 1 0 0-3.6z",

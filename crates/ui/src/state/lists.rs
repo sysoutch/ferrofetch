@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use ferrofetch_shared::view::filters::{passes, FilterOff};
 use ferrofetch_shared::{LinkId, LinkInfo, ListKind, PackageId, PackageInfo, ProgressTick};
 use indexmap::IndexMap;
 use leptos::prelude::*;
@@ -36,6 +37,12 @@ pub struct Lists {
     /// The search follows this instead of the links themselves, so a progress tick
     /// never re-runs it.
     pub search_revision: RwSignal<u64>,
+    /// The Link Grabber's unticked quick filters, for this session only.
+    pub filter_off: RwSignal<FilterOff>,
+    /// Goes up whenever a link starts or stops passing the quick filters (a check
+    /// reported it offline, say). The Grabber's rows follow this instead of the links,
+    /// so neither a progress tick nor a check result that changes nothing re-runs them.
+    pub filter_revision: RwSignal<u64>,
 }
 
 impl Lists {
@@ -48,6 +55,8 @@ impl Lists {
                 downloads: RwSignal::new(Vec::new()),
             },
             search_revision: RwSignal::new(0),
+            filter_off: RwSignal::new(FilterOff::default()),
+            filter_revision: RwSignal::new(0),
         }
     }
 
@@ -141,13 +150,17 @@ impl Lists {
     pub fn upsert_links(&self, links: Vec<LinkInfo>) {
         let mut added = Vec::new();
         let mut text_changed = false;
+        let mut filtered_changed = false;
+        let off = self.filter_off.get_untracked();
         for info in links {
             let existing = self.links.with_untracked(|m| m.get(&info.id).copied());
             match existing {
                 Some(signal) => {
-                    if signal.with_untracked(|old| !same_search_text(old, &info)) {
-                        text_changed = true;
-                    }
+                    signal.with_untracked(|old| {
+                        text_changed |= !same_search_text(old, &info);
+                        filtered_changed |=
+                            !off.is_empty() && passes(old, &off) != passes(&info, &off);
+                    });
                     set_if_changed(signal, info);
                 }
                 None => added.push(info),
@@ -155,6 +168,9 @@ impl Lists {
         }
         if text_changed {
             self.bump_search_revision();
+        }
+        if filtered_changed {
+            self.filter_revision.update(|r| *r = r.wrapping_add(1));
         }
         if !added.is_empty() {
             self.links.update(|map| {

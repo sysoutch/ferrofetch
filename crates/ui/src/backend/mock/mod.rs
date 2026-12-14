@@ -26,6 +26,7 @@
 //! snapshot fail (the start-up error screen).
 
 mod fixtures;
+mod grabber;
 mod model;
 
 use std::cell::{Cell, RefCell};
@@ -106,6 +107,8 @@ pub fn create() -> Rc<dyn Backend> {
         Some(count) => fixtures::generated(count, requested_package_count()),
         None => fixtures::standard(),
     };
+    let mut model = model;
+    model.resume_checks();
     let inner = Rc::new(Inner {
         model: RefCell::new(model),
         listeners: RefCell::new(Vec::new()),

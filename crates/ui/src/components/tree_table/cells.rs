@@ -7,7 +7,7 @@ use std::rc::Rc;
 use ferrofetch_shared::view::format;
 use ferrofetch_shared::view::rows::{PackageStatus, RowRef};
 use ferrofetch_shared::view::sort::Column;
-use ferrofetch_shared::{Language, LinkInfo, LinkState, Priority};
+use ferrofetch_shared::{Availability, Language, LinkInfo, LinkState, Priority};
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsValue;
@@ -17,7 +17,7 @@ use super::TableState;
 use crate::backend;
 use crate::components::icon::{Icon, IconName};
 use crate::i18n::{self, t, Key};
-use crate::state::perform;
+use crate::state::{perform, stores};
 
 const MS_PER_SEC: f64 = 1000.0;
 
@@ -27,6 +27,7 @@ pub fn column_label(column: Column) -> Key {
         Column::Size => Key::ColSize,
         Column::Host => Key::ColHost,
         Column::Status => Key::ColStatus,
+        Column::Availability => Key::ColAvailability,
         Column::Speed => Key::ColSpeed,
         Column::Eta => Key::ColEta,
         Column::Loaded => Key::ColLoaded,
@@ -50,8 +51,8 @@ pub fn priority_label(priority: Priority) -> Key {
 }
 
 /// How a status reads at a glance; CSS gives each tone its colour.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tone {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
     Active,
     Waiting,
     Done,
@@ -60,7 +61,7 @@ enum Tone {
 }
 
 impl Tone {
-    fn attr(self) -> &'static str {
+    pub fn attr(self) -> &'static str {
         match self {
             Tone::Active => "active",
             Tone::Waiting => "waiting",
@@ -225,7 +226,9 @@ fn plain_text(data: RowData, column: Column, language: Language) -> String {
                 Column::Added => date_time(Some(l.added_at), language),
                 Column::Finished => date_time(l.finished_at, language),
                 Column::Comment => l.comment.clone(),
-                Column::SaveTo | Column::Name | Column::Status => String::new(),
+                Column::SaveTo | Column::Name | Column::Status | Column::Availability => {
+                    String::new()
+                }
             })
             .unwrap_or_default(),
         RowData::Package { info, rollup } => {
@@ -248,7 +251,7 @@ fn plain_text(data: RowData, column: Column, language: Language) -> String {
                 Column::Added => date_time(Some(p.added_at), language),
                 Column::Finished => String::new(),
                 Column::Comment => p.comment.clone(),
-                Column::Name | Column::Status => String::new(),
+                Column::Name | Column::Status | Column::Availability => String::new(),
             })
             .unwrap_or_default()
         }
@@ -273,6 +276,7 @@ pub fn Cell(row: RowRef, data: RowData, column: Column, table: TableState) -> im
     let content = match column {
         Column::Name => view! { <NameCell row=row data=data table=table/> }.into_any(),
         Column::Status => view! { <StatusCell data=data/> }.into_any(),
+        Column::Availability => view! { <AvailabilityCell data=data/> }.into_any(),
         _ => {
             let text = Memo::new(move |_| plain_text(data, column, i18n::language()));
             view! { <span class="tt-text" title=move || text.get()>{move || text.get()}</span> }
@@ -320,6 +324,94 @@ fn StatusCell(data: RowData) -> impl IntoView {
                 {move || status.with(|s| s.text.clone())}
             </span>
         </span>
+    }
+}
+
+/// What the availability column says for a link: the check's result, or that it is
+/// being checked. The words carry the state; icon and colour only repeat it.
+fn availability_of(link: &LinkInfo) -> (Key, IconName, Tone) {
+    if link.state == LinkState::Checking {
+        return (Key::LinkChecking, IconName::Hourglass, Tone::Waiting);
+    }
+    availability_look(link.availability)
+}
+
+pub fn availability_look(a: Availability) -> (Key, IconName, Tone) {
+    match a {
+        Availability::Online => (Key::AvailOnline, IconName::Success, Tone::Done),
+        Availability::Offline => (Key::AvailOffline, IconName::Error, Tone::Problem),
+        Availability::WebPage => (Key::AvailWebPage, IconName::Globe, Tone::Waiting),
+        Availability::Unsupported => (Key::AvailUnsupported, IconName::Blocked, Tone::Quiet),
+        Availability::Unknown => (Key::AvailUnknown, IconName::Question, Tone::Quiet),
+    }
+}
+
+/// A link's availability, or for a package what its links have: the same for all, or
+/// how many are online. It reads the package's links like the roll-up does; only rows
+/// in view exist, and the memo changes the page only when the words change.
+#[component]
+fn AvailabilityCell(data: RowData) -> impl IntoView {
+    let look = Memo::new(move |_| match data {
+        RowData::Link { info } => info.try_with(|l| {
+            let (key, icon, tone) = availability_of(l);
+            (t(key).to_string(), icon, tone)
+        }),
+        RowData::Package { info, .. } => {
+            let links = stores().lists.links;
+            let mut seen: Vec<(Key, IconName, Tone)> = Vec::new();
+            let mut online = 0usize;
+            let mut total = 0usize;
+            links.with(|map| {
+                info.try_with(|p| {
+                    for id in &p.links {
+                        if let Some(signal) = map.get(id) {
+                            signal.try_with(|l| {
+                                total += 1;
+                                if l.availability == Availability::Online
+                                    && l.state != LinkState::Checking
+                                {
+                                    online += 1;
+                                }
+                                let look = availability_of(l);
+                                if !seen.contains(&look) {
+                                    seen.push(look);
+                                }
+                            });
+                        }
+                    }
+                })
+            });
+            let checking = seen.iter().any(|(k, ..)| *k == Key::LinkChecking);
+            match seen.as_slice() {
+                [] => None,
+                [(key, icon, tone)] => Some((t(*key).to_string(), *icon, *tone)),
+                _ if checking => Some((
+                    t(Key::LinkChecking).to_string(),
+                    IconName::Hourglass,
+                    Tone::Waiting,
+                )),
+                _ => Some((
+                    format!("{} {online}/{total}", t(Key::AvailOnline)),
+                    IconName::Success,
+                    if online == 0 {
+                        Tone::Problem
+                    } else {
+                        Tone::Done
+                    },
+                )),
+            }
+        }
+    });
+    move || {
+        look.get().map(|(text, icon, tone)| {
+            let title = text.clone();
+            view! {
+                <span class="tt-avail" data-tone=tone.attr()>
+                    <Icon name=icon/>
+                    <span class="tt-text" title=title>{text}</span>
+                </span>
+            }
+        })
     }
 }
 

@@ -203,7 +203,14 @@ fn shown_by_default(list: ListKind, column: Column) -> bool {
         ),
         ListKind::Grabber => matches!(
             column,
-            Column::Name | Column::Size | Column::Host | Column::Status | Column::Priority
+            Column::Name
+                | Column::Size
+                | Column::Host
+                | Column::Availability
+                | Column::Priority
+                | Column::SaveTo
+                | Column::Comment
+                | Column::Added
         ),
     }
 }

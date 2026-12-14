@@ -7,15 +7,16 @@ use std::time::Duration;
 
 use ferrofetch_shared::view::sort::{self, Column};
 use ferrofetch_shared::{
-    AddLinksRequest, AppInfo, Availability, EngineEvent, ExtractState, LinkId, LinkInfo, LinkPatch,
-    LinkState, ListKind, LoginHost, MoveTarget, Notice, PackageId, PackageInfo, PackagePatch,
-    Priority, ProgressTick, PromptAnswer, PromptKind, RemoveMode, RunState, Selection, Settings,
-    Snapshot, UserPrompt, SETTINGS_CHANGED_MEANWHILE,
+    AppInfo, Availability, EngineEvent, ExtractState, LinkId, LinkInfo, LinkPatch, LinkState,
+    ListKind, LoginHost, MoveTarget, Notice, PackageId, PackageInfo, PackagePatch, Priority,
+    ProgressTick, PromptAnswer, PromptKind, RemoveMode, RunState, Selection, Settings, Snapshot,
+    UserPrompt, SETTINGS_CHANGED_MEANWHILE,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::fixtures;
+use super::grabber::PendingCheck;
 
 /// Slowest and fastest simulated speed of one download, bytes per second.
 const MIN_SPEED_BPS: u64 = 300 * 1024;
@@ -26,9 +27,9 @@ const PAUSE_TRICKLE_BPS: u64 = 10 * 1024;
 const SIMULATED_CONNECTIONS: u8 = 4;
 /// Extraction progress per tick, in percent.
 const EXTRACT_STEP: u8 = 2;
-/// Size given to pasted links (the mock has nothing to check them against).
-const PASTED_LINK_SIZE: u64 = 48 * 1024 * 1024;
 const MS_PER_SEC: f64 = 1000.0;
+/// The one password the mock's archives open with; any other is wrong and asked again.
+const MOCK_ARCHIVE_PASSWORD: &str = "ferrofetch";
 
 pub struct Model {
     /// Display order across both lists; each list's order is its packages in this order.
@@ -46,20 +47,25 @@ pub struct Model {
     pub last_opened: Option<String>,
     /// How the last `remove` was asked to treat files.
     pub last_remove_mode: Option<RemoveMode>,
+    /// Link checks and page scans under way (`grabber.rs`).
+    pub checks: Vec<PendingCheck>,
+    /// The links of each paste added with "start at once" whose checks are not all
+    /// done yet.
+    pub auto_start: Vec<Vec<LinkId>>,
 }
 
-type Outcome = Result<(Value, Vec<EngineEvent>), String>;
+pub(super) type Outcome = Result<(Value, Vec<EngineEvent>), String>;
 
 fn arg<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
     let value = args.get(name).cloned().unwrap_or(Value::Null);
     serde_json::from_value(value).map_err(|_| format!("The argument `{name}` could not be read."))
 }
 
-fn done(events: Vec<EngineEvent>) -> Outcome {
+pub(super) fn done(events: Vec<EngineEvent>) -> Outcome {
     Ok((Value::Null, events))
 }
 
-fn now_secs() -> i64 {
+pub(super) fn now_secs() -> i64 {
     (js_sys::Date::now() / MS_PER_SEC) as i64
 }
 
@@ -72,17 +78,9 @@ impl Model {
             )),
             "add_links" => self.add_links(arg(args, "req")?),
             "confirm" => self.confirm(arg(args, "sel")?),
-            "scan_page" | "download_anyway" => {
-                let id: LinkId = arg(args, "link")?;
-                self.edit_links(&[id], |l| {
-                    l.availability = Availability::Online;
-                    l.state = LinkState::Queued;
-                })
-            }
-            "recheck" => {
-                let ids = self.selected_links(&arg(args, "sel")?);
-                self.edit_links(&ids, |l| l.availability = Availability::Online)
-            }
+            "scan_page" => self.scan_page(arg(args, "link")?),
+            "download_anyway" => self.download_anyway(arg(args, "link")?),
+            "recheck" => self.recheck(arg(args, "sel")?),
             "remove" => {
                 // The mock has no files; it only remembers which way it was asked.
                 self.last_remove_mode = Some(arg(args, "mode")?);
@@ -338,6 +336,8 @@ impl Model {
                     "id": l.id.0,
                     "name": l.name,
                     "state": format!("{:?}", l.state),
+                    "availability": format!("{:?}", l.availability),
+                    "size": l.size,
                     "enabled": l.enabled,
                     "priority": format!("{:?}", l.priority),
                     "comment": l.comment,
@@ -357,6 +357,7 @@ impl Model {
     /// extraction advances.
     pub fn tick(&mut self, dt: Duration) -> Vec<EngineEvent> {
         let mut events = self.tick_extraction();
+        events.extend(self.tick_checks());
         let downloading: Vec<LinkId> = self.downloading();
         // Stopped, only links started by hand (force start) move.
         if self.run_state == RunState::Stopped && downloading.is_empty() {
@@ -486,7 +487,7 @@ impl Model {
         events
     }
 
-    fn new_id(&mut self) -> u64 {
+    pub(super) fn new_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
     }
@@ -499,7 +500,7 @@ impl Model {
         low + self.rng % (high - low)
     }
 
-    fn package_index(&self, id: PackageId) -> Option<usize> {
+    pub(super) fn package_index(&self, id: PackageId) -> Option<usize> {
         self.packages.iter().position(|p| p.id == id)
     }
 
@@ -549,7 +550,7 @@ impl Model {
     }
 
     /// Starts queued downloads until `max_downloads` run, like the engine's scheduler.
-    fn fill_slots(&mut self) -> Vec<EngineEvent> {
+    pub(super) fn fill_slots(&mut self) -> Vec<EngineEvent> {
         if self.run_state != RunState::Running {
             return Vec::new();
         }
@@ -600,7 +601,7 @@ impl Model {
 
     /// Like the engine: every hand-stopped link of the Downloads list is queued again,
     /// then it runs.
-    fn start(&mut self) -> Vec<EngineEvent> {
+    pub(super) fn start(&mut self) -> Vec<EngineEvent> {
         let stopped: Vec<LinkId> = self
             .packages
             .iter()
@@ -682,7 +683,7 @@ impl Model {
         events
     }
 
-    fn links_event(&self, ids: &[LinkId]) -> EngineEvent {
+    pub(super) fn links_event(&self, ids: &[LinkId]) -> EngineEvent {
         EngineEvent::LinksUpserted(
             ids.iter()
                 .filter_map(|id| self.links.get(id).cloned())
@@ -690,7 +691,7 @@ impl Model {
         )
     }
 
-    fn packages_event(&self, ids: &[PackageId]) -> EngineEvent {
+    pub(super) fn packages_event(&self, ids: &[PackageId]) -> EngineEvent {
         EngineEvent::PackagesUpserted(
             self.packages
                 .iter()
@@ -700,7 +701,7 @@ impl Model {
         )
     }
 
-    fn order_event(&self, list: ListKind) -> EngineEvent {
+    pub(super) fn order_event(&self, list: ListKind) -> EngineEvent {
         EngineEvent::Reordered {
             list,
             packages: self
@@ -741,89 +742,6 @@ impl Model {
         } else {
             vec![self.packages_event(ids)]
         }
-    }
-
-    fn add_links(&mut self, req: AddLinksRequest) -> Outcome {
-        let urls: Vec<String> = req
-            .text
-            .split_whitespace()
-            .filter(|w| w.starts_with("http://") || w.starts_with("https://"))
-            .map(str::to_string)
-            .collect();
-        if urls.is_empty() {
-            return Err("The text contains no links.".into());
-        }
-        let package_id = PackageId(self.new_id());
-        let paste_time = now_secs();
-        let mut ids = Vec::new();
-        for url in urls {
-            let id = LinkId(self.new_id());
-            let name = url.rsplit('/').next().unwrap_or(&url).to_string();
-            let host = url
-                .split("://")
-                .nth(1)
-                .and_then(|rest| rest.split('/').next())
-                .unwrap_or_default()
-                .to_string();
-            self.links.insert(
-                id,
-                fixtures::link(
-                    id,
-                    package_id,
-                    &host,
-                    &name,
-                    Some(PASTED_LINK_SIZE),
-                    LinkState::Queued,
-                    Availability::Online,
-                    paste_time,
-                ),
-            );
-            if let Some(link) = self.links.get_mut(&id) {
-                link.url = url;
-                link.priority = req.priority;
-            }
-            ids.push(id);
-        }
-        let list = if req.auto_start {
-            ListKind::Downloads
-        } else {
-            ListKind::Grabber
-        };
-        let mut package = fixtures::package(
-            package_id,
-            list,
-            req.package_name.as_deref().unwrap_or("Pasted links"),
-            ids.clone(),
-            paste_time,
-        );
-        if let Some(save_to) = req.save_to {
-            package.save_to = save_to;
-        }
-        package.archive_password = req.archive_password;
-        package.auto_extract = req.auto_extract.unwrap_or(self.settings.extraction.enabled);
-        self.packages.push(package);
-        let mut events = vec![self.packages_event(&[package_id]), self.links_event(&ids)];
-        events.extend(self.fill_slots());
-        done(events)
-    }
-
-    fn confirm(&mut self, sel: Selection) -> Outcome {
-        let mut moved: Vec<PackageId> = sel.packages.clone();
-        for id in &sel.links {
-            if let Some(link) = self.links.get(id) {
-                moved.push(link.package_id);
-            }
-        }
-        for pkg in self.packages.iter_mut().filter(|p| moved.contains(&p.id)) {
-            pkg.list = ListKind::Downloads;
-        }
-        let mut events = vec![
-            self.packages_event(&moved),
-            self.order_event(ListKind::Grabber),
-            self.order_event(ListKind::Downloads),
-        ];
-        events.extend(self.fill_slots());
-        done(events)
     }
 
     fn remove(&mut self, sel: Selection) -> Outcome {
@@ -915,7 +833,7 @@ impl Model {
     }
 
     /// The links of the selection in display order, whole packages included.
-    fn expand(&self, sel: &Selection) -> Vec<LinkId> {
+    pub(super) fn expand(&self, sel: &Selection) -> Vec<LinkId> {
         self.packages
             .iter()
             .flat_map(|p| {
@@ -1164,6 +1082,22 @@ impl Model {
             .collect();
         let mut events = vec![EngineEvent::PromptClosed(id)];
         events.extend(self.edit_links(&waiting, |l| l.state = next.clone())?.1);
+        // Like the engine: a password is tried on the archive, and a wrong one asks
+        // again. The mock's archives open with `MOCK_ARCHIVE_PASSWORD` only.
+        if let (PromptKind::ArchivePassword { archive }, PromptAnswer::Password(given)) =
+            (&prompt.kind, &answer)
+        {
+            if given != MOCK_ARCHIVE_PASSWORD {
+                let again = UserPrompt {
+                    id: self.new_id(),
+                    kind: PromptKind::ArchivePassword {
+                        archive: archive.clone(),
+                    },
+                };
+                self.prompts.push(again.clone());
+                events.push(EngineEvent::Prompt(again));
+            }
+        }
         done(events)
     }
 }

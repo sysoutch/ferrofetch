@@ -167,6 +167,8 @@ impl Builder {
             refused_saves: 0,
             last_opened: None,
             last_remove_mode: None,
+            checks: Vec::new(),
+            auto_start: Vec::new(),
         }
     }
 }

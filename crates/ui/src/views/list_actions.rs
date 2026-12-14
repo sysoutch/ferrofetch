@@ -123,10 +123,31 @@ fn has_downloaded_data(id: LinkId) -> bool {
     })
 }
 
+/// The packages `sel` names: its packages, and the package of each of its links, each
+/// once, in the order met. For the actions that change a package as a whole.
+pub fn packages_of(sel: &Selection) -> Vec<PackageId> {
+    let mut out: Vec<PackageId> = Vec::new();
+    for id in sel
+        .packages
+        .iter()
+        .copied()
+        .chain(sel.links.iter().filter_map(|l| package_of_link(*l)))
+    {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
 /// Whether a removal may also delete the files, and whether that starts ticked.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum FilesChoice {
-    Offer { ticked: bool },
+    /// The list has no files to delete (the Link Grabber): no checkbox.
+    None,
+    Offer {
+        ticked: bool,
+    },
 }
 
 /// Every removal asks first, naming how many packages and links go. What it sends is
@@ -147,13 +168,17 @@ pub fn ask_remove(
     let send = plan.send;
     confirm.set(Some(ConfirmRequest {
         title: Key::ConfirmRemoveTitle,
-        text: Key::ConfirmRemoveText,
+        text: match files {
+            FilesChoice::None => Key::ConfirmRemoveGrabberText,
+            FilesChoice::Offer { .. } => Key::ConfirmRemoveText,
+        },
         confirm: Key::ConfirmRemoveListOnly,
         counts: vec![
             (Key::SummaryPackages, plan.packages),
             (Key::SummaryLinks, plan.links),
         ],
         option: match files {
+            FilesChoice::None => None,
             FilesChoice::Offer { ticked } => Some(ConfirmOption {
                 label: Key::ConfirmDeleteFiles,
                 ticked,

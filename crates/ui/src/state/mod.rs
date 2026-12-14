@@ -8,6 +8,7 @@ pub mod lists;
 pub mod notices;
 pub mod prefs;
 pub mod prompts;
+pub mod recent_folders;
 pub mod run;
 pub mod settings;
 pub mod totals;
@@ -25,6 +26,7 @@ pub use lists::Lists;
 pub use notices::{perform, NoticeStore};
 pub use prefs::{Prefs, Tab};
 pub use prompts::PromptStore;
+pub use recent_folders::RecentFolders;
 pub use run::RunStore;
 pub use settings::SettingsStore;
 pub use totals::TotalsStore;
@@ -42,6 +44,8 @@ pub struct Stores {
     pub totals: TotalsStore,
     /// The list views' column layout, sort and open packages.
     pub ui: UiPrefs,
+    /// The add-links dialog's recently used folders.
+    pub recent_folders: RecentFolders,
     /// Whether the first snapshot has arrived, or failed.
     pub load: RwSignal<LoadState>,
 }
@@ -64,6 +68,7 @@ pub fn init() -> Stores {
         notices: NoticeStore::new(),
         totals,
         ui: UiPrefs::new(),
+        recent_folders: RecentFolders::new(),
         load: RwSignal::new(LoadState::Loading),
     };
     STORES.with(|cell| cell.set(Some(stores)));
