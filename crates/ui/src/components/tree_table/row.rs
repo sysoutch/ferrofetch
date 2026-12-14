@@ -2,7 +2,7 @@
 //! per shown column. A row reads only its own item's signal (and a package row its
 //! links'), so a progress tick updates just the rows of the links it names.
 
-use ferrofetch_shared::view::rows::{package_rollup, Rollup, RowRef};
+use ferrofetch_shared::view::rows::{package_rollup, Rollup, RollupBuilder, RowRef};
 use ferrofetch_shared::{LinkInfo, PackageInfo};
 use leptos::html;
 use leptos::prelude::*;
@@ -31,16 +31,19 @@ impl RowData {
             RowRef::Package(id) => {
                 let info = lists.packages.with_untracked(|m| m.get(&id).copied())?;
                 let rollup = Memo::new(move |_| {
-                    let ids = info.try_with(|p| p.links.clone()).unwrap_or_default();
-                    // Each link's signal is read tracked: the package row follows its
-                    // links' progress, and only theirs.
-                    let links: Vec<LinkInfo> = lists.links.with(|map| {
-                        ids.iter()
-                            .filter_map(|id| map.get(id).and_then(|s| s.try_get()))
-                            .collect()
+                    // Each link's signal is read tracked, in place (no copies): the
+                    // package row follows its links' progress, and only theirs.
+                    let mut builder = RollupBuilder::new();
+                    lists.links.with(|map| {
+                        info.try_with(|p| {
+                            for id in &p.links {
+                                if let Some(signal) = map.get(id) {
+                                    signal.try_with(|link| builder.add(link));
+                                }
+                            }
+                        })
                     });
-                    let refs: Vec<&LinkInfo> = links.iter().collect();
-                    info.try_with(|p| package_rollup(p, &refs))
+                    info.try_with_untracked(move |p| builder.finish(p))
                         .unwrap_or_else(|| package_rollup(&placeholder_package(), &[]))
                 });
                 Some(RowData::Package { info, rollup })

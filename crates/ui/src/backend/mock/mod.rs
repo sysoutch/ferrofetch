@@ -17,7 +17,8 @@
 //!   (a learned password, revision + 1) at once but reports it only after `ms`, so a
 //!   save made meanwhile is refused as stale and must be built again.
 //!
-//! URL parameters: `?links=N` generates N links; `?fail_snapshot=1` makes the first
+//! URL parameters: `?links=N` generates N links (`&packages=P` puts them in P
+//! packages); `?fail_snapshot=1` makes the first
 //! snapshot fail (the start-up error screen).
 
 mod fixtures;
@@ -40,6 +41,8 @@ use model::Model;
 const TICK: Duration = Duration::from_millis(250);
 /// URL parameter that replaces the fixture with a generated list of this many links.
 const LINKS_PARAM: &str = "links";
+/// With `links`: spread the links over this many packages (big packages).
+const PACKAGES_PARAM: &str = "packages";
 /// URL parameter that makes the first snapshot fail.
 const FAIL_SNAPSHOT_PARAM: &str = "fail_snapshot";
 /// Why a failed snapshot failed, as the shell would word it.
@@ -96,7 +99,7 @@ pub struct MockBackend {
 /// Builds the mock, starts its progress clock and installs the debug triggers.
 pub fn create() -> Rc<dyn Backend> {
     let model = match requested_link_count() {
-        Some(count) => fixtures::generated(count),
+        Some(count) => fixtures::generated(count, requested_package_count()),
         None => fixtures::standard(),
     };
     let inner = Rc::new(Inner {
@@ -138,6 +141,10 @@ impl Backend for MockBackend {
     fn on_resync(&self, f: Box<dyn Fn()>) {
         self.inner.resync_listeners.borrow_mut().push(f);
     }
+}
+
+fn requested_package_count() -> Option<usize> {
+    url_param(PACKAGES_PARAM)?.parse().ok()
 }
 
 fn requested_link_count() -> Option<usize> {

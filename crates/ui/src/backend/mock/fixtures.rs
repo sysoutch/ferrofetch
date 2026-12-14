@@ -19,9 +19,10 @@ const FIXTURE_TIME: i64 = 1_796_083_200;
 /// Seconds between the "added" times of consecutive fixture links.
 const ADDED_STEP: i64 = 37;
 const MOCK_DOWNLOAD_DIR: &str = "C:\\Users\\Public\\Downloads";
-/// Links per package in a generated list.
+/// Links per package in a generated list, unless the caller asks for a package count.
 const GENERATED_PACKAGE_SIZE: usize = 100;
-/// Every tenth generated package goes to the Link Grabber.
+/// Every tenth generated package (the tenth, twentieth, …) goes to the Link Grabber, so
+/// a list of a few big packages stays in Downloads.
 const GENERATED_GRABBER_EVERY: usize = 10;
 /// Seed for the mock's jitter.
 const RNG_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
@@ -356,8 +357,9 @@ pub fn standard() -> Model {
     ])
 }
 
-/// `count` links in packages of `GENERATED_PACKAGE_SIZE`, cycling through the states.
-pub fn generated(count: usize) -> Model {
+/// `count` links in packages of `GENERATED_PACKAGE_SIZE` (or spread over `packages`
+/// packages), cycling through the states.
+pub fn generated(count: usize, packages: Option<usize>) -> Model {
     use Availability as A;
     use LinkState as S;
     let states = [
@@ -381,10 +383,14 @@ pub fn generated(count: usize) -> Model {
         ),
     ];
     let mut b = Builder::new();
-    let packages = count.div_ceil(GENERATED_PACKAGE_SIZE);
+    let package_size = match packages {
+        Some(n) if n > 0 => count.div_ceil(n).max(1),
+        _ => GENERATED_PACKAGE_SIZE,
+    };
+    let packages = count.div_ceil(package_size);
     let mut made = 0;
     for p in 0..packages {
-        let in_this = GENERATED_PACKAGE_SIZE.min(count - made);
+        let in_this = package_size.min(count - made);
         let rows: Vec<Row<String>> = (0..in_this)
             .map(|i| {
                 let (state, availability) = states[(made + i) % states.len()].clone();
@@ -395,7 +401,7 @@ pub fn generated(count: usize) -> Model {
             })
             .collect();
         made += in_this;
-        let list = if p % GENERATED_GRABBER_EVERY == 0 {
+        let list = if p % GENERATED_GRABBER_EVERY == GENERATED_GRABBER_EVERY - 1 {
             ListKind::Grabber
         } else {
             ListKind::Downloads
