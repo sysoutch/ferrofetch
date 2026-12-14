@@ -13,6 +13,8 @@
 //! - `__ferrofetchMock.dump()` returns the mock's lists (both orders, each package's
 //!   name, priority, folder and links, each link's state, flags and name) and what was
 //!   last opened, to check from the console that a command changed the model;
+//! - `__ferrofetchMock.emptyPackage()` adds an empty package to Downloads (as the
+//!   engine keeps one whose links could not be loaded);
 //! - `__ferrofetchMock.counters()` returns `{rowsList, rollups}` (debug builds; `null`
 //!   in a release build): see `state/debug_counters.rs` for healthy numbers;
 //! - `__ferrofetchMock.changeSettingsLater(ms)` changes the settings as the engine would
@@ -212,6 +214,15 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
             let delay = Duration::from_millis(ms.as_f64().unwrap_or_default() as u64);
             let late = Rc::clone(&i);
             set_timeout(move || late.emit(vec![event]), delay);
+        }),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "emptyPackage",
+        Closure::new(move |_: JsValue| {
+            let events = i.model.borrow_mut().add_empty_package();
+            i.emit(events);
         }),
     );
     let i = Rc::clone(inner);

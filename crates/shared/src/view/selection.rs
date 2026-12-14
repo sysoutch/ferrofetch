@@ -9,8 +9,9 @@ use crate::{LinkId, PackageId, Selection};
 
 /// What a list action is sent for. Under a search, only actions on each link's own
 /// download are narrowed to the shown links of a partly shown package; actions on the
-/// package as a thing keep the package. The menu, the keys and drag all go through
-/// this, so they agree for the same rows.
+/// package as a thing keep the package. Every menu entry and key asks for its own
+/// action's selection, and a row drag takes the `Move` selection, so they agree for
+/// the same rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ListAction {
     ForceStart,
@@ -29,6 +30,8 @@ pub enum ListAction {
     Merge,
     /// Move to new package: only link rows the user selected themselves.
     SplitToNewPackage,
+    /// Open file: a link row the user selected.
+    OpenFile,
 }
 
 /// How an action treats a selected package whose links a search partly hides.
@@ -50,7 +53,7 @@ impl ListAction {
                 ActionScope::ShownLinks
             }
             Move | Priority | Rename | OpenFolder | ExtractNow | Merge => ActionScope::Package,
-            SplitToNewPackage => ActionScope::SelectedLinkRows,
+            SplitToNewPackage | OpenFile => ActionScope::SelectedLinkRows,
         }
     }
 }
@@ -576,8 +579,10 @@ mod tests {
             assert_eq!(action.scope(), ActionScope::Package, "{action:?}");
             assert_eq!(s.selection_for(action, &visible), whole, "{action:?}");
         }
-        // A package row never turns into its links for a new package.
+        // A package row never turns into its links for a new package or a file.
         assert_eq!(SplitToNewPackage.scope(), ActionScope::SelectedLinkRows);
+        assert_eq!(OpenFile.scope(), ActionScope::SelectedLinkRows);
+        assert_eq!(s.selection_for(OpenFile, &visible), Selection::default());
         assert_eq!(
             s.selection_for(SplitToNewPackage, &visible),
             Selection::default()

@@ -304,6 +304,23 @@ impl Model {
         }
     }
 
+    /// Adds an empty package to the Downloads list, as the engine keeps one whose links
+    /// could not be loaded. For the debug trigger.
+    pub fn add_empty_package(&mut self) -> Vec<EngineEvent> {
+        let id = PackageId(self.new_id());
+        self.packages.push(fixtures::package(
+            id,
+            ListKind::Downloads,
+            "Empty package",
+            Vec::new(),
+            now_secs(),
+        ));
+        vec![
+            self.packages_event(&[id]),
+            self.order_event(ListKind::Downloads),
+        ]
+    }
+
     /// The lists as JSON, for checking commands from the console.
     pub fn dump(&self) -> Value {
         let package = |p: &PackageInfo| {

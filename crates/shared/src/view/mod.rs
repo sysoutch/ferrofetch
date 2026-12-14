@@ -4,6 +4,7 @@
 pub mod format;
 pub mod frame_gate;
 pub mod open_prompts;
+pub mod removal;
 pub mod rows;
 pub mod run_controls;
 pub mod selection;

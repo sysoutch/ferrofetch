@@ -8,6 +8,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use ferrofetch_shared::view::removal::{plan_removal, plan_reset};
 use ferrofetch_shared::view::rows::{matches_search, RowRef};
 use ferrofetch_shared::view::selection::ListAction;
 use ferrofetch_shared::{
@@ -175,54 +176,55 @@ fn open_folder_of(row: RowRef) {
     }
 }
 
-/// How many packages and links removing `sel` takes away: the selected packages,
-/// those left without links, and every link involved.
-fn removal_counts(sel: &Selection) -> (usize, usize) {
-    let links: HashSet<LinkId> = links_in(sel).iter().map(|l| l.id).collect();
-    let lists = stores().lists;
-    let emptied = lists.order(LIST).with_untracked(|order| {
-        lists.packages.with_untracked(|map| {
-            order
-                .iter()
-                .filter(|id| !sel.packages.contains(id))
-                .filter_map(|id| map.get(id))
-                .filter(|p| {
-                    p.try_with_untracked(|p| {
-                        !p.links.is_empty() && p.links.iter().all(|l| links.contains(l))
-                    })
-                    .unwrap_or(false)
-                })
-                .count()
-        })
-    });
-    (sel.packages.len() + emptied, links.len())
+/// The current links of package `id` (`None` when it is gone), read once.
+fn current_links_of(id: PackageId) -> Option<Vec<LinkId>> {
+    stores().lists.packages.with_untracked(|m| {
+        m.get(&id)
+            .and_then(|p| p.try_with_untracked(|p| p.links.clone()))
+    })
 }
 
-/// Every removal asks first, naming how many packages and links go. The checkbox
-/// chooses whether the files go too; it starts ticked only for "Remove with files…",
-/// and then the dialog and its button say that files will be deleted.
+fn package_of_link(id: LinkId) -> Option<PackageId> {
+    stores().lists.links.with_untracked(|m| {
+        m.get(&id)
+            .and_then(|l| l.try_with_untracked(|l| l.package_id))
+    })
+}
+
+fn has_downloaded_data(id: LinkId) -> bool {
+    stores().lists.links.with_untracked(|m| {
+        m.get(&id)
+            .and_then(|l| {
+                l.try_with_untracked(|l| l.state == LinkState::Finished || l.bytes_loaded > 0)
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// Every removal asks first, naming how many packages and links go. What it sends is
+/// decided when it opens (`removal::plan_removal`): the links there are now, and any
+/// selected package without links. The checkbox chooses whether the files go too; it
+/// starts ticked only for "Remove with files…", and then the dialog and its button say
+/// that files will be deleted.
 fn ask_remove(
     table: TableState,
     confirm: RwSignal<Option<ConfirmRequest>>,
     sel: Selection,
     with_files: bool,
 ) {
-    // Exactly what the dialog counts is sent: the links as they are now. A link added
-    // to a package while the dialog is open stays, and so does its package (the
-    // engine drops a package only when it is left without links).
-    let sel = Selection {
-        packages: Vec::new(),
-        links: links_in(&sel).iter().map(|l| l.id).collect(),
-    };
-    if sel.links.is_empty() {
+    let plan = plan_removal(&sel, &current_links_of, &package_of_link);
+    if plan.send.packages.is_empty() && plan.send.links.is_empty() {
         return;
     }
-    let (packages, links) = removal_counts(&sel);
+    let send = plan.send;
     confirm.set(Some(ConfirmRequest {
         title: Key::ConfirmRemoveTitle,
         text: Key::ConfirmRemoveText,
         confirm: Key::ConfirmRemoveListOnly,
-        counts: vec![(Key::SummaryPackages, packages), (Key::SummaryLinks, links)],
+        counts: vec![
+            (Key::SummaryPackages, plan.packages),
+            (Key::SummaryLinks, plan.links),
+        ],
         option: Some(ConfirmOption {
             label: Key::ConfirmDeleteFiles,
             ticked: with_files,
@@ -236,7 +238,7 @@ fn ask_remove(
             } else {
                 RemoveMode::ListOnly
             };
-            perform(backend::remove(sel.clone(), mode));
+            perform(backend::remove(send.clone(), mode));
             table.focus_cursor();
         }),
     }));
@@ -244,100 +246,108 @@ fn ask_remove(
 
 /// Reset deletes what was downloaded (the engine removes `.part` files and finished
 /// files), so it asks first when any link has data; links with nothing downloaded
-/// are reset at once.
+/// are reset at once. The links counted now are the links reset
+/// (`removal::plan_reset`); an empty package has nothing to reset.
 fn reset_or_ask(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>, sel: Selection) {
-    let links = links_in(&sel);
-    // The links counted now are the links reset, whatever arrives meanwhile.
-    let sel = Selection {
-        packages: Vec::new(),
-        links: links.iter().map(|l| l.id).collect(),
-    };
-    let with_data = links
-        .iter()
-        .filter(|l| l.state == LinkState::Finished || l.bytes_loaded > 0)
-        .count();
-    if with_data == 0 {
-        perform(backend::reset(sel));
+    let plan = plan_reset(&sel, &current_links_of, &has_downloaded_data);
+    if plan.send.links.is_empty() {
         return;
     }
+    let send = plan.send;
+    if plan.with_data == 0 {
+        perform(backend::reset(send));
+        return;
+    }
+    let total = send.links.len();
     confirm.set(Some(ConfirmRequest {
         title: Key::ConfirmResetTitle,
         text: Key::ConfirmResetText,
         confirm: Key::ConfirmReset,
         counts: vec![
-            (Key::ConfirmResetLinks, with_data),
-            (Key::SummaryLinks, links.len()),
+            (Key::ConfirmResetLinks, plan.with_data),
+            (Key::SummaryLinks, total),
         ],
         option: None,
         deletes: true,
         on_confirm: Arc::new(move |_| {
-            perform(backend::reset(sel.clone()));
+            perform(backend::reset(send.clone()));
             table.focus_cursor();
         }),
     }));
 }
 
-/// The context menu for what is selected now.
+/// The context menu for what is selected now. Every entry asks for the selection of
+/// its own `ListAction`, so `ListAction::scope` (in shared) decides what it acts on.
 fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> Vec<MenuItem> {
-    // What each entry acts on (`ListAction::scope`): under a search, actions on each
-    // link's download take only the shown links of a partly shown package; actions on
-    // the package as a thing keep it; a new package takes only link rows.
-    let sel = table.selection_for(ListAction::Stop);
-    let whole = table.selection_for(ListAction::Move);
-    let split = table.selection_for(ListAction::SplitToNewPackage);
-    let has_packages_or_links = !whole.packages.is_empty() || !whole.links.is_empty();
-    let links = links_in(&sel);
-    let has_items = !sel.packages.is_empty() || !sel.links.is_empty();
-    let single: Option<RowRef> = match (whole.packages.as_slice(), whole.links.as_slice()) {
-        ([p], []) => Some(RowRef::Package(*p)),
-        ([], [l]) => Some(RowRef::Link(*l)),
-        _ => None,
-    };
-    let single_link = links
-        .first()
-        .filter(|_| matches!(single, Some(RowRef::Link(_))))
-        .cloned();
+    use ListAction as A;
+    let of = |action: ListAction| table.selection_for(action);
+    let not_empty = |sel: &Selection| !sel.packages.is_empty() || !sel.links.is_empty();
+    // Whether any link `action` would act on passes `test`.
+    let any_link =
+        |action: ListAction, test: fn(&LinkInfo) -> bool| links_in(&of(action)).iter().any(test);
 
-    let any = |f: fn(&LinkInfo) -> bool| links.iter().any(f);
-    let can_start = any(|l| l.state != LinkState::Finished && l.state != LinkState::Downloading);
-    let can_stop = any(|l| is_active(&l.state));
-    let can_enable = any(|l| !l.enabled);
-    let can_disable = any(|l| l.enabled);
-    let can_retry = any(|l| {
+    let can_start = any_link(A::ForceStart, |l| {
+        l.state != LinkState::Finished && l.state != LinkState::Downloading
+    });
+    let can_stop = any_link(A::Stop, |l| is_active(&l.state));
+    let can_enable = any_link(A::Enable, |l| !l.enabled);
+    let can_disable = any_link(A::Disable, |l| l.enabled);
+    let can_retry = any_link(A::Retry, |l| {
         matches!(
             l.state,
             LinkState::Failed { .. } | LinkState::Skipped { .. }
         )
     });
-    let can_open_file = single_link
-        .as_ref()
-        .is_some_and(|l| l.state == LinkState::Finished);
 
-    // An entry that sends `command` with the selection.
-    macro_rules! with_sel {
-        ($command:path) => {{
-            let sel = sel.clone();
+    // One row, as the entries that need exactly one see it.
+    let single = |action: ListAction| -> Option<RowRef> {
+        let sel = of(action);
+        match (sel.packages.as_slice(), sel.links.as_slice()) {
+            ([p], []) => Some(RowRef::Package(*p)),
+            ([], [l]) => Some(RowRef::Link(*l)),
+            _ => None,
+        }
+    };
+    let open_file = match single(A::OpenFile) {
+        Some(RowRef::Link(id)) => links_in(&Selection {
+            packages: Vec::new(),
+            links: vec![id],
+        })
+        .first()
+        .filter(|l| l.state == LinkState::Finished)
+        .map(|l| l.id),
+        _ => None,
+    };
+    let open_folder = single(A::OpenFolder);
+    let rename = single(A::Rename);
+
+    // An entry that sends `command` with its action's selection.
+    macro_rules! send {
+        ($action:expr, $command:path) => {{
+            let sel = of($action);
             move || perform($command(sel.clone()))
         }};
     }
     let mover = |to: MoveTarget| {
-        let sel = whole.clone();
+        let sel = of(A::Move);
         move || perform(backend::move_items(sel.clone(), to.clone()))
     };
+    let can_move = not_empty(&of(A::Move));
 
-    // A priority shows checked when every selected item has it.
+    // A priority shows checked when every item it would set has it.
+    let priority_sel = of(A::Priority);
     let mut priorities: HashSet<Priority> = HashSet::new();
     {
         let lists = stores().lists;
         lists.packages.with_untracked(|m| {
-            for id in &whole.packages {
+            for id in &priority_sel.packages {
                 if let Some(p) = m.get(id).and_then(|p| p.try_with_untracked(|p| p.priority)) {
                     priorities.insert(p);
                 }
             }
         });
         lists.links.with_untracked(|m| {
-            for id in &whole.links {
+            for id in &priority_sel.links {
                 if let Some(p) = m.get(id).and_then(|l| l.try_with_untracked(|l| l.priority)) {
                     priorities.insert(p);
                 }
@@ -347,7 +357,7 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
     let priority_items: Vec<MenuItem> = PRIORITIES
         .into_iter()
         .map(|p| {
-            let sel = whole.clone();
+            let sel = priority_sel.clone();
             MenuItem::Radio {
                 label: priority_label(p),
                 checked: priorities.len() == 1 && priorities.contains(&p),
@@ -356,9 +366,8 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
         })
         .collect();
 
-    let finished = links_where(|l| l.state == LinkState::Finished);
-    let failed = links_where(|l| matches!(l.state, LinkState::Failed { .. }));
-    let disabled = links_where(|l| !l.enabled);
+    // Remove finished, failed and disabled act on the whole list (what the search
+    // shows of it), not on the selection.
     let remove_links = |ids: Vec<LinkId>| {
         let enabled = !ids.is_empty();
         let sel = Selection {
@@ -369,75 +378,64 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
             ask_remove(table, confirm, sel.clone(), false)
         })
     };
-    let (any_finished, remove_finished) = remove_links(finished);
-    let (any_failed, remove_failed) = remove_links(failed);
-    let (any_disabled, remove_disabled) = remove_links(disabled);
+    let (any_finished, remove_finished) =
+        remove_links(links_where(|l| l.state == LinkState::Finished));
+    let (any_failed, remove_failed) =
+        remove_links(links_where(|l| matches!(l.state, LinkState::Failed { .. })));
+    let (any_disabled, remove_disabled) = remove_links(links_where(|l| !l.enabled));
 
-    let urls: Vec<String> = links.iter().map(|l| l.url.clone()).collect();
-    let loose_links: Vec<LinkId> = split.links.clone();
-    let split_ok = !split.links.is_empty();
-    let merge_ok = whole.packages.len() >= 2 && whole.links.is_empty();
-    let merge_sel = whole.clone();
-    let merge_target = first_in_order(&whole.packages);
-    let extract_sel = whole.clone();
-    let remove_sel = sel.clone();
-    let confirm_sel = sel.clone();
-    let reset_sel = sel.clone();
+    let urls: Vec<String> = links_in(&of(A::CopyUrl))
+        .iter()
+        .map(|l| l.url.clone())
+        .collect();
+    let split = of(A::SplitToNewPackage);
+    let merge = of(A::Merge);
+    let merge_ok = merge.packages.len() >= 2 && merge.links.is_empty();
+    let merge_target = first_in_order(&merge.packages);
+    let extract = of(A::ExtractNow);
+    let reset = of(A::Reset);
+    let remove = of(A::Remove);
+    let can_remove = not_empty(&remove);
+    let remove_with_files = remove.clone();
 
     vec![
         MenuItem::action(
             Key::MenuForceStart,
             can_start,
-            with_sel!(backend::force_start),
+            send!(A::ForceStart, backend::force_start),
         ),
-        MenuItem::action(Key::MenuStop, can_stop, with_sel!(backend::stop_items)),
+        MenuItem::action(Key::MenuStop, can_stop, send!(A::Stop, backend::stop_items)),
         MenuItem::action(Key::MenuEnable, can_enable, {
-            let sel = sel.clone();
+            let sel = of(A::Enable);
             move || perform(backend::set_enabled(sel.clone(), true))
         }),
         MenuItem::action(Key::MenuDisable, can_disable, {
-            let sel = sel.clone();
+            let sel = of(A::Disable);
             move || perform(backend::set_enabled(sel.clone(), false))
         }),
         MenuItem::Submenu {
             label: Key::MenuPriority,
-            enabled: has_packages_or_links,
+            enabled: not_empty(&priority_sel),
             items: priority_items,
         },
         MenuItem::Separator,
-        MenuItem::action(
-            Key::MenuMoveTop,
-            has_packages_or_links,
-            mover(MoveTarget::Top),
-        ),
-        MenuItem::action(
-            Key::MenuMoveUp,
-            has_packages_or_links,
-            mover(MoveTarget::Up),
-        ),
-        MenuItem::action(
-            Key::MenuMoveDown,
-            has_packages_or_links,
-            mover(MoveTarget::Down),
-        ),
-        MenuItem::action(
-            Key::MenuMoveBottom,
-            has_packages_or_links,
-            mover(MoveTarget::Bottom),
-        ),
+        MenuItem::action(Key::MenuMoveTop, can_move, mover(MoveTarget::Top)),
+        MenuItem::action(Key::MenuMoveUp, can_move, mover(MoveTarget::Up)),
+        MenuItem::action(Key::MenuMoveDown, can_move, mover(MoveTarget::Down)),
+        MenuItem::action(Key::MenuMoveBottom, can_move, mover(MoveTarget::Bottom)),
         MenuItem::Separator,
-        MenuItem::action(Key::MenuOpenFile, can_open_file, move || {
-            if let Some(link) = &single_link {
-                perform(backend::open_file(link.id));
+        MenuItem::action(Key::MenuOpenFile, open_file.is_some(), move || {
+            if let Some(id) = open_file {
+                perform(backend::open_file(id));
             }
         }),
-        MenuItem::action(Key::MenuOpenFolder, single.is_some(), move || {
-            if let Some(row) = single {
+        MenuItem::action(Key::MenuOpenFolder, open_folder.is_some(), move || {
+            if let Some(row) = open_folder {
                 open_folder_of(row);
             }
         }),
-        MenuItem::action(Key::MenuRename, single.is_some(), move || {
-            if let Some(row) = single {
+        MenuItem::action(Key::MenuRename, rename.is_some(), move || {
+            if let Some(row) = rename {
                 table.rename(row);
             }
         }),
@@ -445,13 +443,16 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
             copy_text(urls.join("\n"))
         }),
         MenuItem::Separator,
-        MenuItem::action(Key::MenuReset, !links.is_empty(), move || {
-            reset_or_ask(table, confirm, reset_sel.clone())
+        // Only links can be reset; an empty package has nothing to reset.
+        MenuItem::action(Key::MenuReset, !links_in(&reset).is_empty(), move || {
+            reset_or_ask(table, confirm, reset.clone())
         }),
-        MenuItem::action(Key::MenuRetry, can_retry, with_sel!(backend::retry)),
-        MenuItem::action(Key::MenuExtractNow, !whole.packages.is_empty(), move || {
-            perform(backend::extract_now(extract_sel.clone()))
-        }),
+        MenuItem::action(Key::MenuRetry, can_retry, send!(A::Retry, backend::retry)),
+        MenuItem::action(
+            Key::MenuExtractNow,
+            !extract.packages.is_empty(),
+            move || perform(backend::extract_now(extract.clone())),
+        ),
         MenuItem::action(Key::MenuMerge, merge_ok, move || {
             // The packages merge into the first of them, keeping its name; the name
             // field opens right away so it can be changed.
@@ -464,22 +465,22 @@ fn menu_items(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> V
                         .and_then(|p| p.try_with_untracked(|p| p.name.clone()))
                 })
                 .unwrap_or_default();
-            perform(backend::merge_packages(merge_sel.clone(), name));
+            perform(backend::merge_packages(merge.clone(), name));
             table.rename(RowRef::Package(target));
         }),
-        MenuItem::action(Key::MenuSplit, split_ok, move || {
+        MenuItem::action(Key::MenuSplit, !split.links.is_empty(), move || {
             // An empty name makes the engine use the old package's name.
             perform(backend::split_to_new_package(
-                loose_links.clone(),
+                split.links.clone(),
                 String::new(),
             ));
         }),
         MenuItem::Separator,
-        MenuItem::action(Key::MenuRemoveListOnly, has_items, move || {
-            ask_remove(table, confirm, remove_sel.clone(), false);
+        MenuItem::action(Key::MenuRemoveListOnly, can_remove, move || {
+            ask_remove(table, confirm, remove.clone(), false);
         }),
-        MenuItem::action(Key::MenuRemoveWithFiles, has_items, move || {
-            ask_remove(table, confirm, confirm_sel.clone(), true);
+        MenuItem::action(Key::MenuRemoveWithFiles, can_remove, move || {
+            ask_remove(table, confirm, remove_with_files.clone(), true);
         }),
         MenuItem::action(Key::MenuRemoveFinished, any_finished, remove_finished),
         MenuItem::action(Key::MenuRemoveFailed, any_failed, remove_failed),
