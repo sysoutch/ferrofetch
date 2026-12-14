@@ -118,22 +118,27 @@ fn request_load() {
 fn run_load() {
     spawn_local(async move {
         let load = stores().load;
-        match backend::snapshot().await {
+        let loaded = match backend::snapshot().await {
             Ok(snapshot) => {
                 apply::snapshot(snapshot);
                 if load.get_untracked() != LoadState::Ready {
                     load.set(LoadState::Ready);
                 }
+                true
             }
             // Before the first snapshot there is nothing to show: say so in its place.
             // Later the old lists stay and the failure is a notice.
             Err(error) if load.get_untracked() != LoadState::Ready => {
-                load.set(LoadState::Failed(error))
+                load.set(LoadState::Failed(error));
+                false
             }
-            Err(error) => notices::action_failed(error),
-        }
+            Err(error) => {
+                notices::action_failed(error);
+                false
+            }
+        };
         // Applied outside the borrow; applying never touches the load bookkeeping.
-        let after = with_loads(|loads| loads.ended());
+        let after = with_loads(|loads| loads.ended(loaded));
         for event in after.events {
             apply::apply(event);
         }
