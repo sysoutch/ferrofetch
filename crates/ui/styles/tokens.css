@@ -1,0 +1,191 @@
+/*
+ * Ferrofetch design tokens. Every colour, size and spacing value of the interface is
+ * defined here; components use these properties only.
+ *
+ * Direction: "workbench steel". A tool people keep open all day, so the frame is
+ * quiet, cool graphite (dark) or drafting-table steel (light), flat, with hairline
+ * borders and radii that grow with the layer (controls 4px, overlays 8px). One warm
+ * colour, the amber of the app mark, marks what is active: the selected tab, pressed
+ * toggles, the primary action, the newest second of the speed graph. The one
+ * memorable element is that graph: thin bars, one per second, standing like iron
+ * filings in a field, which is where the name comes from. Status colours (green,
+ * red, blue) only ever mean state. Type is the system UI face (Segoe UI Variable on
+ * Windows 11) with tabular figures for every number, so columns of sizes and speeds
+ * do not jitter. No blur, no shadows except under overlays, no motion that runs by
+ * itself; short transitions answer clicks and are switched off under
+ * prefers-reduced-motion.
+ *
+ * Themes: `[data-theme]` on <html> (set from Settings.appearance; before the app
+ * starts the OS preference applies). Density: `[data-density]`.
+ */
+
+:root {
+    /* Type */
+    --font-ui: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+    --font-weight-regular: 400;
+    --font-weight-strong: 600;
+    /* A scale on 13px: small labels, body, headings. Comfortable density. */
+    --text-xs: 11px;
+    --text-sm: 12px;
+    --text-md: 13px;
+    --text-lg: 15px;
+    --text-xl: 18px;
+    --line-tight: 1.25;
+    --line-body: 1.45;
+
+    /* Spacing on a 4px grid */
+    --space-1: 2px;
+    --space-2: 4px;
+    --space-3: 6px;
+    --space-4: 8px;
+    --space-5: 12px;
+    --space-6: 16px;
+    --space-7: 24px;
+    --space-8: 32px;
+
+    /* Sizes that change with density */
+    --control-height: 30px;
+    --tool-size: 32px;
+    --tab-height: 36px;
+    --statusbar-height: 32px;
+    --row-height: 28px;           /* list rows (later tasks) */
+    --toolbar-pad-y: var(--space-4);
+    --toolbar-pad-x: var(--space-5);
+    --icon-size: 16px;
+    --mark-size: 22px;
+
+    /* Fixed sizes */
+    --radius-control: 4px;
+    --radius-overlay: 8px;
+    --radius-pill: 999px;
+    --border-width: 1px;
+    --focus-width: 2px;
+    --focus-offset: 2px;
+    --tab-indicator: 2px;
+    --search-width: 240px;        /* fits "Namen und Hosts suchen" without clipping */
+    --graph-width: 180px;         /* three pixels per second of the 60 s window */
+    --graph-height: 22px;
+    --stat-value-width: 9ch;      /* "1023.9 KB/s" sits without the bar jumping */
+    --modal-width: 520px;         /* four German answer buttons fit on one row */
+    --toast-width: 340px;
+    --empty-icon-size: 40px;
+    --textarea-height: 140px;
+    --run-dot: 8px;
+    --icon-stroke: 1.5;           /* in icon grid units (16 per icon) */
+    --icon-stroke-large: 1;       /* thinner when an icon is drawn large */
+    --mark-stroke: 90;            /* in mark units (1024 per mark), as in the app icon */
+    --toast-edge: 3px;            /* the coloured edge that tells the kind */
+    --badge-min-width: 2.2ch;     /* a one-digit badge stays round */
+    --hint-width: 52ch;           /* comfortable reading length for hints */
+    --settings-width: 640px;
+    --legend-width: 14ch;         /* "Farbschema" and "Sprache" line up */
+    --toast-stack-gap: var(--space-4);
+
+    /* Motion: quick, and only in answer to the user */
+    --motion-fast: 120ms;
+    --motion-ease: cubic-bezier(0.2, 0, 0, 1);
+
+    /* Layers */
+    --layer-toasts: 30;
+}
+
+/* Dark ("graphite") is also what the window shows before the app has started,
+   when the OS asks for dark. */
+:root,
+:root[data-theme="dark"] {
+    color-scheme: dark;
+    --c-bg: #1c2027;               /* list area: blue-steel graphite, not black */
+    --c-surface: #232832;          /* toolbar, tabs, status bar */
+    --c-raised: #2c323e;           /* inputs, hover, badges */
+    --c-pressed: #353c4a;
+    --c-line: #3a4150;             /* hairlines */
+    --c-line-strong: #4b5466;
+    --c-text: #e3e6eb;             /* 12.9:1 on --c-bg */
+    --c-text-muted: #9aa3b2;       /* 6.3:1 on --c-surface */
+    --c-text-disabled: #646d7c;
+    --c-accent: #f0a73a;           /* the mark's amber, toned for a dark ground */
+    --c-accent-ink: #f5b65c;       /* amber used as text: 8.8:1 on --c-bg */
+    --c-on-accent: #1c2027;        /* text on an amber fill: 8.3:1 */
+    --c-accent-soft: rgb(240 167 58 / 0.16);   /* pressed toggles, selected segment */
+    --c-focus: #8db8ff;            /* focus ring: blue so it shows on amber too */
+    --c-ok: #5dc28c;
+    --c-danger: #f0716a;
+    --c-info: #7ba9e6;
+    --c-warn: #e9b44c;
+    --c-warn-soft: rgb(233 180 76 / 0.12);
+    --c-shadow: rgb(6 8 12 / 0.55);
+    --c-backdrop: rgb(10 12 16 / 0.55);
+    --graph-bar: #6f7a8c;          /* filings: steel */
+    --graph-bar-now: var(--c-accent);
+    --graph-baseline: var(--c-line);
+    --mark-ground: #14213d;        /* the app icon's own colours */
+    --mark-ink: #fca311;
+    --shadow-overlay: 0 12px 32px var(--c-shadow);
+}
+
+/* Light ("drafting steel"). Also the pre-start look when the OS asks for light. */
+:root[data-theme="light"] {
+    color-scheme: light;
+    --c-bg: #f4f5f7;
+    --c-surface: #e9ecf0;
+    --c-raised: #ffffff;
+    --c-pressed: #dde1e7;
+    --c-line: #cdd2da;
+    --c-line-strong: #aab1bd;
+    --c-text: #1b2029;             /* 15.4:1 on --c-bg */
+    --c-text-muted: #525c6b;       /* 6.2:1 on --c-surface */
+    --c-text-disabled: #9aa1ad;
+    --c-accent: #f0a73a;           /* same amber fill in both themes */
+    --c-accent-ink: #8a5200;       /* amber used as text: 5.9:1 on --c-bg */
+    --c-on-accent: #1b2029;        /* 8.9:1 on the amber fill */
+    --c-accent-soft: rgb(240 167 58 / 0.22);
+    --c-focus: #1f5fd6;
+    --c-ok: #1d7a46;
+    --c-danger: #b3362c;
+    --c-info: #2d5f9e;
+    --c-warn: #8a5a00;
+    --c-warn-soft: rgb(240 167 58 / 0.14);
+    --c-shadow: rgb(20 26 36 / 0.18);
+    --c-backdrop: rgb(20 26 36 / 0.32);
+    --graph-bar: #8d97a6;
+    --graph-bar-now: #d88a12;      /* a little deeper than the fill so it reads on light */
+    --graph-baseline: var(--c-line);
+    --mark-ground: #14213d;
+    --mark-ink: #fca311;
+    --shadow-overlay: 0 12px 32px var(--c-shadow);
+}
+
+/* Before the app sets data-theme, follow the OS for light too. */
+@media (prefers-color-scheme: light) {
+    :root:not([data-theme]) {
+        color-scheme: light;
+        --c-bg: #f4f5f7;
+        --c-surface: #e9ecf0;
+        --c-text: #1b2029;
+        --c-text-muted: #525c6b;
+    }
+}
+
+/* Compact: more rows on screen, same type hierarchy one step smaller. */
+:root[data-density="compact"] {
+    --text-xs: 10px;
+    --text-sm: 11px;
+    --text-md: 12px;
+    --text-lg: 14px;
+    --control-height: 24px;
+    --tool-size: 26px;
+    --tab-height: 30px;
+    --statusbar-height: 26px;
+    --row-height: 22px;
+    --toolbar-pad-y: var(--space-2);
+    --toolbar-pad-x: var(--space-4);
+    --mark-size: 18px;
+    --graph-height: 16px;
+    --graph-width: 150px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    :root {
+        --motion-fast: 0ms;
+    }
+}

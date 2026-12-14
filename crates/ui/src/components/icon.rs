@@ -1,0 +1,83 @@
+//! The interface's icons, drawn for Ferrofetch on a 16-unit grid with 1.5-unit
+//! strokes in the current text colour. Decorative: the control carries the label.
+
+use leptos::prelude::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconName {
+    Start,
+    Pause,
+    Stop,
+    StopAfterCurrent,
+    Add,
+    Clipboard,
+    Search,
+    SpeedLimit,
+    ThemeDark,
+    ThemeLight,
+    ThemeSystem,
+    Close,
+    Downloads,
+    Grabber,
+    Settings,
+    Success,
+    Error,
+    Warning,
+}
+
+/// Path data per icon. Filled shapes say so with `F:`; everything else is stroked.
+fn shapes(name: IconName) -> &'static [&'static str] {
+    match name {
+        IconName::Start => &["F:M5 3.2v9.6L12.6 8z"],
+        IconName::Pause => &["F:M4 3h3v10H4zM9 3h3v10H9z"],
+        IconName::Stop => &["F:M3.5 3.5h9v9h-9z"],
+        // Play into a wall: run what is running, then stop.
+        IconName::StopAfterCurrent => &["F:M2.5 3.2v9.6L9.5 8z", "F:M11 3h2.5v10H11z"],
+        IconName::Add => &["M8 3v10M3 8h10"],
+        IconName::Clipboard => &[
+            "M5.5 3H4a1 1 0 0 0-1 1v9.5a1 1 0 0 0 1 1h8a1 1 0 0 0 1-1V4a1 1 0 0 0-1-1h-1.5",
+            "M6 2h4v2.2H6z",
+            "M6 9.5l1.6 1.6L10.5 8",
+        ],
+        IconName::Search => &["M7 2.8a4.2 4.2 0 1 0 0 8.4a4.2 4.2 0 1 0 0-8.4z", "M10.2 10.2l3.3 3.3"],
+        // A dial with its needle held back.
+        IconName::SpeedLimit => &["M2.6 11.5a5.6 5.6 0 1 1 10.8 0", "M8 10.2l-2.4-3.4", "M2.5 13.5h11"],
+        IconName::ThemeDark => &["M12.8 9.6A5.2 5.2 0 0 1 6.4 3.2a5.2 5.2 0 1 0 6.4 6.4z"],
+        IconName::ThemeLight => &[
+            "M8 5.3a2.7 2.7 0 1 0 0 5.4a2.7 2.7 0 1 0 0-5.4z",
+            "M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M3.4 12.6l1.1-1.1M11.5 4.5l1.1-1.1",
+        ],
+        IconName::ThemeSystem => &[
+            "M8 2.5a5.5 5.5 0 1 0 0 11a5.5 5.5 0 1 0 0-11z",
+            "F:M8 2.5a5.5 5.5 0 0 1 0 11z",
+        ],
+        IconName::Close => &["M4 4l8 8M12 4l-8 8"],
+        // The mark's arrow dropping into a tray.
+        IconName::Downloads => &["M8 2v7.5M4.8 6.6L8 9.8l3.2-3.2", "M2.5 10v3.5h11V10"],
+        // A horseshoe magnet: the grabber pulls links in.
+        IconName::Grabber => &["M3.5 2.5v5.5a4.5 4.5 0 0 0 9 0V2.5", "M3.5 5h2.6M9.9 5h2.6", "M6.1 2.5v5.5a1.9 1.9 0 0 0 3.8 0V2.5"],
+        IconName::Settings => &[
+            "M2.5 4h11M2.5 8h11M2.5 12h11",
+            "F:M5 2.6h1.8v2.8H5zM9.4 6.6h1.8v2.8H9.4zM4 10.6h1.8v2.8H4z",
+        ],
+        IconName::Success => &["M8 1.8a6.2 6.2 0 1 0 0 12.4a6.2 6.2 0 1 0 0-12.4z", "M5.2 8.2l1.9 1.9 3.7-3.9"],
+        IconName::Error => &["M8 1.8a6.2 6.2 0 1 0 0 12.4a6.2 6.2 0 1 0 0-12.4z", "M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"],
+        IconName::Warning => &["M8 2.2L14.2 13H1.8z", "M8 6.4v3.2", "M8 11.2v.3"],
+    }
+}
+
+#[component]
+pub fn Icon(name: IconName) -> impl IntoView {
+    let paths = shapes(name)
+        .iter()
+        .map(|&d: &&'static str| match d.strip_prefix("F:") {
+            Some(filled) => view! { <path d=filled class="icon-fill"/> }.into_any(),
+            None => view! { <path d=d/> }.into_any(),
+        })
+        .collect_view();
+    view! {
+        <svg class="icon" viewBox="0 0 16 16" aria-hidden="true" focusable="false">
+            {paths}
+        </svg>
+    }
+}

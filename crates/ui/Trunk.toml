@@ -1,0 +1,8 @@
+# Builds the front end into dist/, which the desktop shell embeds (tauri.conf.json:
+# frontendDist "../ui/dist"). `trunk serve --port 1420` is the shell's dev URL.
+[build]
+target = "index.html"
+dist = "dist"
+
+[serve]
+port = 1420

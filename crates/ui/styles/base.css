@@ -1,0 +1,192 @@
+/* Page defaults, type, focus, and the shared controls (buttons, inputs). */
+
+*,
+*::before,
+*::after {
+    box-sizing: border-box;
+}
+
+html,
+body {
+    height: 100%;
+    margin: 0;
+}
+
+body {
+    background: var(--c-bg);
+    color: var(--c-text);
+    font-family: var(--font-ui);
+    font-size: var(--text-md);
+    line-height: var(--line-body);
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+    overflow: hidden;
+}
+
+h1,
+h2,
+h3,
+p,
+ul,
+ol,
+dl,
+dd,
+fieldset {
+    margin: 0;
+    padding: 0;
+}
+
+ul,
+ol {
+    list-style: none;
+}
+
+fieldset {
+    border: 0;
+    min-width: 0;
+}
+
+button,
+input,
+textarea {
+    font: inherit;
+    color: inherit;
+}
+
+/* One focus style everywhere, visible on every ground (blue against amber too). */
+:focus-visible {
+    outline: var(--focus-width) solid var(--c-focus);
+    outline-offset: var(--focus-offset);
+}
+
+.visually-hidden {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+}
+
+.icon {
+    width: var(--icon-size);
+    height: var(--icon-size);
+    flex: none;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: var(--icon-stroke);
+    stroke-linecap: round;
+    stroke-linejoin: round;
+}
+
+.icon .icon-fill {
+    fill: currentColor;
+    stroke: none;
+}
+
+/* Text buttons (dialogs, empty states) */
+.button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-3);
+    min-height: var(--control-height);
+    padding: 0 var(--space-5);
+    border: var(--border-width) solid var(--c-line-strong);
+    border-radius: var(--radius-control);
+    background: var(--c-raised);
+    color: var(--c-text);
+    white-space: nowrap;
+    cursor: pointer;
+    transition: background-color var(--motion-fast) var(--motion-ease);
+}
+
+.button:hover:not(:disabled) {
+    background: var(--c-pressed);
+}
+
+.button-primary {
+    background: var(--c-accent);
+    border-color: var(--c-accent);
+    color: var(--c-on-accent);
+    font-weight: var(--font-weight-strong);
+}
+
+.button-primary:hover:not(:disabled) {
+    background: var(--c-accent-ink);
+    border-color: var(--c-accent-ink);
+}
+
+.button-quiet {
+    background: transparent;
+    border-color: transparent;
+}
+
+.button:disabled {
+    color: var(--c-text-disabled);
+    cursor: default;
+}
+
+.button-primary:disabled {
+    background: var(--c-raised);
+    border-color: var(--c-line);
+}
+
+/* Small square buttons with only an icon (dismiss, close). */
+.icon-button {
+    display: inline-grid;
+    place-items: center;
+    width: var(--control-height);
+    height: var(--control-height);
+    flex: none;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--c-text-muted);
+    cursor: pointer;
+}
+
+.icon-button:hover {
+    background: var(--c-pressed);
+    color: var(--c-text);
+}
+
+.text-input {
+    width: 100%;
+    min-height: var(--control-height);
+    padding: var(--space-2) var(--space-4);
+    border: var(--border-width) solid var(--c-line-strong);
+    border-radius: var(--radius-control);
+    background: var(--c-raised);
+    color: var(--c-text);
+}
+
+.text-area {
+    height: var(--textarea-height);
+    resize: vertical;
+    line-height: var(--line-body);
+}
+
+.field-label {
+    display: block;
+    margin: var(--space-5) 0 var(--space-2);
+    color: var(--c-text-muted);
+    font-size: var(--text-sm);
+}
+
+.count-badge {
+    display: inline-block;
+    min-width: var(--badge-min-width);
+    padding: 0 var(--space-3);
+    border-radius: var(--radius-pill);
+    background: var(--c-raised);
+    color: var(--c-text);
+    font-size: var(--text-xs);
+    font-weight: var(--font-weight-strong);
+    line-height: var(--line-body);
+    text-align: center;
+}

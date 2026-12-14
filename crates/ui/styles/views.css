@@ -1,0 +1,128 @@
+/* Tab contents of this stage: empty states, list summaries, appearance settings. */
+
+.empty-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: var(--space-4);
+    min-height: 100%;
+    padding: var(--space-8);
+    text-align: center;
+}
+
+.empty-icon {
+    display: inline-grid;
+    color: var(--c-text-muted);
+}
+
+.empty-icon .icon {
+    width: var(--empty-icon-size);
+    height: var(--empty-icon-size);
+    stroke-width: var(--icon-stroke-large);
+}
+
+.empty-title {
+    font-size: var(--text-xl);
+    font-weight: var(--font-weight-strong);
+    line-height: var(--line-tight);
+}
+
+.empty-hint {
+    max-width: var(--hint-width);
+    color: var(--c-text-muted);
+}
+
+.empty-state .button {
+    margin-top: var(--space-4);
+}
+
+.summary {
+    display: flex;
+    gap: var(--space-8);
+}
+
+.summary-item {
+    display: flex;
+    flex-direction: column-reverse;
+    align-items: center;
+}
+
+.summary-item dt {
+    color: var(--c-text-muted);
+    font-size: var(--text-sm);
+}
+
+.summary-item dd {
+    font-size: var(--text-xl);
+    font-weight: var(--font-weight-strong);
+}
+
+/* Settings */
+
+.settings-page {
+    max-width: var(--settings-width);
+    padding: var(--space-7) var(--space-8);
+}
+
+.section-title {
+    margin-bottom: var(--space-6);
+    font-size: var(--text-lg);
+    font-weight: var(--font-weight-strong);
+}
+
+.choice {
+    display: flex;
+    align-items: center;
+    gap: var(--space-6);
+    padding: var(--space-4) 0;
+    border-bottom: var(--border-width) solid var(--c-line);
+}
+
+.choice-legend {
+    float: left;
+    width: var(--legend-width);
+    color: var(--c-text-muted);
+}
+
+.segments {
+    display: inline-flex;
+    border: var(--border-width) solid var(--c-line-strong);
+    border-radius: var(--radius-control);
+    overflow: hidden;
+}
+
+.segment {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--control-height);
+    padding: 0 var(--space-5);
+    background: var(--c-raised);
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+.segment + .segment {
+    border-left: var(--border-width) solid var(--c-line-strong);
+}
+
+/* The radio stays in the page for keyboard and screen readers, drawn as the segment. */
+.segment input {
+    position: absolute;
+    inset: 0;
+    margin: 0;
+    opacity: 0;
+    cursor: pointer;
+}
+
+.segment:has(input:checked) {
+    background: var(--c-accent-soft);
+    color: var(--c-accent-ink);
+    font-weight: var(--font-weight-strong);
+}
+
+.segment:has(input:focus-visible) {
+    outline: var(--focus-width) solid var(--c-focus);
+    outline-offset: calc(-1 * var(--focus-width));
+}

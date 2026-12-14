@@ -1,0 +1,116 @@
+//! The real shell: `window.__TAURI__.core.invoke` and `window.__TAURI__.event.listen`
+//! (the shell sets `withGlobalTauri`, so no JavaScript package is needed).
+
+use std::cell::RefCell;
+
+use async_trait::async_trait;
+use ferrofetch_shared::{EngineEvent, EVENT_ENGINE, EVENT_RESYNC};
+use serde_json::Value;
+use wasm_bindgen::prelude::*;
+use wasm_bindgen_futures::JsFuture;
+
+use super::{check_command, Backend};
+
+/// The global the shell injects into its web view.
+const TAURI_GLOBAL: &str = "__TAURI__";
+/// Field of a Tauri event object that holds what the shell emitted.
+const EVENT_PAYLOAD: &str = "payload";
+
+#[wasm_bindgen]
+extern "C" {
+    // Resolved when called, not when the module loads, so the page still loads in a
+    // plain browser where the global is missing.
+    #[wasm_bindgen(js_namespace = ["__TAURI__", "core"], js_name = invoke, catch)]
+    async fn tauri_invoke(cmd: &str, args: JsValue) -> Result<JsValue, JsValue>;
+
+    #[wasm_bindgen(js_namespace = ["__TAURI__", "event"], js_name = listen)]
+    fn tauri_listen(event: &str, handler: &Closure<dyn FnMut(JsValue)>) -> js_sys::Promise;
+}
+
+/// True inside Ferrofetch's window.
+pub fn is_available() -> bool {
+    web_sys::window()
+        .map(|w| js_sys::Reflect::has(&w, &JsValue::from_str(TAURI_GLOBAL)).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+pub struct TauriBackend {
+    /// `listen` registrations not yet confirmed by the shell. Every call waits for them
+    /// first, so the first `snapshot` is only taken once events are being received and
+    /// nothing between the two is lost.
+    pending_listens: RefCell<Vec<js_sys::Promise>>,
+}
+
+impl TauriBackend {
+    pub fn new() -> Self {
+        Self {
+            pending_listens: RefCell::new(Vec::new()),
+        }
+    }
+
+    fn listen(&self, event: &str, mut handler: impl FnMut(JsValue) + 'static) {
+        let closure = Closure::<dyn FnMut(JsValue)>::new(move |e: JsValue| handler(e));
+        let promise = tauri_listen(event, &closure);
+        // The listeners serve the whole life of the page, which has no teardown, so the
+        // closure is handed to JavaScript for good.
+        closure.forget();
+        self.pending_listens.borrow_mut().push(promise);
+    }
+
+    async fn listens_registered(&self) -> Result<(), String> {
+        let pending: Vec<js_sys::Promise> = self.pending_listens.borrow_mut().drain(..).collect();
+        for promise in pending {
+            JsFuture::from(promise).await.map_err(js_error)?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait(?Send)]
+impl Backend for TauriBackend {
+    async fn call(&self, cmd: &'static str, args: Value) -> Result<Value, String> {
+        check_command(cmd);
+        self.listens_registered().await?;
+        let args = if args.is_null() {
+            Value::Object(Default::default())
+        } else {
+            args
+        };
+        // Through JSON text, not serde-wasm-bindgen: plain objects with plain numbers are
+        // exactly what the shell's serde expects.
+        let js_args = js_sys::JSON::parse(&args.to_string()).map_err(js_error)?;
+        let result = tauri_invoke(cmd, js_args).await.map_err(js_error)?;
+        if result.is_undefined() || result.is_null() {
+            return Ok(Value::Null);
+        }
+        let text: String = js_sys::JSON::stringify(&result).map_err(js_error)?.into();
+        serde_json::from_str(&text).map_err(|e| e.to_string())
+    }
+
+    fn on_event(&self, f: Box<dyn Fn(EngineEvent)>) {
+        self.listen(EVENT_ENGINE, move |event| match decode_event(&event) {
+            Ok(engine_event) => f(engine_event),
+            Err(e) => web_sys::console::error_1(&JsValue::from_str(&e)),
+        });
+    }
+
+    fn on_resync(&self, f: Box<dyn Fn()>) {
+        self.listen(EVENT_RESYNC, move |_| f());
+    }
+}
+
+fn decode_event(event: &JsValue) -> Result<EngineEvent, String> {
+    let payload =
+        js_sys::Reflect::get(event, &JsValue::from_str(EVENT_PAYLOAD)).map_err(js_error)?;
+    let text: String = js_sys::JSON::stringify(&payload).map_err(js_error)?.into();
+    serde_json::from_str(&text).map_err(|e| format!("Unreadable engine event: {e}"))
+}
+
+/// The shell rejects with the command's error string; anything else is shown as JSON.
+fn js_error(value: JsValue) -> String {
+    value.as_string().unwrap_or_else(|| {
+        js_sys::JSON::stringify(&value)
+            .map(String::from)
+            .unwrap_or_default()
+    })
+}

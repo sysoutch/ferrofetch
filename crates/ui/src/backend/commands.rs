@@ -1,0 +1,174 @@
+//! One typed function per shell command, with the argument names the shell declares,
+//! so no component builds an argument object by hand.
+
+// The list views, dialogs and settings pages of later tasks call most of these; this
+// task's frame uses only a few, and the full set belongs together.
+#![allow(dead_code)]
+
+use ferrofetch_shared::{
+    AddLinksRequest, AppInfo, LinkId, LinkPatch, ListKind, MoveTarget, PackagePatch, Priority,
+    PromptAnswer, RemoveMode, Selection, Settings, Snapshot,
+};
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+
+use super::backend;
+
+async fn invoke<T: DeserializeOwned>(cmd: &'static str, args: Value) -> Result<T, String> {
+    let value = backend().call(cmd, args).await?;
+    serde_json::from_value(value).map_err(|e| format!("{cmd}: unexpected answer: {e}"))
+}
+
+// Lists
+
+pub async fn snapshot() -> Result<Snapshot, String> {
+    invoke("snapshot", Value::Null).await
+}
+
+pub async fn add_links(req: AddLinksRequest) -> Result<(), String> {
+    invoke("add_links", json!({ "req": req })).await
+}
+
+pub async fn confirm(sel: Selection) -> Result<(), String> {
+    invoke("confirm", json!({ "sel": sel })).await
+}
+
+pub async fn scan_page(link: LinkId) -> Result<(), String> {
+    invoke("scan_page", json!({ "link": link })).await
+}
+
+pub async fn download_anyway(link: LinkId) -> Result<(), String> {
+    invoke("download_anyway", json!({ "link": link })).await
+}
+
+pub async fn recheck(sel: Selection) -> Result<(), String> {
+    invoke("recheck", json!({ "sel": sel })).await
+}
+
+pub async fn remove(sel: Selection, mode: RemoveMode) -> Result<(), String> {
+    invoke("remove", json!({ "sel": sel, "mode": mode })).await
+}
+
+pub async fn set_enabled(sel: Selection, enabled: bool) -> Result<(), String> {
+    invoke("set_enabled", json!({ "sel": sel, "enabled": enabled })).await
+}
+
+pub async fn set_priority(sel: Selection, p: Priority) -> Result<(), String> {
+    invoke("set_priority", json!({ "sel": sel, "p": p })).await
+}
+
+pub async fn move_items(sel: Selection, to: MoveTarget) -> Result<(), String> {
+    invoke("move_items", json!({ "sel": sel, "to": to })).await
+}
+
+pub async fn sort_list(list: ListKind, column: String, ascending: bool) -> Result<(), String> {
+    invoke(
+        "sort_list",
+        json!({ "list": list, "column": column, "ascending": ascending }),
+    )
+    .await
+}
+
+pub async fn update_package(p: PackagePatch) -> Result<(), String> {
+    invoke("update_package", json!({ "p": p })).await
+}
+
+pub async fn update_link(p: LinkPatch) -> Result<(), String> {
+    invoke("update_link", json!({ "p": p })).await
+}
+
+pub async fn merge_packages(sel: Selection, name: String) -> Result<(), String> {
+    invoke("merge_packages", json!({ "sel": sel, "name": name })).await
+}
+
+pub async fn split_to_new_package(links: Vec<LinkId>, name: String) -> Result<(), String> {
+    invoke(
+        "split_to_new_package",
+        json!({ "links": links, "name": name }),
+    )
+    .await
+}
+
+pub async fn extract_now(sel: Selection) -> Result<(), String> {
+    invoke("extract_now", json!({ "sel": sel })).await
+}
+
+// Run control
+
+pub async fn start() -> Result<(), String> {
+    invoke("start", Value::Null).await
+}
+
+pub async fn stop() -> Result<(), String> {
+    invoke("stop", Value::Null).await
+}
+
+pub async fn set_paused(paused: bool) -> Result<(), String> {
+    invoke("set_paused", json!({ "paused": paused })).await
+}
+
+pub async fn stop_after_current(on: bool) -> Result<(), String> {
+    invoke("stop_after_current", json!({ "on": on })).await
+}
+
+pub async fn force_start(sel: Selection) -> Result<(), String> {
+    invoke("force_start", json!({ "sel": sel })).await
+}
+
+pub async fn stop_items(sel: Selection) -> Result<(), String> {
+    invoke("stop_items", json!({ "sel": sel })).await
+}
+
+pub async fn reset(sel: Selection) -> Result<(), String> {
+    invoke("reset", json!({ "sel": sel })).await
+}
+
+pub async fn retry(sel: Selection) -> Result<(), String> {
+    invoke("retry", json!({ "sel": sel })).await
+}
+
+// Settings and logins
+
+pub async fn update_settings(s: Settings) -> Result<(), String> {
+    invoke("update_settings", json!({ "s": s })).await
+}
+
+pub async fn set_login(host: String, user: String, password: String) -> Result<(), String> {
+    invoke(
+        "set_login",
+        json!({ "host": host, "user": user, "password": password }),
+    )
+    .await
+}
+
+pub async fn remove_login(host: String) -> Result<(), String> {
+    invoke("remove_login", json!({ "host": host })).await
+}
+
+// Prompts
+
+pub async fn answer_prompt(id: u64, answer: PromptAnswer) -> Result<(), String> {
+    invoke("answer_prompt", json!({ "id": id, "answer": answer })).await
+}
+
+// The machine
+
+pub async fn app_info() -> Result<AppInfo, String> {
+    invoke("app_info", Value::Null).await
+}
+
+pub async fn open_folder(path: String) -> Result<(), String> {
+    invoke("open_folder", json!({ "path": path })).await
+}
+
+pub async fn open_file(link: LinkId) -> Result<(), String> {
+    invoke("open_file", json!({ "link": link })).await
+}
+
+pub async fn pick_folder() -> Result<Option<String>, String> {
+    invoke("pick_folder", Value::Null).await
+}
+
+pub async fn read_text_file(path: String) -> Result<String, String> {
+    invoke("read_text_file", json!({ "path": path })).await
+}

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark light">
+    <title>Ferrofetch</title>
+    <!-- No icon request: the window has its own icon, and a plain browser would 404. -->
+    <link rel="icon" href="data:,">
+    <link data-trunk rel="css" href="styles/tokens.css">
+    <link data-trunk rel="css" href="styles/base.css">
+    <link data-trunk rel="css" href="styles/frame.css">
+    <link data-trunk rel="css" href="styles/overlays.css">
+    <link data-trunk rel="css" href="styles/views.css">
+    <!-- No integrity digests: Chrome ignores them on module preloads and warns about it;
+         the files come from the app itself. -->
+    <link data-trunk rel="rust" data-bin="ferrofetch-ui" data-integrity="none">
+</head>
+<body></body>
+</html>
