@@ -5,6 +5,7 @@ pub mod constants;
 pub mod engine;
 pub mod error;
 mod events;
+pub mod extract;
 pub mod links;
 pub mod plugins;
 pub mod packaging;

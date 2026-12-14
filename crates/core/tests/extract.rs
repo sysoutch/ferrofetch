@@ -1,0 +1,951 @@
+//! Archive extraction: the `extract` module on its own (detection, safe paths, every
+//! format, passwords), then the engine unpacking finished packages. Archives are built in
+//! the tests with the format crates' writers; RAR has committed fixtures (see
+//! `fixtures/README.md`). Every wait is on events or observable state.
+
+use std::path::{Path, PathBuf};
+
+use ferrofetch_core::constants::{EXTRACT_BLOCK, EXTRACT_TEMP_SUFFIX};
+use ferrofetch_core::extract::{
+    detect_archives, extract, fault, safe_join, ArchiveKind, ArchiveSet, ExtractError, ExtractOutcome,
+};
+use tempfile::TempDir;
+use tokio_util::sync::CancellationToken;
+
+fn paths(dir: &Path, names: &[&str]) -> Vec<PathBuf> {
+    names.iter().map(|n| dir.join(n)).collect()
+}
+
+/// The sets found, each as (kind, first file name, part file names).
+fn found(sets: &[ArchiveSet]) -> Vec<(ArchiveKind, String, Vec<String>)> {
+    let name = |p: &PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+    let mut out: Vec<_> =
+        sets.iter().map(|s| (s.kind, name(&s.first), s.parts.iter().map(name).collect())).collect();
+    out.sort_by(|a: &(ArchiveKind, String, Vec<String>), b| a.1.cmp(&b.1));
+    out
+}
+
+fn strings(v: &[&str]) -> Vec<String> {
+    v.iter().map(|s| s.to_string()).collect()
+}
+
+// ---------------------------------------------------------------- detection
+
+#[test]
+fn detects_sets() {
+    let dir = Path::new("C:/dl");
+    let files = paths(
+        dir,
+        &[
+            "a.part2.rar",
+            "a.part1.rar",
+            "b.7z.002",
+            "b.7z.001",
+            "c.zip",
+            "d.tar.gz",
+            "e.bin.001",
+            "e.bin.002",
+            "readme.txt",
+        ],
+    );
+    assert_eq!(
+        found(&detect_archives(&files)),
+        vec![
+            (ArchiveKind::Rar, "a.part1.rar".into(), strings(&["a.part1.rar", "a.part2.rar"])),
+            (ArchiveKind::SevenZ, "b.7z.001".into(), strings(&["b.7z.001", "b.7z.002"])),
+            (ArchiveKind::Zip, "c.zip".into(), strings(&["c.zip"])),
+            (ArchiveKind::TarGz, "d.tar.gz".into(), strings(&["d.tar.gz"])),
+            (ArchiveKind::Split, "e.bin.001".into(), strings(&["e.bin.001", "e.bin.002"])),
+        ]
+    );
+}
+
+#[test]
+fn a_missing_middle_part_returns_no_set() {
+    let dir = Path::new("C:/dl");
+    for names in [
+        &["a.part1.rar", "a.part3.rar"][..],
+        &["b.7z.001", "b.7z.003"][..],
+        &["e.bin.001", "e.bin.003"][..],
+        &["old.rar", "old.r01"][..],
+        &["z.zip.001", "z.zip.003"][..],
+    ] {
+        assert_eq!(detect_archives(&paths(dir, names)), vec![], "{names:?}");
+    }
+}
+
+#[test]
+fn a_set_whose_first_part_is_missing_is_not_returned() {
+    let dir = Path::new("C:/dl");
+    for names in [
+        &["a.part2.rar", "a.part3.rar"][..],
+        &["b.7z.002"][..],
+        &["e.bin.002", "e.bin.003"][..],
+        &["old.r00", "old.r01"][..],
+    ] {
+        assert_eq!(detect_archives(&paths(dir, names)), vec![], "{names:?}");
+    }
+}
+
+#[test]
+fn detects_every_kind_by_name_in_any_letter_case() {
+    let dir = Path::new("C:/dl");
+    let files = paths(
+        dir,
+        &[
+            "A.PART01.RAR",
+            "a.part02.rar",
+            "old.rar",
+            "old.r00",
+            "old.r01",
+            "single.rar",
+            "s.7z",
+            "t.tar",
+            "u.tgz",
+            "v.tar.bz2",
+            "w.tbz2",
+            "x.tar.xz",
+            "y.txz",
+            "notes.txt.gz",
+            "data.bz2",
+            "log.xz",
+            "z.zip.001",
+            "z.zip.002",
+        ],
+    );
+    assert_eq!(
+        found(&detect_archives(&files)),
+        vec![
+            (ArchiveKind::Rar, "A.PART01.RAR".into(), strings(&["A.PART01.RAR", "a.part02.rar"])),
+            (ArchiveKind::Bz2, "data.bz2".into(), strings(&["data.bz2"])),
+            (ArchiveKind::Xz, "log.xz".into(), strings(&["log.xz"])),
+            (ArchiveKind::Gz, "notes.txt.gz".into(), strings(&["notes.txt.gz"])),
+            (ArchiveKind::Rar, "old.rar".into(), strings(&["old.rar", "old.r00", "old.r01"])),
+            (ArchiveKind::SevenZ, "s.7z".into(), strings(&["s.7z"])),
+            (ArchiveKind::Rar, "single.rar".into(), strings(&["single.rar"])),
+            (ArchiveKind::Tar, "t.tar".into(), strings(&["t.tar"])),
+            (ArchiveKind::TarGz, "u.tgz".into(), strings(&["u.tgz"])),
+            (ArchiveKind::TarBz2, "v.tar.bz2".into(), strings(&["v.tar.bz2"])),
+            (ArchiveKind::TarBz2, "w.tbz2".into(), strings(&["w.tbz2"])),
+            (ArchiveKind::TarXz, "x.tar.xz".into(), strings(&["x.tar.xz"])),
+            (ArchiveKind::TarXz, "y.txz".into(), strings(&["y.txz"])),
+            (ArchiveKind::Zip, "z.zip.001".into(), strings(&["z.zip.001", "z.zip.002"])),
+        ]
+    );
+}
+
+#[test]
+fn same_names_in_other_folders_are_other_archives() {
+    // `two` has no first volume; `one` holds a complete one-volume set of its own.
+    let files = vec![PathBuf::from("C:/one/a.part1.rar"), PathBuf::from("C:/two/a.part2.rar")];
+    let sets = detect_archives(&files);
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].parts, vec![PathBuf::from("C:/one/a.part1.rar")]);
+}
+
+#[test]
+fn archive_stem_drops_archive_extensions_and_volume_markers() {
+    use ferrofetch_core::extract::archive_stem;
+    let dir = Path::new("C:/dl");
+    let cases = [
+        (&["My.Movie.part1.rar", "My.Movie.part2.rar"][..], "My.Movie"),
+        (&["old.rar", "old.r00"][..], "old"),
+        (&["b.7z.001"][..], "b"),
+        (&["c.zip"][..], "c"),
+        (&["d.tar.gz"][..], "d"),
+        (&["u.tgz"][..], "u"),
+        (&["e.bin.001", "e.bin.002"][..], "e.bin"),
+        (&["notes.txt.gz"][..], "notes.txt"),
+    ];
+    for (names, stem) in cases {
+        let sets = detect_archives(&paths(dir, names));
+        assert_eq!(sets.len(), 1, "{names:?}");
+        assert_eq!(archive_stem(&sets[0]), stem, "{names:?}");
+    }
+}
+
+// ---------------------------------------------------------------- safe paths
+
+#[test]
+fn safe_join_blocks_escape() {
+    let root = Path::new("C:/out");
+    assert_eq!(safe_join(root, "..\\..\\evil.exe"), None);
+    assert_eq!(safe_join(root, "/abs"), None);
+    assert_eq!(safe_join(root, "C:\\x"), None);
+    assert_eq!(safe_join(root, "dir/ok.txt"), Some(root.join("dir").join("ok.txt")));
+}
+
+#[test]
+fn safe_join_rejects_every_way_out_and_every_reserved_name() {
+    let root = Path::new("C:/out");
+    for bad in [
+        "../x",
+        "a/../../x",
+        "a/..",
+        "a\\..\\..\\x",
+        "\\abs",
+        "\\\\server\\share\\x",
+        "//server/share/x",
+        "\\\\?\\C:\\x",
+        "c:x",
+        "D:/x",
+        "a/C:/x",
+        "file.txt:stream",
+        "CON",
+        "con.txt",
+        "dir/NUL",
+        "Com1.log",
+        "LPT9",
+        "aux.tar.gz",
+        "trailing.",
+        "dir./x",
+        "space ",
+        "dir /x",
+        "",
+        ".",
+        "./",
+        "a/<b",
+        "a|b",
+        "a?b",
+        "a*b",
+        "a\"b",
+        "a\u{1}b",
+    ] {
+        assert_eq!(safe_join(root, bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn safe_join_normalises_harmless_names() {
+    let root = Path::new("C:/out");
+    let j = |parts: &[&str]| parts.iter().fold(root.to_path_buf(), |p, c| p.join(c));
+    assert_eq!(safe_join(root, "a\\b\\c.txt"), Some(j(&["a", "b", "c.txt"])));
+    assert_eq!(safe_join(root, "./a//b/./c.txt"), Some(j(&["a", "b", "c.txt"])));
+    assert_eq!(safe_join(root, "dir/"), Some(j(&["dir"])));
+    assert_eq!(safe_join(root, "console.txt"), Some(j(&["console.txt"])));
+    assert_eq!(safe_join(root, "..hidden"), Some(j(&["..hidden"])));
+    assert_eq!(safe_join(root, "COM10"), Some(j(&["COM10"])));
+}
+
+// ---------------------------------------------------------------- building archives
+
+/// Test data whose bytes depend on their position, so a misplaced block shows.
+fn data(len: usize, seed: u8) -> Vec<u8> {
+    (0..len).map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed)).collect()
+}
+
+/// Entries of the archives the format tests build: a small file, a nested one larger
+/// than one copy block, and an empty one.
+fn sample_entries() -> Vec<(String, Vec<u8>)> {
+    vec![
+        ("hello.txt".into(), b"hello archive".to_vec()),
+        ("dir/sub/big.bin".into(), data(EXTRACT_BLOCK * 2 + 123, 7)),
+        ("dir/empty.txt".into(), Vec::new()),
+    ]
+}
+
+fn zip_bytes(entries: &[(String, Vec<u8>)], password: Option<&str>) -> Vec<u8> {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in entries {
+        let opts = SimpleFileOptions::default();
+        match password {
+            Some(pw) => w.start_file(name, opts.with_aes_encryption(zip::AesMode::Aes256, pw)).unwrap(),
+            None => w.start_file(name, opts).unwrap(),
+        }
+        w.write_all(bytes).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+/// A zip with the legacy ZipCrypto encryption, whose header check lets about one wrong
+/// password in 256 through.
+fn zipcrypto_bytes(entries: &[(String, Vec<u8>)], password: &str) -> Vec<u8> {
+    use std::io::Write;
+    use zip::unstable::write::FileOptionsExt;
+    use zip::write::SimpleFileOptions;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (name, bytes) in entries {
+        let opts = SimpleFileOptions::default().with_deprecated_encryption(password.as_bytes()).unwrap();
+        w.start_file(name, opts).unwrap();
+        w.write_all(bytes).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+fn sevenz_bytes(entries: &[(String, Vec<u8>)], password: Option<&str>) -> Vec<u8> {
+    use sevenz_rust2::encoder_options::AesEncoderOptions;
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod};
+    let mut w = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+    if let Some(pw) = password {
+        w.set_content_methods(vec![AesEncoderOptions::new(pw.into()).into(), EncoderMethod::LZMA2.into()]);
+    }
+    for (name, bytes) in entries {
+        w.push_archive_entry(ArchiveEntry::new_file(name), Some(std::io::Cursor::new(bytes.clone()))).unwrap();
+    }
+    w.finish().unwrap().into_inner()
+}
+
+fn tar_header(size: usize) -> tar::Header {
+    let mut h = tar::Header::new_gnu();
+    h.set_size(size as u64);
+    h.set_mode(0o644);
+    h.set_entry_type(tar::EntryType::Regular);
+    h
+}
+
+fn tar_bytes(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut b = tar::Builder::new(Vec::new());
+    for (name, bytes) in entries {
+        let mut h = tar_header(bytes.len());
+        b.append_data(&mut h, name, bytes.as_slice()).unwrap();
+    }
+    b.into_inner().unwrap()
+}
+
+/// A tar entry whose stored name the builder would refuse (`..`, absolute ...), written
+/// into the header by hand as a crafted archive would have it.
+fn append_raw_tar_entry(b: &mut tar::Builder<Vec<u8>>, raw_name: &str, bytes: &[u8]) {
+    let mut h = tar_header(bytes.len());
+    let name = &mut h.as_old_mut().name;
+    name.fill(0);
+    name[..raw_name.len()].copy_from_slice(raw_name.as_bytes());
+    h.set_cksum();
+    b.append(&h, bytes).unwrap();
+}
+
+fn gz(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(bytes).unwrap();
+    e.finish().unwrap()
+}
+
+fn bz2(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+    e.write_all(bytes).unwrap();
+    e.finish().unwrap()
+}
+
+fn xz(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    /// A middling preset: fast to build, still a real xz stream.
+    const XZ_PRESET: u32 = 6;
+    let mut e = xz2::write::XzEncoder::new(Vec::new(), XZ_PRESET);
+    e.write_all(bytes).unwrap();
+    e.finish().unwrap()
+}
+
+/// Writes `bytes` cut into `pieces` volumes named `name.001`, `name.002` ...
+fn write_pieces(dir: &Path, name: &str, bytes: &[u8], pieces: usize) -> Vec<PathBuf> {
+    let size = bytes.len().div_ceil(pieces);
+    bytes
+        .chunks(size)
+        .enumerate()
+        .map(|(i, chunk)| {
+            let path = dir.join(format!("{name}.{:03}", i + 1));
+            std::fs::write(&path, chunk).unwrap();
+            path
+        })
+        .collect()
+}
+
+/// The one set `detect_archives` finds among `files`.
+fn the_set(files: &[PathBuf]) -> ArchiveSet {
+    let mut sets = detect_archives(files);
+    assert_eq!(sets.len(), 1, "{files:?}");
+    sets.remove(0)
+}
+
+fn write_archive(dir: &Path, name: &str, bytes: &[u8]) -> ArchiveSet {
+    let path = dir.join(name);
+    std::fs::write(&path, bytes).unwrap();
+    the_set(&[path])
+}
+
+struct Dirs {
+    _tmp: TempDir,
+    archives: PathBuf,
+    out: PathBuf,
+}
+
+fn dirs() -> Dirs {
+    let tmp = TempDir::new().unwrap();
+    let archives = tmp.path().join("archives");
+    std::fs::create_dir_all(&archives).unwrap();
+    let out = tmp.path().join("out");
+    Dirs { archives, out, _tmp: tmp }
+}
+
+async fn unpack(set: &ArchiveSet, target: &Path, passwords: &[&str], overwrite: bool) -> Result<ExtractOutcome, ExtractError> {
+    let passwords: Vec<String> = passwords.iter().map(|p| p.to_string()).collect();
+    extract(set, target, &passwords, overwrite, |_| {}, CancellationToken::new()).await
+}
+
+/// Every file under `dir`, as `/`-separated relative paths with their contents.
+fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        for e in entries {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                walk(root, &path, out);
+            } else {
+                let rel = path.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                out.push((rel, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+fn sorted(mut v: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
+    v.sort();
+    v
+}
+
+/// The format test: everything in `entries` is in `out` with its bytes, nothing else,
+/// and the outcome names exactly those files.
+fn assert_unpacked(out: &Path, outcome: &ExtractOutcome, entries: &[(String, Vec<u8>)]) {
+    assert_eq!(tree(out), sorted(entries.to_vec()));
+    let mut files: Vec<String> = outcome
+        .files
+        .iter()
+        .map(|f| f.strip_prefix(out).unwrap().to_string_lossy().replace('\\', "/"))
+        .collect();
+    files.sort();
+    let mut expected: Vec<String> = entries.iter().map(|(n, _)| n.clone()).collect();
+    expected.sort();
+    assert_eq!(files, expected);
+    assert!(outcome.skipped_unsafe.is_empty());
+    assert_eq!(outcome.password_used, None);
+}
+
+// ---------------------------------------------------------------- one test per format
+
+#[tokio::test]
+async fn extracts_zip() {
+    let d = dirs();
+    let entries = sample_entries();
+    let set = write_archive(&d.archives, "a.zip", &zip_bytes(&entries, None));
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_unpacked(&d.out, &outcome, &entries);
+}
+
+#[tokio::test]
+async fn extracts_zip_in_numbered_pieces() {
+    let d = dirs();
+    let entries = sample_entries();
+    let parts = write_pieces(&d.archives, "a.zip", &zip_bytes(&entries, None), 3);
+    let set = the_set(&parts);
+    assert_eq!(set.kind, ArchiveKind::Zip);
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_unpacked(&d.out, &outcome, &entries);
+}
+
+#[tokio::test]
+async fn extracts_sevenz() {
+    let d = dirs();
+    let entries = sample_entries();
+    let set = write_archive(&d.archives, "a.7z", &sevenz_bytes(&entries, None));
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_unpacked(&d.out, &outcome, &entries);
+}
+
+#[tokio::test]
+async fn extracts_sevenz_in_numbered_volumes() {
+    let d = dirs();
+    let entries = sample_entries();
+    let parts = write_pieces(&d.archives, "a.7z", &sevenz_bytes(&entries, None), 3);
+    let set = the_set(&parts);
+    assert_eq!(set.kind, ArchiveKind::SevenZ);
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_unpacked(&d.out, &outcome, &entries);
+}
+
+#[tokio::test]
+async fn extracts_tar() {
+    let d = dirs();
+    let entries = sample_entries();
+    let set = write_archive(&d.archives, "a.tar", &tar_bytes(&entries));
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_unpacked(&d.out, &outcome, &entries);
+}
+
+#[tokio::test]
+async fn extracts_tar_gz() {
+    let d = dirs();
+    let entries = sample_entries();
+    for name in ["a.tar.gz", "b.tgz"] {
+        let out = d.out.join(name);
+        let set = write_archive(&d.archives, name, &gz(&tar_bytes(&entries)));
+        assert_eq!(set.kind, ArchiveKind::TarGz);
+        let outcome = unpack(&set, &out, &[], false).await.unwrap();
+        assert_unpacked(&out, &outcome, &entries);
+    }
+}
+
+#[tokio::test]
+async fn extracts_tar_bz2() {
+    let d = dirs();
+    let entries = sample_entries();
+    for name in ["a.tar.bz2", "b.tbz2"] {
+        let out = d.out.join(name);
+        let set = write_archive(&d.archives, name, &bz2(&tar_bytes(&entries)));
+        assert_eq!(set.kind, ArchiveKind::TarBz2);
+        let outcome = unpack(&set, &out, &[], false).await.unwrap();
+        assert_unpacked(&out, &outcome, &entries);
+    }
+}
+
+#[tokio::test]
+async fn extracts_tar_xz() {
+    let d = dirs();
+    let entries = sample_entries();
+    for name in ["a.tar.xz", "b.txz"] {
+        let out = d.out.join(name);
+        let set = write_archive(&d.archives, name, &xz(&tar_bytes(&entries)));
+        assert_eq!(set.kind, ArchiveKind::TarXz);
+        let outcome = unpack(&set, &out, &[], false).await.unwrap();
+        assert_unpacked(&out, &outcome, &entries);
+    }
+}
+
+#[tokio::test]
+async fn extracts_gz_bz2_and_xz_files_to_the_name_without_the_extension() {
+    let d = dirs();
+    let body = data(EXTRACT_BLOCK + 17, 3);
+    let cases: [(&str, ArchiveKind, Vec<u8>); 3] = [
+        ("notes.txt.gz", ArchiveKind::Gz, gz(&body)),
+        ("notes.txt.bz2", ArchiveKind::Bz2, bz2(&body)),
+        ("notes.txt.xz", ArchiveKind::Xz, xz(&body)),
+    ];
+    for (name, kind, bytes) in cases {
+        let out = d.out.join(name);
+        let set = write_archive(&d.archives, name, &bytes);
+        assert_eq!(set.kind, kind);
+        let outcome = unpack(&set, &out, &[], false).await.unwrap();
+        assert_unpacked(&out, &outcome, &[("notes.txt".into(), body.clone())]);
+    }
+}
+
+#[tokio::test]
+async fn split_files_are_joined() {
+    let d = dirs();
+    let body = data(EXTRACT_BLOCK * 3 + 5, 9);
+    let parts = write_pieces(&d.archives, "movie.mkv", &body, 4);
+    let set = the_set(&parts);
+    assert_eq!(set.kind, ArchiveKind::Split);
+    assert_eq!(set.parts.len(), 4);
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_unpacked(&d.out, &outcome, &[("movie.mkv".into(), body)]);
+}
+
+/// A real RAR archive (from the unrar crate's own test data, see `fixtures/README.md`).
+#[tokio::test]
+async fn extracts_rar() {
+    let d = dirs();
+    let set = the_set(&[fixture("unrar-crate-version.rar")]);
+    assert_eq!(set.kind, ArchiveKind::Rar);
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_unpacked(&d.out, &outcome, &[("VERSION".into(), b"unrar-0.4.0".to_vec())]);
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name)
+}
+
+/// The fixtures the brief asks for need an archiver that can write RAR; none is installed
+/// on the machine these tests were written on (see `fixtures/README.md`).
+const NO_RAR_FIXTURE: &str = "needs tests/fixtures/plain.rar, made with an archiver that writes RAR";
+const NO_TWO_PART_FIXTURE: &str =
+    "needs tests/fixtures/two.part1.rar and two.part2.rar, made with an archiver that writes RAR";
+
+#[tokio::test]
+#[ignore = "needs tests/fixtures/plain.rar, made with an archiver that writes RAR"]
+async fn extracts_rar_plain_fixture() {
+    let d = dirs();
+    let path = fixture("plain.rar");
+    assert!(path.exists(), "{NO_RAR_FIXTURE}");
+    let set = the_set(&[path]);
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_eq!(tree(&d.out), vec![("plain.txt".to_string(), b"plain rar".to_vec())]);
+    assert_eq!(outcome.files.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "needs tests/fixtures/two.part1.rar and two.part2.rar, made with an archiver that writes RAR"]
+async fn extracts_rar_in_two_parts() {
+    let d = dirs();
+    let parts = vec![fixture("two.part1.rar"), fixture("two.part2.rar")];
+    assert!(parts.iter().all(|p| p.exists()), "{NO_TWO_PART_FIXTURE}");
+    let set = the_set(&parts);
+    assert_eq!(set.parts.len(), 2);
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_eq!(tree(&d.out).len(), 1);
+    assert_eq!(outcome.files.len(), 1);
+}
+
+// ---------------------------------------------------------------- unsafe entries
+
+/// Names a crafted archive can carry to write outside the target folder.
+const ESCAPES: &[&str] = &["../evil.txt", "..\\evil2.txt", "dir/../../evil3.txt", "C:/evil4.txt", "/evil5.txt", "CON.txt"];
+
+fn with_escapes() -> Vec<(String, Vec<u8>)> {
+    let mut entries = vec![("ok.txt".to_string(), b"fine".to_vec())];
+    entries.extend(ESCAPES.iter().map(|n| (n.to_string(), b"evil".to_vec())));
+    entries
+}
+
+/// Nothing outside `out` appeared, and `out` holds only `ok.txt`.
+fn assert_only_ok(d: &Dirs, outcome: &ExtractOutcome, expected_unsafe: &[&str]) {
+    assert_eq!(tree(&d.out), vec![("ok.txt".to_string(), b"fine".to_vec())]);
+    let parent = d.out.parent().unwrap();
+    for n in ["evil.txt", "evil2.txt", "evil3.txt", "evil5.txt"] {
+        assert!(!parent.join(n).exists(), "{n}");
+        assert!(!d.archives.join(n).exists(), "{n}");
+    }
+    assert!(!Path::new("C:/evil4.txt").exists());
+    let mut got = outcome.skipped_unsafe.clone();
+    got.sort();
+    let mut want: Vec<String> = expected_unsafe.iter().map(|s| s.to_string()).collect();
+    want.sort();
+    assert_eq!(got, want);
+}
+
+#[tokio::test]
+async fn zip_slip_entry_is_skipped_and_reported() {
+    let d = dirs();
+    let set = write_archive(&d.archives, "slip.zip", &zip_bytes(&with_escapes(), None));
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_only_ok(&d, &outcome, ESCAPES);
+}
+
+#[tokio::test]
+async fn sevenz_slip_entry_is_skipped_and_reported() {
+    let d = dirs();
+    let set = write_archive(&d.archives, "slip.7z", &sevenz_bytes(&with_escapes(), None));
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_only_ok(&d, &outcome, ESCAPES);
+}
+
+#[tokio::test]
+async fn tar_slip_and_link_entries_are_skipped_and_reported() {
+    let d = dirs();
+    let mut b = tar::Builder::new(Vec::new());
+    let mut h = tar_header(4);
+    b.append_data(&mut h, "ok.txt", &b"fine"[..]).unwrap();
+    for name in ESCAPES {
+        append_raw_tar_entry(&mut b, name, b"evil");
+    }
+    let mut link = tar_header(0);
+    link.set_entry_type(tar::EntryType::Symlink);
+    b.append_link(&mut link, "link", "../outside").unwrap();
+    let mut hard = tar_header(0);
+    hard.set_entry_type(tar::EntryType::Link);
+    b.append_link(&mut hard, "hard", "ok.txt").unwrap();
+    let set = write_archive(&d.archives, "slip.tar", &b.into_inner().unwrap());
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    let mut expected: Vec<&str> = ESCAPES.to_vec();
+    expected.extend(["link", "hard"]);
+    assert_only_ok(&d, &outcome, &expected);
+}
+
+#[tokio::test]
+async fn zip_symlink_entry_is_skipped_and_reported() {
+    use std::io::Write;
+    use zip::write::SimpleFileOptions;
+    let d = dirs();
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    w.start_file("ok.txt", SimpleFileOptions::default()).unwrap();
+    w.write_all(b"fine").unwrap();
+    w.add_symlink("link", "../outside", SimpleFileOptions::default()).unwrap();
+    let set = write_archive(&d.archives, "link.zip", &w.finish().unwrap().into_inner());
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_only_ok(&d, &outcome, &["link"]);
+}
+
+/// A junction already in the target folder must not be written through, even though the
+/// entry's name itself is harmless.
+#[cfg(windows)]
+#[tokio::test]
+async fn entry_through_an_existing_junction_is_refused() {
+    let d = dirs();
+    let outside = d.archives.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(&d.out).unwrap();
+    let junction = d.out.join("link");
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&outside)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "{made:?}");
+    let entries = vec![("ok.txt".to_string(), b"fine".to_vec()), ("link/x.txt".to_string(), b"evil".to_vec())];
+    let set = write_archive(&d.archives, "j.zip", &zip_bytes(&entries, None));
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_eq!(outcome.skipped_unsafe, vec!["link/x.txt".to_string()]);
+    assert!(!outside.join("x.txt").exists());
+    assert!(d.out.join("ok.txt").exists());
+}
+
+// ---------------------------------------------------------------- existing files, damage, cancel
+
+#[tokio::test]
+async fn overwrite_false_keeps_existing() {
+    let d = dirs();
+    let entries = vec![("keep.txt".to_string(), b"from archive".to_vec()), ("new.txt".to_string(), b"new".to_vec())];
+    let set = write_archive(&d.archives, "a.zip", &zip_bytes(&entries, None));
+    std::fs::create_dir_all(&d.out).unwrap();
+    std::fs::write(d.out.join("keep.txt"), b"mine").unwrap();
+    let outcome = unpack(&set, &d.out, &[], false).await.unwrap();
+    assert_eq!(std::fs::read(d.out.join("keep.txt")).unwrap(), b"mine");
+    assert_eq!(std::fs::read(d.out.join("new.txt")).unwrap(), b"new");
+    // Kept, not unsafe; and not written.
+    assert!(outcome.skipped_unsafe.is_empty());
+    assert_eq!(outcome.files, vec![d.out.join("new.txt")]);
+}
+
+#[tokio::test]
+async fn overwrite_true_replaces_existing() {
+    let d = dirs();
+    let entries = vec![("keep.txt".to_string(), b"from archive".to_vec())];
+    for (name, bytes) in [
+        ("a.zip", zip_bytes(&entries, None)),
+        ("a.7z", sevenz_bytes(&entries, None)),
+        ("a.tar", tar_bytes(&entries)),
+    ] {
+        let out = d.out.join(name);
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("keep.txt"), b"mine").unwrap();
+        let set = write_archive(&d.archives, name, &bytes);
+        let outcome = unpack(&set, &out, &[], true).await.unwrap();
+        assert_eq!(std::fs::read(out.join("keep.txt")).unwrap(), b"from archive", "{name}");
+        assert_eq!(outcome.files, vec![out.join("keep.txt")], "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_archive_is_corrupt_and_leaves_no_partial_file() {
+    let d = dirs();
+    let entries = vec![("big.bin".to_string(), data(EXTRACT_BLOCK * 4, 1))];
+    for (name, mut bytes) in [
+        ("bad.zip", zip_bytes(&entries, None)),
+        ("bad.7z", sevenz_bytes(&entries, None)),
+        ("bad.tar.gz", gz(&tar_bytes(&entries))),
+        ("bad.txt.xz", xz(&entries[0].1)),
+    ] {
+        let out = d.out.join(name);
+        // Damage the middle of the compressed data, after any header.
+        let at = bytes.len() / 2;
+        for b in &mut bytes[at..at + 64] {
+            *b ^= 0x5a;
+        }
+        let set = write_archive(&d.archives, name, &bytes);
+        let err = unpack(&set, &out, &[], false).await.unwrap_err();
+        assert!(matches!(err, ExtractError::Corrupt(_)), "{name}: {err:?}");
+        assert_eq!(tree(&out), vec![], "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_missing_target_folder_is_created() {
+    let d = dirs();
+    let entries = vec![("a.txt".to_string(), b"a".to_vec())];
+    let set = write_archive(&d.archives, "a.zip", &zip_bytes(&entries, None));
+    let deep = d.out.join("x").join("y");
+    unpack(&set, &deep, &[], false).await.unwrap();
+    assert_eq!(std::fs::read(deep.join("a.txt")).unwrap(), b"a");
+}
+
+#[tokio::test]
+async fn progress_rises_to_one_hundred() {
+    let d = dirs();
+    let entries = vec![("big.bin".to_string(), data(EXTRACT_BLOCK * 8, 2))];
+    let set = write_archive(&d.archives, "p.zip", &zip_bytes(&entries, None));
+    let seen = std::sync::Mutex::new(Vec::new());
+    extract(&set, &d.out, &[], false, |p| seen.lock().unwrap().push(p), CancellationToken::new())
+        .await
+        .unwrap();
+    let seen = seen.into_inner().unwrap();
+    assert_eq!(seen.last(), Some(&100), "{seen:?}");
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "each percent once, rising: {seen:?}");
+}
+
+/// Longest any single wait may take before the test fails.
+const WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+async fn reached(hold: &fault::HoldGuard) {
+    tokio::time::timeout(WAIT, hold.reached()).await.expect("the extraction never reached the hold");
+}
+
+/// Names in `dir` (not recursive).
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|r| r.map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect())
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+/// Cancelled while an entry is half written: the finished entry stays, the half-written
+/// one leaves nothing behind, under its final name or its temporary one.
+#[tokio::test]
+async fn cancel_mid_entry_leaves_no_partial_file() {
+    for name in ["c.zip", "c.7z", "c.tar", "c.bin.001"] {
+        let d = dirs();
+        let entries = vec![("a-small.txt".to_string(), b"small".to_vec()), ("b-big.bin".to_string(), data(EXTRACT_BLOCK * 4, 5))];
+        let set = match name {
+            "c.zip" => write_archive(&d.archives, name, &zip_bytes(&entries, None)),
+            "c.7z" => write_archive(&d.archives, name, &sevenz_bytes(&entries, None)),
+            "c.tar" => write_archive(&d.archives, name, &tar_bytes(&entries)),
+            _ => the_set(&write_pieces(&d.archives, "c.bin", &entries[1].1, 2)),
+        };
+        let hold = fault::hold_after_first_block(&set.first);
+        let cancel = CancellationToken::new();
+        let (s, out, c) = (set.clone(), d.out.clone(), cancel.clone());
+        let task = tokio::spawn(async move { extract(&s, &out, &[], false, |_| {}, c).await });
+        reached(&hold).await;
+        let big = if name == "c.bin.001" { "c.bin" } else { "b-big.bin" };
+        let during = names_in(&d.out);
+        assert!(!during.contains(&big.to_string()), "{name}: {during:?}");
+        assert!(during.iter().any(|n| n.ends_with(EXTRACT_TEMP_SUFFIX)), "{name}: {during:?}");
+        cancel.cancel();
+        assert_eq!(task.await.unwrap(), Err(ExtractError::Cancelled), "{name}");
+        let after = names_in(&d.out);
+        assert!(!after.iter().any(|n| n == big || n.ends_with(EXTRACT_TEMP_SUFFIX)), "{name}: {after:?}");
+        if name != "c.bin.001" {
+            assert_eq!(std::fs::read(d.out.join("a-small.txt")).unwrap(), b"small", "{name}");
+        }
+    }
+}
+
+/// Dropping the future stops the work too, and cleans up the same way.
+#[tokio::test]
+async fn dropping_the_extraction_stops_it() {
+    let d = dirs();
+    let entries = vec![("big.bin".to_string(), data(EXTRACT_BLOCK * 4, 5))];
+    let set = write_archive(&d.archives, "d.zip", &zip_bytes(&entries, None));
+    let hold = fault::hold_after_first_block(&set.first);
+    let (s, out) = (set.clone(), d.out.clone());
+    let task = tokio::spawn(async move { extract(&s, &out, &[], false, |_| {}, CancellationToken::new()).await });
+    reached(&hold).await;
+    task.abort();
+    let _ = task.await;
+    // The blocking side notices the drop at its next block; wait for its clean-up.
+    let deadline = std::time::Instant::now() + WAIT;
+    while !names_in(&d.out).is_empty() {
+        assert!(std::time::Instant::now() < deadline, "left behind: {:?}", names_in(&d.out));
+        tokio::task::yield_now().await;
+    }
+}
+
+// ---------------------------------------------------------------- passwords
+
+fn secret_entries() -> Vec<(String, Vec<u8>)> {
+    vec![("secret.txt".into(), b"the secret".to_vec()), ("more/data.bin".into(), data(EXTRACT_BLOCK + 9, 4))]
+}
+
+#[test]
+fn password_candidates_put_the_package_first_and_try_each_once() {
+    use ferrofetch_core::extract::password_candidates;
+    let saved = strings(&["a", "pkg", "", "b", "a"]);
+    assert_eq!(password_candidates(Some("pkg"), &saved), strings(&["pkg", "a", "b"]));
+    assert_eq!(password_candidates(None, &saved), strings(&["a", "pkg", "b"]));
+    assert_eq!(password_candidates(Some(""), &[]), Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn tries_password_list() {
+    let d = dirs();
+    let entries = secret_entries();
+    for (name, bytes) in [
+        ("aes.zip", zip_bytes(&entries, Some("third"))),
+        ("crypto.zip", zipcrypto_bytes(&entries, "third")),
+        ("enc.7z", sevenz_bytes(&entries, Some("third"))),
+    ] {
+        let out = d.out.join(name);
+        let set = write_archive(&d.archives, name, &bytes);
+        let outcome = unpack(&set, &out, &["first", "second", "third", "fourth"], false).await.unwrap();
+        assert_eq!(outcome.password_used.as_deref(), Some("third"), "{name}");
+        assert_eq!(tree(&out), sorted(entries.clone()), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn no_password_fits_is_needs_password() {
+    let d = dirs();
+    let entries = secret_entries();
+    for (name, bytes) in [
+        ("aes.zip", zip_bytes(&entries, Some("right"))),
+        ("crypto.zip", zipcrypto_bytes(&entries, "right")),
+        ("enc.7z", sevenz_bytes(&entries, Some("right"))),
+    ] {
+        let set = write_archive(&d.archives, name, &bytes);
+        for tried in [&[][..], &["wrong", "also wrong"][..]] {
+            let out = d.out.join(name);
+            let err = unpack(&set, &out, tried, false).await.unwrap_err();
+            assert_eq!(err, ExtractError::NeedsPassword, "{name} {tried:?}");
+            assert_eq!(tree(&out), vec![], "{name}: nothing is written");
+        }
+    }
+}
+
+/// ZipCrypto's header check lets about one wrong password in 256 through; hundreds of
+/// wrong ones before the right one make sure such a false pass is caught by the full
+/// decode and the next password is still tried.
+#[tokio::test]
+async fn wrong_zipcrypto_passwords_that_pass_the_header_check_are_caught() {
+    let d = dirs();
+    let entries = secret_entries();
+    let set = write_archive(&d.archives, "crypto.zip", &zipcrypto_bytes(&entries, "right"));
+    let mut tried: Vec<String> = (0..1000).map(|i| format!("wrong-{i}")).collect();
+    tried.push("right".into());
+    let outcome = extract(&set, &d.out, &tried, false, |_| {}, CancellationToken::new()).await.unwrap();
+    assert_eq!(outcome.password_used.as_deref(), Some("right"));
+    assert_eq!(tree(&d.out), sorted(entries));
+}
+
+#[tokio::test]
+async fn an_unencrypted_archive_ignores_the_passwords() {
+    let d = dirs();
+    let entries = vec![("a.txt".to_string(), b"a".to_vec())];
+    let set = write_archive(&d.archives, "plain.zip", &zip_bytes(&entries, None));
+    let outcome = unpack(&set, &d.out, &["unused"], false).await.unwrap();
+    assert_eq!(outcome.password_used, None);
+}
+
+/// A real encrypted RAR (from the unrar crate's test data; its password is `unrar`).
+#[tokio::test]
+async fn rar_passwords_are_tried_in_order() {
+    let d = dirs();
+    let set = the_set(&[fixture("unrar-crate-crypted.rar")]);
+    assert_eq!(unpack(&set, &d.out.join("none"), &[], false).await.unwrap_err(), ExtractError::NeedsPassword);
+    assert_eq!(
+        unpack(&set, &d.out.join("wrong"), &["nope", "nah"], false).await.unwrap_err(),
+        ExtractError::NeedsPassword
+    );
+    assert_eq!(tree(&d.out), vec![]);
+    let out = d.out.join("right");
+    let outcome = unpack(&set, &out, &["nope", "unrar", "later"], false).await.unwrap();
+    assert_eq!(outcome.password_used.as_deref(), Some("unrar"));
+    assert_eq!(tree(&out), vec![(".gitignore".to_string(), b"target\nCargo.lock\n".to_vec())]);
+}
+
+#[tokio::test]
+#[ignore = "needs tests/fixtures/secret.rar (password `secret`), made with an archiver that writes RAR"]
+async fn rar_password_secret_fixture() {
+    let d = dirs();
+    let path = fixture("secret.rar");
+    assert!(path.exists(), "needs tests/fixtures/secret.rar");
+    let set = the_set(&[path]);
+    assert_eq!(unpack(&set, &d.out, &["wrong"], false).await.unwrap_err(), ExtractError::NeedsPassword);
+    let outcome = unpack(&set, &d.out, &["wrong", "secret"], false).await.unwrap();
+    assert_eq!(outcome.password_used.as_deref(), Some("secret"));
+}

@@ -132,3 +132,21 @@ pub const MAX_CHECKSUM_FILE_BYTES: u64 = 1024 * 1024;
 
 /// What `add_links` says when the text holds no link at all.
 pub const NO_LINKS_FOUND: &str = "No links were found in the text.";
+
+/// Archives unpacked at the same time. Unpacking is disk-bound: two at once on one disk
+/// take longer than one after the other, and one at a time keeps the order predictable.
+pub const EXTRACT_PARALLEL: usize = 1;
+
+/// Bytes copied from an archive entry to its file at a time. Bounds memory whatever the
+/// entry's size, and is how often a cancel is noticed.
+pub const EXTRACT_BLOCK: usize = 256 * 1024;
+
+/// Added to an entry's name while it is written; the file is renamed to its real name
+/// only once complete, so a partial file never carries the final name.
+pub const EXTRACT_TEMP_SUFFIX: &str = ".ffextract";
+
+/// Numbered alternatives tried when an entry's temporary name is taken by another file.
+pub const EXTRACT_TEMP_ATTEMPTS: u32 = 100;
+
+/// Names of unsafe entries listed in the warning about them; the rest are only counted.
+pub const UNSAFE_NAMES_SHOWN: usize = 5;
