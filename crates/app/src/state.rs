@@ -100,6 +100,11 @@ impl AppState {
         !self.closing.swap(true, Ordering::SeqCst)
     }
 
+    /// Whether quitting has begun (the engine is being shut down).
+    pub fn closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
     pub fn allow_exit(&self) {
         self.exit_allowed.store(true, Ordering::SeqCst);
     }

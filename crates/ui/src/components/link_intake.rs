@@ -14,6 +14,7 @@
 //! drop that cannot be used is refused with a short notice. The shell refuses any
 //! navigation away from the app as a second line (`crates/app/src/navigation.rs`).
 
+use ferrofetch_shared::links::MAX_LINK_TEXT_BYTES;
 use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -27,7 +28,8 @@ use crate::state::stores;
 
 /// The largest dropped file read as a list of links; a real list is far smaller, and a
 /// bigger file is refused rather than read into the page.
-const MAX_LINK_FILE_BYTES: f64 = 5.0 * 1024.0 * 1024.0;
+/// Shared with the shell's clipboard watcher, so both sources stop at the same size.
+const MAX_LINK_FILE_BYTES: f64 = MAX_LINK_TEXT_BYTES as f64;
 /// Data kinds a drop of links may carry.
 const TEXT_TYPE: &str = "text/plain";
 const URI_LIST_TYPE: &str = "text/uri-list";

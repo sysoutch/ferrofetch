@@ -12,6 +12,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use ferrofetch_core::links::find_urls;
+use ferrofetch_shared::links::MAX_LINK_TEXT_BYTES;
 
 /// How often the clipboard is read while watching is on.
 pub const CLIPBOARD_POLL_MS: u64 = 800;
@@ -37,6 +38,7 @@ impl ClipboardWatch {
     /// first read after `stop` (or ever) is what was there before watching began, and
     /// is never forwarded.
     pub fn on_read(&mut self, text: Option<&str>, sink: impl FnOnce(&str)) {
+        let text = within_cap(text);
         if !self.primed {
             self.primed = true;
             self.last_seen = text.map(fingerprint);
@@ -56,6 +58,11 @@ impl ClipboardWatch {
             return;
         }
         self.last_seen = Some(print);
+        // Another text than the app's own copy: the mark has done its job, and the user
+        // copying that same text later is the user's own copy.
+        if self.own.is_some() && self.own != Some(print) {
+            self.own = None;
+        }
         let repeated = self.last_forwarded == Some(print) || self.own == Some(print);
         if repeated || !has_web_link(text) {
             return;
@@ -84,6 +91,23 @@ fn has_web_link(text: &str) -> bool {
 
 /// Only these are forwarded: what a download manager is asked to fetch from a browser.
 const WEB_SCHEMES: [&str; 2] = ["http", "https"];
+
+/// `text`, unless it is larger than `MAX_LINK_TEXT_BYTES`: then it counts as no text
+/// at all (not hashed, not searched, never forwarded).
+fn within_cap(text: Option<&str>) -> Option<&str> {
+    text.filter(|t| t.len() <= MAX_LINK_TEXT_BYTES)
+}
+
+/// Copy URL's text, unless it is larger than the watcher would ever look at.
+pub fn check_copy_size(text: &str) -> Result<(), String> {
+    if text.len() > MAX_LINK_TEXT_BYTES {
+        return Err(format!(
+            "The text is too large to copy ({} bytes; at most {MAX_LINK_TEXT_BYTES}).",
+            text.len()
+        ));
+    }
+    Ok(())
+}
 
 fn fingerprint(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -156,5 +180,54 @@ mod tests {
         // What the user copies afterwards still goes.
         let theirs = "https://files.example.test/theirs.bin";
         assert_eq!(read(&mut watch, Some(theirs)).as_deref(), Some(theirs));
+    }
+
+    #[test]
+    fn the_own_mark_goes_once_another_text_was_seen() {
+        let mut watch = ClipboardWatch::new();
+        read(&mut watch, Some("old"));
+        let copied = "https://files.example.test/copied.bin";
+        watch.own(copied);
+        assert_eq!(read(&mut watch, Some(copied)), None, "the app's own copy");
+        let theirs = "https://files.example.test/theirs.bin";
+        assert_eq!(read(&mut watch, Some(theirs)).as_deref(), Some(theirs));
+        // Later the user copies that same address themselves: now it is theirs.
+        assert_eq!(read(&mut watch, Some(copied)).as_deref(), Some(copied));
+    }
+
+    /// A text of exactly `len` bytes that holds a link.
+    fn sized(len: usize, tag: &str) -> String {
+        let mut text = format!("https://files.example.test/{tag}.bin ");
+        text.push_str(&"x".repeat(len - text.len()));
+        text
+    }
+
+    #[test]
+    fn text_above_the_size_cap_is_no_text() {
+        let mut watch = ClipboardWatch::new();
+        read(&mut watch, Some("old"));
+        let below = sized(MAX_LINK_TEXT_BYTES - 1, "below");
+        assert_eq!(
+            read(&mut watch, Some(&below)).map(|t| t.len()),
+            Some(below.len())
+        );
+        let at = sized(MAX_LINK_TEXT_BYTES, "at");
+        assert_eq!(read(&mut watch, Some(&at)).map(|t| t.len()), Some(at.len()));
+        let above = sized(MAX_LINK_TEXT_BYTES + 1, "above");
+        assert_eq!(
+            read(&mut watch, Some(&above)),
+            None,
+            "too large: never forwarded"
+        );
+        // It counted as no text: a link copied after it is new again.
+        let next = "https://files.example.test/next.bin";
+        assert_eq!(read(&mut watch, Some(next)).as_deref(), Some(next));
+    }
+
+    #[test]
+    fn copy_url_refuses_what_the_watcher_would_not_read() {
+        assert!(check_copy_size(&sized(MAX_LINK_TEXT_BYTES - 1, "a")).is_ok());
+        assert!(check_copy_size(&sized(MAX_LINK_TEXT_BYTES, "a")).is_ok());
+        assert!(check_copy_size(&sized(MAX_LINK_TEXT_BYTES + 1, "a")).is_err());
     }
 }
