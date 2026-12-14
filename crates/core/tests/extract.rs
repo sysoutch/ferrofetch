@@ -1866,6 +1866,53 @@ mod engine {
         }
     }
 
+    /// The package being unpacked disappears into another package in the same folder
+    /// (merged, or all its links moved) while its archive is unpacking: no file moves, so
+    /// nothing gives way; the archive is recorded where its link is when it finishes, and
+    /// that package's own announcement does not unpack it again. With `delete_archives`
+    /// on, a second unpack would find the volumes gone and fail.
+    #[tokio::test]
+    async fn an_archive_finishing_after_its_package_was_merged_away_is_recorded_once() {
+        for how in ["merge", "move"] {
+            let mut h = harness().await;
+            h.settings(|s| s.extraction.delete_archives = true).await;
+            let hold = fault::hold_after_first_block(&h.target("c.zip"));
+            // Added first: a merge goes into it.
+            let a_urls = vec![h.serve("a.zip", zip_bytes(&small(), None))];
+            let (a, _) = h.add("keeper", &a_urls, None, None).await;
+            let b_urls = vec![h.serve("c.zip", zip_bytes(&big(), None))];
+            let (b, bl) = h.add("merged away", &b_urls, None, None).await;
+            h.engine.start().await;
+            reached(&hold).await;
+            match how {
+                "merge" => h.engine.merge_packages(pkgs(&[&a, &b]), "keeper".into()).await,
+                _ => {
+                    let to = MoveTarget::IntoPackage { package: a.id, index: 0 };
+                    h.engine.move_items(links(&bl.iter().collect::<Vec<_>>()), to).await
+                }
+            }
+            assert!(h.engine.snapshot().await.packages.iter().all(|p| p.id != b.id), "{how}");
+            drop(hold);
+            let snap = h.until("c.zip recorded and keeper ended", |s| {
+                package(s, &a).extracted.contains(&"c.zip".to_string()) && ended(s, &a)
+                    && s.packages.iter().all(|p| !matches!(p.extract_state, ExtractState::Extracting { .. }))
+            })
+            .await;
+            assert_eq!(state(&snap, &a), ExtractState::Done, "{how}");
+            let mut names = package(&snap, &a).extracted.clone();
+            names.sort();
+            assert_eq!(names, ["a.zip", "c.zip"], "{how}");
+            assert_eq!(std::fs::read(h.target("huge.bin")).unwrap(), data(EXTRACT_BLOCK * 4, 6), "{how}");
+            assert!(!h.target("c.zip").exists(), "{how}: deleted after the one successful unpack");
+            h.engine.shutdown().await;
+            let engine = Engine::open(config(&h.data.path().join("engine"), &h.downloads)).await.unwrap();
+            let mut names = package(&engine.snapshot().await, &a).extracted.clone();
+            names.sort();
+            assert_eq!(names, ["a.zip", "c.zip"], "{how}: after a reopen");
+            engine.shutdown().await;
+        }
+    }
+
     #[tokio::test]
     async fn packages_are_unpacked_one_at_a_time() {
         let mut h = harness().await;

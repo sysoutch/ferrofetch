@@ -442,6 +442,15 @@ impl Actor {
             return self.schedule();
         }
         if self.model.package(package).is_none() {
+            // Merged away or emptied while the archive was unpacking: what was unpacked is
+            // still recorded, in the package that holds the first volume's link now, whose
+            // own announcement then skips it. The rest of this job ends with its package.
+            if report.result.is_ok() {
+                self.record_current(&mut job);
+                for text in report.delete_failures {
+                    self.emit(EngineEvent::Notice(Notice::Warning { text }));
+                }
+            }
             return self.schedule();
         }
         let Some(plan) = job.plan.as_mut() else { return self.schedule() };
