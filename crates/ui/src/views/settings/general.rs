@@ -15,8 +15,8 @@ use crate::backend;
 use crate::components::form::choices::{file_exists_options, on_finish_options};
 use crate::components::form::field::{InputSize, Row, Select, Toggle, TypedField, TypedInput};
 use crate::components::form::{
-    editable, flag_setter, key_flag, key_text, number_commit, save_key, text_commit, Commit,
-    FieldError,
+    amount_error, editable, flag_setter, key_flag, key_text, number_commit, save_key, text_commit,
+    Commit, FieldError,
 };
 use crate::i18n::{self, t, Key};
 use crate::state::{notices, stores, SettingsPage};
@@ -144,7 +144,8 @@ fn SpeedLimit() -> impl IntoView {
         if text.trim().is_empty() {
             return save_key(SPEED_KEY, Value::Null);
         }
-        let bytes = parse_amount(text, unit.get_untracked()).ok_or(FieldError::NotAnAmount)?;
+        let bytes =
+            parse_amount(text, unit.get_untracked(), i18n::language()).map_err(amount_error)?;
         match check_setting(SPEED_KEY, &Value::from(bytes)) {
             Err(SettingProblem::Below(min)) => Err(FieldError::SpeedBelow(speed_words(min))),
             Err(SettingProblem::Above(max)) => Err(FieldError::SpeedAbove(speed_words(max))),

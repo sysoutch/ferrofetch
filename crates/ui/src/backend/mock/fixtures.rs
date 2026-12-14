@@ -170,6 +170,7 @@ impl Builder {
             checks: Vec::new(),
             auto_start: Vec::new(),
             proxy_passwords: HashSet::new(),
+            fail_next_secret: false,
         }
     }
 }

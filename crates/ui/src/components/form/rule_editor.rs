@@ -93,6 +93,7 @@ fn problem_label(field: DraftField, problem: DraftProblem) -> Key {
         (_, DraftProblem::NeedsText) => Key::RuleNeedsText,
         (_, DraftProblem::BadPattern) => Key::RulePatternInvalid,
         (_, DraftProblem::NotANumber) => Key::ProblemNotNumber,
+        (_, DraftProblem::DecimalSeparator) => Key::ProblemDecimalSeparator,
         (_, DraftProblem::MinAboveMax) => Key::RuleMinAboveMax,
     }
 }

@@ -10,6 +10,8 @@
 //!   event), `__ferrofetchMock.forgetPrompts()` withdraws every question without
 //!   `PromptClosed`; `__ferrofetchMock.resync()` then plays the shell's resync;
 //! - `__ferrofetchMock.failNextSnapshot()` makes the next `snapshot` fail once;
+//! - `__ferrofetchMock.failNextSecret()` makes the next login or proxy password change
+//!   fail once, as a credential store that refuses it;
 //! - `__ferrofetchMock.dump()` returns the mock's lists (both orders, each package's
 //!   name, priority, folder and links, each link's state, flags and name) and what was
 //!   last opened, to check from the console that a command changed the model;
@@ -239,6 +241,12 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
             let events = i.model.borrow_mut().big_paste(count);
             i.emit(events);
         }),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "failNextSecret",
+        Closure::new(move |_: JsValue| i.model.borrow_mut().fail_next_secret = true),
     );
     let i = Rc::clone(inner);
     add_trigger(

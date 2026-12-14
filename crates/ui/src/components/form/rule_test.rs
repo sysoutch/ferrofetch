@@ -4,13 +4,13 @@
 //! typed here is saved.
 
 use ferrofetch_shared::packaging::LocalDate;
-use ferrofetch_shared::view::amounts::{parse_amount, ByteUnit};
+use ferrofetch_shared::view::amounts::{parse_amount, AmountProblem, ByteUnit};
 use ferrofetch_shared::view::rule_check::{check_filters, check_packagizer, Sample, SampleProblem};
 use leptos::prelude::*;
 
 use super::rule_editor::RuleKind;
 use crate::components::tree_table::priority_label;
-use crate::i18n::{t, Key};
+use crate::i18n::{self, t, Key};
 use crate::state::stores;
 
 /// JavaScript counts months from zero.
@@ -60,9 +60,12 @@ pub fn RuleTest(kind: RuleKind) -> impl IntoView {
         let size = if sz.trim().is_empty() {
             None
         } else {
-            match parse_amount(&sz, unit.get()) {
-                Some(bytes) => Some(bytes),
-                None => return Some(Err(Key::ProblemNotNumber)),
+            match parse_amount(&sz, unit.get(), i18n::language()) {
+                Ok(bytes) => Some(bytes),
+                Err(AmountProblem::DecimalSeparator) => {
+                    return Some(Err(Key::ProblemDecimalSeparator))
+                }
+                Err(AmountProblem::NotANumber) => return Some(Err(Key::ProblemNotNumber)),
             }
         };
         Some(Ok(Sample {

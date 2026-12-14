@@ -335,7 +335,6 @@ pub enum Key {
     RemoveStoredPassword,
     ProxyPasswordSaved,
     ProxyPasswordRemoved,
-    ProxyAddressChanged,
     RemoveProxy,
     RemoveProxyTitle,
     RemoveProxyText,
@@ -448,6 +447,13 @@ pub enum Key {
     ResetAllTitle,
     ResetAllText,
     SettingsCount,
+    ProblemDecimalSeparator,
+    ProxyNeedsHost,
+    ProxyPasswordNeedsUser,
+    ProxyOldPasswordRemoved,
+    ProxyEnterPasswordAgain,
+    RemoveProxyTextPlain,
+    RemoveProxyTextShared,
 }
 
 thread_local! {

@@ -5,8 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::time::Duration;
 
-use ferrofetch_shared::normalize_settings;
 use ferrofetch_shared::view::sort::{self, Column};
+use ferrofetch_shared::{normalize_settings, proxy_address};
 use ferrofetch_shared::{
     AppInfo, Availability, EngineEvent, ExtractState, LinkId, LinkInfo, LinkPatch, LinkState,
     ListKind, LoginHost, MoveTarget, Notice, PackageId, PackageInfo, PackagePatch, Priority,
@@ -56,6 +56,9 @@ pub struct Model {
     /// Which proxy addresses have a password "stored" (`host:port`). The password itself
     /// goes nowhere: the mock keeps none, as nothing of a secret belongs in the page.
     pub proxy_passwords: HashSet<String>,
+    /// The next write or delete in the "credential store" (a login or proxy password)
+    /// fails, as a locked Windows Credential Manager would. For the debug trigger.
+    pub fail_next_secret: bool,
 }
 
 pub(super) type Outcome = Result<(Value, Vec<EngineEvent>), String>;
@@ -245,6 +248,7 @@ impl Model {
             "set_login" => {
                 // The engine keeps one entry per host, compared without case or blanks.
                 let host = login_host(&arg::<String>(args, "host")?);
+                self.secret_store_answers(&format!("login:{host}"), "login")?;
                 let user: String = arg(args, "user")?;
                 // The password would go to the credential store; the mock keeps none.
                 let _: String = arg(args, "password")?;
@@ -268,6 +272,7 @@ impl Model {
             }
             "remove_login" => {
                 let host = login_host(&arg::<String>(args, "host")?);
+                self.secret_store_answers(&format!("login:{host}"), "login")?;
                 self.settings
                     .login_hosts
                     .retain(|h| login_host(&h.host) != host);
@@ -280,7 +285,11 @@ impl Model {
                 let host: String = arg(args, "host")?;
                 let port: u16 = arg(args, "port")?;
                 let password: Option<String> = arg(args, "password")?;
-                let address = format!("{}:{port}", host.trim());
+                // The engine's address: trimmed host in lower case, and port.
+                let address = proxy_address(&host, port)
+                    .map(|a| a.to_string())
+                    .unwrap_or_default();
+                self.secret_store_answers(&format!("proxy:{address}"), "proxy password")?;
                 if password.is_some() {
                     self.proxy_passwords.insert(address);
                 } else {
@@ -313,6 +322,17 @@ impl Model {
             )),
             other => Err(format!("The mock does not answer `{other}`.")),
         }
+    }
+
+    /// Fails once after `failNextSecret()`, with the engine's wording: the entry is
+    /// named, the password never.
+    fn secret_store_answers(&mut self, entry: &str, what: &str) -> Result<(), String> {
+        if std::mem::take(&mut self.fail_next_secret) {
+            return Err(format!(
+                "The {what} could not be changed: entry \"{entry}\": access denied (mock failure)"
+            ));
+        }
+        Ok(())
     }
 
     pub fn snapshot(&self) -> Snapshot {

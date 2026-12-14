@@ -11,7 +11,7 @@ pub mod rule_test;
 
 use std::sync::Arc;
 
-use ferrofetch_shared::view::amounts::parse_whole;
+use ferrofetch_shared::view::amounts::{parse_whole, AmountProblem};
 use ferrofetch_shared::{check_setting, key_value, set_key, SettingProblem, Settings};
 use leptos::prelude::*;
 use serde_json::Value;
@@ -28,6 +28,8 @@ pub enum FieldError {
     NotANumber,
     /// Not a number (decimals allowed).
     NotAnAmount,
+    /// A number with the wrong decimal mark for the language ("1.5" in German).
+    DecimalSeparator,
     /// A speed below the smallest limit; the text names it with its unit.
     SpeedBelow(String),
     /// A speed above the largest limit.
@@ -41,6 +43,7 @@ impl FieldError {
             FieldError::Problem(problem) => problem_text(problem),
             FieldError::NotANumber => t(Key::ProblemNotWhole).to_string(),
             FieldError::NotAnAmount => t(Key::ProblemNotNumber).to_string(),
+            FieldError::DecimalSeparator => t(Key::ProblemDecimalSeparator).to_string(),
             FieldError::SpeedBelow(amount) => format!("{} {amount}", t(Key::ProblemAtLeast)),
             FieldError::SpeedAbove(amount) => format!("{} {amount}", t(Key::ProblemAtMost)),
         }
@@ -66,6 +69,14 @@ pub fn problem_text(problem: &SettingProblem) -> String {
 /// why not. Shared and thread-safe because the field also calls it while it is taken
 /// down (a page left with an edit still waiting for its pause).
 pub type Commit = Arc<dyn Fn(&str) -> Result<(), FieldError> + Send + Sync>;
+
+/// The field's reason for an amount that was not read.
+pub fn amount_error(problem: AmountProblem) -> FieldError {
+    match problem {
+        AmountProblem::NotANumber => FieldError::NotAnAmount,
+        AmountProblem::DecimalSeparator => FieldError::DecimalSeparator,
+    }
+}
 
 /// Saves `value` under `key` through the settings store, after checking it.
 pub fn save_key(key: &str, value: Value) -> Result<(), FieldError> {

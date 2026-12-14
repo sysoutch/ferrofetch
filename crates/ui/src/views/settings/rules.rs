@@ -220,7 +220,7 @@ pub fn rule_list<R: Rule>() -> impl IntoView {
         editor.set(Some(EditorRequest {
             kind: R::KIND,
             title: Key::NewRule,
-            draft: RuleDraft::new(),
+            draft: RuleDraft::new(i18n::language()),
             on_save: Arc::new(move |draft: RuleDraft| {
                 if let Some(rule) = R::from_draft(&draft) {
                     let mut list = rules.get_untracked();

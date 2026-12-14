@@ -77,7 +77,12 @@ impl DragState {
 /// The grip a row is dragged by. Hidden from assistive technology: the move buttons do
 /// the same from the keyboard.
 #[component]
-pub fn DragHandle(index: usize, drag: DragState) -> impl IntoView {
+pub fn DragHandle(
+    /// The row's place now; it changes when rows move above it.
+    #[prop(into)]
+    index: Signal<usize>,
+    drag: DragState,
+) -> impl IntoView {
     let editable = editable();
     let finish = move || {
         if let (Some(from), Some((over, after))) =
@@ -101,10 +106,19 @@ pub fn DragHandle(index: usize, drag: DragState) -> impl IntoView {
                     return;
                 }
                 event.prevent_default();
+                // A field still being typed in commits before its row moves: leaving it
+                // does that, as a click on a move button would.
+                let focused = web_sys::window()
+                    .and_then(|w| w.document())
+                    .and_then(|d| d.active_element())
+                    .and_then(|e| e.dyn_into::<web_sys::HtmlElement>().ok());
+                if let Some(field) = focused {
+                    let _ = field.blur();
+                }
                 if let Some(target) = event.target().and_then(|t| t.dyn_into::<web_sys::Element>().ok()) {
                     let _ = target.set_pointer_capture(event.pointer_id());
                 }
-                drag.from.set(Some(index));
+                drag.from.set(Some(index.get_untracked()));
                 drag.over.set(None);
             }
             on:pointermove=move |event: web_sys::PointerEvent| {
@@ -132,7 +146,9 @@ pub fn DragHandle(index: usize, drag: DragState) -> impl IntoView {
 /// Move up and Move down for the row at `index` of a list of `len` rows.
 #[component]
 pub fn MoveButtons(
-    index: usize,
+    /// The row's place now.
+    #[prop(into)]
+    index: Signal<usize>,
     #[prop(into)] len: Signal<usize>,
     on_move: Callback<(usize, usize)>,
 ) -> impl IntoView {
@@ -143,8 +159,13 @@ pub fn MoveButtons(
             class="icon-button"
             aria-label=move || t(Key::MenuMoveUp)
             title=move || t(Key::MenuMoveUp)
-            disabled=move || !editable.get() || index == 0
-            on:click=move |_| on_move.run((index, index - 1))
+            disabled=move || !editable.get() || index.get() == 0
+            on:click=move |_| {
+                let at = index.get_untracked();
+                if at > 0 {
+                    on_move.run((at, at - 1));
+                }
+            }
         >
             <Icon name=IconName::ArrowUp/>
         </button>
@@ -153,8 +174,11 @@ pub fn MoveButtons(
             class="icon-button"
             aria-label=move || t(Key::MenuMoveDown)
             title=move || t(Key::MenuMoveDown)
-            disabled=move || { !editable.get() || index + 1 >= len.get() }
-            on:click=move |_| on_move.run((index, index + 1))
+            disabled=move || { !editable.get() || index.get() + 1 >= len.get() }
+            on:click=move |_| {
+                let at = index.get_untracked();
+                on_move.run((at, at + 1));
+            }
         >
             <Icon name=IconName::ArrowDown/>
         </button>
