@@ -1,9 +1,12 @@
-//! Engine events on their way to the window.
+//! Engine events on their way to the window, and to the shell's own reactions (tray,
+//! notifications, when finished): one subscription serves both.
 
 use ferrofetch_core::Engine;
 use ferrofetch_shared::{EngineEvent, EVENT_ENGINE, EVENT_RESYNC};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::broadcast::{error::RecvError, Receiver};
+
+use crate::reactions;
 
 /// What one receive result means for the window. Used once, right where it is made, so
 /// the size of the event variant costs nothing.
@@ -27,15 +30,24 @@ pub fn step(received: Result<EngineEvent, RecvError>) -> Step {
 
 /// Starts the one task that forwards the engine's events to the window. Subscribing
 /// happens here, before any command can run, so the window's first snapshot is never
-/// missing an event that came after it.
+/// missing an event that came after it. The shell's own copy starts from a snapshot
+/// taken after subscribing, for the same reason.
 pub fn start_forwarding(app: &AppHandle, engine: &Engine) {
     let app = app.clone();
+    let engine = engine.clone();
     let mut events: Receiver<EngineEvent> = engine.subscribe();
     tauri::async_runtime::spawn(async move {
+        reactions::load(&app, &engine).await;
         loop {
             let delivered = match step(events.recv().await) {
-                Step::Send(event) => app.emit(EVENT_ENGINE, event),
-                Step::Resync => app.emit(EVENT_RESYNC, ()),
+                Step::Send(event) => {
+                    reactions::on_event(&app, &event);
+                    app.emit(EVENT_ENGINE, event)
+                }
+                Step::Resync => {
+                    reactions::load(&app, &engine).await;
+                    app.emit(EVENT_RESYNC, ())
+                }
                 Step::Stop => break,
             };
             if let Err(e) = delivered {

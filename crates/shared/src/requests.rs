@@ -101,6 +101,13 @@ pub const EVENT_ENGINE: &str = "engine";
 /// reload the snapshot, because its copy may be out of date.
 pub const EVENT_RESYNC: &str = "engine-resync";
 
+/// Event the shell emits with a `Countdown` while a when-finished Sleep or Shutdown waits
+/// to be cancelled, and once more (`Countdown::NONE`) when the wait is over.
+pub const EVENT_COUNTDOWN: &str = "countdown";
+
+/// How long the user has to cancel a when-finished Sleep or Shutdown, in seconds.
+pub const ON_FINISH_COUNTDOWN_SECS: u32 = 60;
+
 /// The error `update_settings` answers with when the settings it was given are based on
 /// an older `Settings::revision` than the engine's: nothing was changed, and the caller
 /// should apply its edits again to the newest settings. Compared by equality.
@@ -122,7 +129,9 @@ pub const COMMAND_NAMES: &[&str] = &[
     "add_links",
     "answer_prompt",
     "app_info",
+    "cancel_on_finish",
     "confirm",
+    "copy_text",
     "download_anyway",
     "extract_now",
     "force_start",

@@ -8,6 +8,7 @@
 //! Ctrl+click opens nothing (wry then marks every new-window request as handled).
 
 use tauri::plugin::{Builder, TauriPlugin};
+use tauri::webview::DownloadEvent;
 use tauri::{Runtime, Url};
 
 /// The host the app's own pages are served from on Windows (and Android): Tauri's
@@ -34,6 +35,14 @@ fn is_app_page(url: &Url) -> bool {
         APP_SCHEME => url.host_str() == Some(APP_SCHEME_HOST),
         _ => false,
     }
+}
+
+/// Whether the web view may save a file it was sent (a link with `download`, a page
+/// answering with an attachment, a `data:` or `blob:` URL). Never: files are fetched
+/// by the engine, from links the user added, into the folders the user chose.
+pub fn allow_download(event: &DownloadEvent<'_>) -> bool {
+    // Only `Requested` asks; the answer to `Finished` (never reached) is ignored.
+    !matches!(event, DownloadEvent::Requested { .. })
 }
 
 /// The plugin that asks `allowed` before every navigation of every web view.
@@ -75,6 +84,23 @@ mod tests {
         // Another port or scheme is another origin.
         assert!(!allowed("http://localhost:1421/", Some(&dev())));
         assert!(!allowed("https://localhost:1420/", Some(&dev())));
+    }
+
+    #[test]
+    fn the_web_view_starts_no_download() {
+        let url = Url::parse("http://tauri.localhost/evil.exe").unwrap();
+        let mut destination = std::path::PathBuf::from("C:\\Users\\Public\\Downloads\\evil.exe");
+        let requested = DownloadEvent::Requested {
+            url: url.clone(),
+            destination: &mut destination,
+        };
+        assert!(!allow_download(&requested));
+        let data = Url::parse("data:application/octet-stream;base64,AAAA").unwrap();
+        let mut destination = std::path::PathBuf::new();
+        assert!(!allow_download(&DownloadEvent::Requested {
+            url: data,
+            destination: &mut destination
+        }));
     }
 
     #[test]

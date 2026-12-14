@@ -3,6 +3,7 @@
 
 mod control;
 mod lists;
+mod on_finish;
 mod prompts;
 mod settings;
 mod system;
@@ -51,7 +52,9 @@ command_table! {
     settings::remove_login,
     settings::set_proxy_password,
     prompts::answer_prompt,
+    on_finish::cancel_on_finish,
     system::app_info,
+    system::copy_text,
     system::open_folder,
     system::open_file,
     system::pick_folder,
@@ -70,7 +73,14 @@ mod tests {
     const NOT_COMMANDS: &[&str] = &["open", "subscribe", "shutdown", "abort_for_tests"];
 
     /// What the shell offers beyond the engine.
-    const SHELL_COMMANDS: &[&str] = &["app_info", "open_file", "open_folder", "pick_folder"];
+    const SHELL_COMMANDS: &[&str] = &[
+        "app_info",
+        "cancel_on_finish",
+        "copy_text",
+        "open_file",
+        "open_folder",
+        "pick_folder",
+    ];
 
     fn engine_methods() -> Vec<String> {
         ENGINE_SOURCE

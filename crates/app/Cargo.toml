@@ -17,8 +17,10 @@ path = "src/main.rs"
 ferrofetch-core = { version = "0.1.0", path = "../core" }
 ferrofetch-shared = { version = "0.1.0", path = "../shared" }
 serde = { version = "1.0.230", features = ["derive"] }
-tauri = { version = "2.13.1", features = [] }
+tauri = { version = "2.13.1", features = ["tray-icon"] }
+tauri-plugin-clipboard-manager = "2.5.0"
 tauri-plugin-dialog = "2.9.0"
+tauri-plugin-notification = "2.8.1"
 tauri-plugin-opener = "2.7.3"
 tauri-plugin-single-instance = "2.5.5"
 tokio = { version = "1.54.2", features = ["rt", "sync", "fs", "io-util", "macros", "time"] }

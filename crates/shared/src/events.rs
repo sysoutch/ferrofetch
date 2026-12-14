@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{LinkId, PackageId};
 use crate::link::LinkInfo;
 use crate::package::{ListKind, PackageInfo};
-use crate::settings::Settings;
+use crate::settings::{OnFinish, Settings};
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
@@ -63,6 +63,28 @@ pub enum Notice {
     Warning { text: String },
 }
 
+/// What the shell sends with `EVENT_COUNTDOWN`, once a second while the when-finished
+/// action (`Sleep` or `Shutdown`) waits for the user to cancel it. `action: Nothing` means
+/// there is no countdown (any more): it was cancelled, or its action is under way.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Countdown {
+    pub action: OnFinish,
+    pub seconds_left: u32,
+}
+
+impl Countdown {
+    /// The message that closes the dialog.
+    pub const NONE: Countdown = Countdown {
+        action: OnFinish::Nothing,
+        seconds_left: 0,
+    };
+
+    /// Whether a dialog should be showing for this message.
+    pub fn is_running(&self) -> bool {
+        self.action != OnFinish::Nothing
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum EngineEvent {
@@ -100,4 +122,25 @@ pub struct Snapshot {
     /// their `Prompt` event, and drops any it holds that are no longer open.
     #[serde(default)]
     pub prompts: Vec<UserPrompt>,
+}
+
+#[cfg(test)]
+mod countdown_tests {
+    use super::*;
+
+    #[test]
+    fn a_countdown_travels_as_action_and_seconds_and_nothing_closes_it() {
+        let running = Countdown {
+            action: OnFinish::Sleep,
+            seconds_left: 60,
+        };
+        let json = serde_json::to_value(running).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({ "action": { "type": "sleep" }, "seconds_left": 60 })
+        );
+        assert_eq!(serde_json::from_value::<Countdown>(json).unwrap(), running);
+        assert!(running.is_running());
+        assert!(!Countdown::NONE.is_running());
+    }
 }

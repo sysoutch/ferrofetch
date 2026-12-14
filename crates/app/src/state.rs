@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use ferrofetch_core::Engine;
+use ferrofetch_shared::Settings;
 use tokio::sync::watch;
 
 /// Shown when a command arrives after opening the engine failed (the shell is about to
@@ -27,6 +28,10 @@ pub struct AppState {
     closing: AtomicBool,
     /// Set once the engine is shut down (or never opened): the next exit request may pass.
     exit_allowed: AtomicBool,
+    /// The engine's settings as last announced, for what the shell decides by itself
+    /// (close to tray, clipboard, notifications, the tray menu, when finished). The
+    /// defaults until the engine has said otherwise.
+    settings: watch::Sender<Settings>,
 }
 
 impl AppState {
@@ -36,7 +41,25 @@ impl AppState {
             data_dir: OnceLock::new(),
             closing: AtomicBool::new(false),
             exit_allowed: AtomicBool::new(false),
+            settings: watch::channel(Settings::default()).0,
         }
+    }
+
+    /// Takes `settings` unless newer ones are known already: the first snapshot and the
+    /// events may arrive in either order.
+    pub fn observe_settings(&self, settings: &Settings) {
+        self.settings.send_if_modified(|current| {
+            let newer = settings.revision >= current.revision && current != settings;
+            if newer {
+                *current = settings.clone();
+            }
+            newer
+        });
+    }
+
+    /// The settings now.
+    pub fn settings(&self) -> Settings {
+        self.settings.borrow().clone()
     }
 
     pub fn set_data_dir(&self, dir: PathBuf) {
@@ -101,6 +124,27 @@ mod tests {
         let state = AppState::new();
         assert!(state.begin_close());
         assert!(!state.begin_close());
+    }
+
+    #[test]
+    fn older_settings_never_replace_newer_ones() {
+        let state = AppState::new();
+        let mut newer = Settings {
+            revision: 4,
+            ..Settings::default()
+        };
+        newer.tray.close_to_tray = true;
+        state.observe_settings(&newer);
+        let older = Settings {
+            revision: 3,
+            ..Settings::default()
+        };
+        state.observe_settings(&older);
+        assert!(state.settings().tray.close_to_tray);
+        newer.revision = 5;
+        newer.tray.close_to_tray = false;
+        state.observe_settings(&newer);
+        assert!(!state.settings().tray.close_to_tray);
     }
 
     #[tokio::test]

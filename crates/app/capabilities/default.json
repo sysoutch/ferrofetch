@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "The main window may listen to engine events. Every file, folder and program action goes through the shell's own commands, which check their input, so no dialog or opener permission is granted to the page.",
+  "description": "The main window may listen to engine events. Every file, folder and program action goes through the shell's own commands, which check their input, so no dialog or opener permission is granted to the page. The clipboard and notification plugins are used only by the shell itself (clipboard watching, Copy URL through the copy_text command, package notifications), so the page gets none of their permissions either.",
   "windows": ["main"],
   "permissions": ["core:event:default"]
 }

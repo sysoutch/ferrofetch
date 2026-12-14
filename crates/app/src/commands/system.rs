@@ -1,5 +1,5 @@
 //! Commands that touch the machine rather than the engine: open a folder or a finished
-//! file, pick a folder, report version and data folder. The
+//! file, pick a folder, copy a text, report version and data folder. The
 //! web view never gets a file or program permission of its own; every path it names is
 //! checked here first.
 
@@ -49,6 +49,13 @@ pub async fn open_file(state: State<'_, AppState>, link: LinkId) -> Result<(), S
         return Err(format!("The file is no longer there: {}", file.display()));
     }
     launch(file).await
+}
+
+/// Copy URL: the shell puts the text on the clipboard, so the clipboard watcher knows
+/// it is the app's own and does not add the links again.
+#[tauri::command]
+pub fn copy_text(app: AppHandle, text: String) -> Result<(), String> {
+    crate::clipboard::mark_own_copy(&app, text)
 }
 
 /// The system folder picker; `None` when the user cancels.

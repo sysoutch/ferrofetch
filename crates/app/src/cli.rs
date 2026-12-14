@@ -25,7 +25,17 @@ pub fn link_text(args: &[String]) -> Option<String> {
 /// by itself, the user confirms them as with any paste.
 pub async fn add_links_from_args(engine: &Engine, args: &[String]) {
     let Some(text) = link_text(args) else { return };
-    let request = AddLinksRequest {
+    if let Err(e) = engine.add_links(default_request(text)).await {
+        // No window is waiting for this answer; the console is all there is.
+        eprintln!("Links on the command line were not added: {e}");
+    }
+}
+
+/// `text` with the default choices of a plain paste: to the Link Grabber, nothing
+/// starts by itself (the auto-add settings decide the rest, as for any paste). Used for
+/// the command line and the clipboard watcher.
+pub fn default_request(text: String) -> AddLinksRequest {
+    AddLinksRequest {
         text,
         save_to: None,
         package_name: None,
@@ -33,10 +43,6 @@ pub async fn add_links_from_args(engine: &Engine, args: &[String]) {
         priority: Priority::Default,
         auto_extract: None,
         auto_start: false,
-    };
-    if let Err(e) = engine.add_links(request).await {
-        // No window is waiting for this answer; the console is all there is.
-        eprintln!("Links on the command line were not added: {e}");
     }
 }
 

@@ -1,17 +1,26 @@
 //! The Ferrofetch desktop shell: opens the engine, maps the window's commands to engine
-//! calls and engine events to window events. No download logic lives here.
+//! calls and engine events to window events, and keeps the app going in the background
+//! (tray, clipboard watching, notifications, the when-finished action). No download
+//! logic lives here.
 
 pub mod cli;
+pub mod clipboard;
 pub mod commands;
 pub mod events;
+pub mod exit;
 pub mod navigation;
+pub mod notify;
+pub mod on_finish;
+pub mod power;
+pub mod reactions;
 pub mod shutdown;
 pub mod state;
+pub mod tray;
+pub mod window;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use ferrofetch_core::plugins::Registry;
 use ferrofetch_core::storage::KeyringSecrets;
@@ -19,14 +28,12 @@ use ferrofetch_core::{Engine, EngineConfig};
 use tauri::{AppHandle, Manager, RunEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
-use crate::shutdown::{run_bounded, SHUTDOWN_TIMEOUT_SECS};
+use crate::clipboard::ClipboardState;
+use crate::on_finish::control::OnFinishControl;
 use crate::state::AppState;
 
 /// Set this to keep the lists and settings somewhere else (tests, a second profile).
 const DATA_DIR_ENV: &str = "FERROFETCH_DATA_DIR";
-
-/// Label of the one window in `tauri.conf.json`.
-const MAIN_WINDOW: &str = "main";
 
 /// Exit code of a start that failed; any non-zero value tells a caller it did not run.
 const EXIT_START_FAILED: i32 = 1;
@@ -45,9 +52,11 @@ pub fn run() {
         // Managed before any plugin can call back, so a second launch finds it even while
         // this one is still starting; its links wait inside `started_engine`.
         .manage(AppState::new())
+        .manage(OnFinishControl::new())
+        .manage(ClipboardState::default())
         // Must be the first plugin: a second launch has to be caught before anything else starts.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            show_main_window(app);
+            window::show(app);
             let app = app.clone();
             tauri::async_runtime::spawn(async move {
                 let Some(state) = app.try_state::<AppState>() else {
@@ -60,11 +69,17 @@ pub fn run() {
             });
         }))
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
+        .plugin(tauri_plugin_notification::init())
         // The window never leaves the app's own pages (a dropped link, a script).
         .plugin(navigation::guard(dev_url))
+        .on_window_event(window::on_event)
         .setup(|app| {
             let data_dir = data_dir(std::env::var_os(DATA_DIR_ENV), app.path().app_data_dir())?;
             app.state::<AppState>().set_data_dir(data_dir.clone());
+            window::create(app.handle())?;
+            tray::create(app.handle())?;
+            clipboard::start_polling(app.handle());
             let config = EngineConfig {
                 data_dir,
                 default_download_dir: default_download_dir(app.handle()),
@@ -131,9 +146,7 @@ async fn start_engine(app: AppHandle, config: EngineConfig, args: Vec<String>) {
 /// Opening the engine failed (unreadable settings, a database from a newer version, ...):
 /// say why and leave. Starting with an empty engine would hide the user's lists.
 fn fail_start(app: &AppHandle, message: String) {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-        let _ = window.hide();
-    }
+    window::hide(app);
     let leaving = app.clone();
     app.dialog()
         .message(message)
@@ -145,15 +158,7 @@ fn fail_start(app: &AppHandle, message: String) {
         });
 }
 
-fn show_main_window(app: &AppHandle) {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW) {
-        // Each step may fail on a window that is going away; none matters then.
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-    }
-}
-
+/// The last window closed (close to tray off): the usual bounded shutdown, then exit.
 fn on_run_event(app: &AppHandle, event: RunEvent) {
     let RunEvent::ExitRequested { api, .. } = event else {
         return;
@@ -166,30 +171,7 @@ fn on_run_event(app: &AppHandle, event: RunEvent) {
         return;
     }
     api.prevent_exit();
-    // A second close while the first shutdown is running changes nothing.
-    if !state.begin_close() {
-        return;
-    }
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<AppState>();
-        // A close during startup waits for the engine to open, then shuts it down; if
-        // opening failed, the error dialog is already on its way to exiting.
-        if let Some(engine) = state.started_engine().await {
-            // Whatever happens to the shutdown, the process ends: the window is already
-            // gone, so a stuck exit would leave an invisible process.
-            let outcome = run_bounded(
-                async move { engine.shutdown().await },
-                Duration::from_secs(SHUTDOWN_TIMEOUT_SECS),
-            )
-            .await;
-            if let Some(line) = outcome.message() {
-                eprintln!("{line}");
-            }
-            state.allow_exit();
-            app.exit(outcome.exit_code());
-        }
-    });
+    exit::quit(app);
 }
 
 #[cfg(test)]
