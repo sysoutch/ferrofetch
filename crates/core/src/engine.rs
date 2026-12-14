@@ -15,6 +15,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use crate::constants::SKIPPED_IDS_SHOWN;
 use crate::error::EngineError;
 use crate::events::EventBus;
+use crate::plugins::Registry;
 use crate::queue::{Actor, ActorParts, Clients, Command, Model, Msg, Persist, Reply};
 use crate::storage::{load_settings, save_settings, RowKind, SecretStore, SkippedRow, Store};
 use crate::throttle::Limiter;
@@ -30,6 +31,8 @@ pub struct EngineConfig {
     /// `Some(ms)`: the first retry wait is `ms` milliseconds instead of the real
     /// seconds (later waits double as usual), so tests finish quickly.
     pub retry_scale_ms: Option<u64>,
+    /// The host plugins links are resolved with; `Registry::with_builtin()` normally.
+    pub registry: Arc<Registry>,
 }
 
 #[derive(Clone)]
@@ -94,6 +97,7 @@ impl Engine {
             data_dir: cfg.data_dir,
             secrets: cfg.secrets,
             retry_base_ms: cfg.retry_scale_ms,
+            registry: cfg.registry,
             limiter: Limiter::unlimited(),
             clients: Arc::new(clients),
             bus: bus.clone(),

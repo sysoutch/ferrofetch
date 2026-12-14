@@ -110,5 +110,12 @@ pub const DEFAULT_PACKAGE_NAME: &str = "Downloads";
 /// Reason shown on a link skipped because its file is already there.
 pub const SKIPPED_EXISTS_REASON: &str = "The file already exists";
 
+/// Shortest wait a host plugin's "wait" is honoured with, so a plugin answering "wait 0"
+/// again and again cannot make the engine ask it in a tight loop.
+pub const MIN_HOST_WAIT_SECS: u32 = 1;
+
+/// Longest wait a host plugin's "wait" is honoured with (a day); longer is a mistake.
+pub const MAX_HOST_WAIT_SECS: u32 = 24 * 60 * 60;
+
 /// Ids of unreadable list rows named in the startup warning; the rest are only counted.
 pub const SKIPPED_IDS_SHOWN: usize = 5;

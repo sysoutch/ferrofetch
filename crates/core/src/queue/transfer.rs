@@ -1,6 +1,7 @@
-//! One run of one link: settle what to do about an existing file, turn the link into a
-//! `DownloadRequest`, download, and report how it ended. A retryable failure ends the run
-//! with the wait instead of waiting here, so a waiting link holds no download slot.
+//! One run of one link: settle what to do about an existing file, ask the link's host
+//! plugin what to download, download, and report how it ended. A retryable failure, a
+//! host's "wait" and a host's question end the run with that instead of waiting here, so
+//! a waiting or asking link holds no download slot.
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -16,8 +17,9 @@ use url::Url;
 
 use super::progress::LinkProgress;
 use super::{Clients, Internal, Msg};
-use crate::constants::SKIPPED_EXISTS_REASON;
+use crate::constants::{MAX_HOST_WAIT_SECS, MIN_HOST_WAIT_SECS, SKIPPED_EXISTS_REASON};
 use crate::error::TransferError;
+use crate::plugins::{DownloadTarget, PluginContext, PluginError, Registry, Resolved};
 use crate::storage::{lookup_login, SecretStore};
 use crate::throttle::Limiter;
 use crate::transfer::{is_retryable, next_free_name, run_download, DownloadRequest, RetryPolicy};
@@ -64,8 +66,11 @@ pub(crate) enum Outcome {
     Skipped(String),
     /// The file exists and the policy is to ask.
     AskExists(PathBuf),
-    /// Failed for a reason that may pass: run again as `attempt` after `wait`.
+    /// Failed for a reason that may pass, or the host asked to wait: run again as
+    /// `attempt` after `wait`.
     RetryAfter { wait: Duration, attempt: u32 },
+    /// The host plugin needs an answer from the user before it can go on.
+    AskHost(String),
 }
 
 pub(crate) struct Job {
@@ -80,6 +85,9 @@ pub(crate) struct Job {
     pub settings: Arc<Settings>,
     pub secrets: Arc<dyn SecretStore>,
     pub clients: Arc<Clients>,
+    pub registry: Arc<Registry>,
+    /// The user's answer to this link's last host question, for the plugin.
+    pub answer: Option<String>,
     pub limiter: Arc<Limiter>,
     pub cancel: CancellationToken,
     pub progress: Arc<LinkProgress>,
@@ -115,16 +123,16 @@ async fn attempt(job: &Job) -> Outcome {
     if job.cancel.is_cancelled() {
         return Outcome::Cancelled;
     }
-    let request = match build_request(job, target).await {
-        Ok(r) => r,
-        Err(e) => return Outcome::Failed(e),
-    };
-    job.progress.new_attempt();
     // Probing a proxy can take up to the connect timeout; a stop must not wait for it.
     let client = tokio::select! {
         client = job.clients.pick() => client,
         _ = job.cancel.cancelled() => return Outcome::Cancelled,
     };
+    let request = match build_request(job, target, &client).await {
+        Ok(r) => r,
+        Err(outcome) => return outcome,
+    };
+    job.progress.new_attempt();
     let result = run_download(
         &client,
         request,
@@ -135,11 +143,29 @@ async fn attempt(job: &Job) -> Outcome {
     .await;
     match result {
         Ok(_) => Outcome::Finished,
-        Err(TransferError::Cancelled) => Outcome::Cancelled,
-        Err(e) if is_retryable(&e) && job.attempt < job.policy.max_retries => {
+        Err(e) => failure(job, e),
+    }
+}
+
+/// How a failed run ends: retried after a wait while the error may pass and retries are
+/// left, failed otherwise.
+fn failure(job: &Job, e: TransferError) -> Outcome {
+    match e {
+        TransferError::Cancelled => Outcome::Cancelled,
+        e if is_retryable(&e) && job.attempt < job.policy.max_retries => {
             Outcome::RetryAfter { wait: job.policy.wait(job.attempt), attempt: job.attempt + 1 }
         }
-        Err(e) => Outcome::Failed(e),
+        e => Outcome::Failed(e),
+    }
+}
+
+/// A plugin's error as the transfer error of the same kind, so it is retried (or not)
+/// and shown like one.
+fn from_plugin(e: PluginError) -> TransferError {
+    match e {
+        PluginError::Network(text) => TransferError::Network(text),
+        PluginError::Http(code) => TransferError::Http(code),
+        PluginError::Failed(text) => TransferError::Host(text),
     }
 }
 
@@ -171,19 +197,76 @@ async fn settle_existing(job: &Job) -> Result<PathBuf, Outcome> {
     }
 }
 
-/// The one place a link becomes a `DownloadRequest`. Task 8 resolves the link through
-/// its host plugin here (which may also answer "wait" or "ask the user").
-async fn build_request(job: &Job, target: PathBuf) -> Result<DownloadRequest, TransferError> {
+/// The one place a link becomes a `DownloadRequest`: its host plugin resolves it, which
+/// may also answer "wait" or "ask the user" (returned as the run's outcome).
+async fn build_request(
+    job: &Job,
+    target: PathBuf,
+    client: &reqwest::Client,
+) -> Result<DownloadRequest, Outcome> {
     let url = Url::parse(&job.url)
-        .map_err(|e| TransferError::Unsupported(format!("not a valid link ({e})")))?;
+        .map_err(|e| Outcome::Failed(TransferError::Unsupported(format!("not a valid link ({e})"))))?;
+    let Some(plugin) = job.registry.find(&url) else {
+        let reason = format!("This type of link is not supported ({}://)", url.scheme());
+        return Err(Outcome::Failed(TransferError::Host(reason)));
+    };
     let host = url.host_str().unwrap_or_default().to_string();
-    let (settings, secrets) = (job.settings.clone(), job.secrets.clone());
-    // The credential store may block.
-    let basic_auth = blocking(move || lookup_login(&settings, secrets.as_ref(), &host))
-        .await
-        .map_err(|_| TransferError::Internal("the login lookup stopped unexpectedly".into()))?;
-    let max_chunks = job.settings.general.max_chunks.clamp(1, u32::from(u8::MAX)) as u8;
-    Ok(DownloadRequest { url, headers: Vec::new(), target, max_chunks, basic_auth, expected: None })
+    let basic_auth = login_for(job, &host).await?;
+    let cx = PluginContext { client: client.clone(), basic_auth: basic_auth.clone() };
+    let resolved = tokio::select! {
+        resolved = plugin.resolve(&cx, &url, job.answer.clone()) => resolved,
+        _ = job.cancel.cancelled() => return Err(Outcome::Cancelled),
+    };
+    let ready = match resolved {
+        Ok(Resolved::Ready(ready)) => ready,
+        Ok(Resolved::Wait { seconds }) => {
+            let seconds = seconds.clamp(MIN_HOST_WAIT_SECS, MAX_HOST_WAIT_SECS);
+            // Not a failure: the attempt count stays, so later retry waits do not grow.
+            let wait = Duration::from_secs(u64::from(seconds));
+            return Err(Outcome::RetryAfter { wait, attempt: job.attempt });
+        }
+        Ok(Resolved::Ask { text }) => return Err(Outcome::AskHost(text)),
+        Err(e) => return Err(failure(job, from_plugin(e))),
+    };
+    if !matches!(ready.url.scheme(), "http" | "https") {
+        let reason = format!("the host gave a {}:// link, which cannot be downloaded", ready.url.scheme());
+        return Err(Outcome::Failed(TransferError::Unsupported(reason)));
+    }
+    let rules = plugin.rules(&host);
+    let mut max_chunks = job.settings.general.max_chunks.clamp(1, u32::from(u8::MAX)) as u8;
+    if let Some(cap) = rules.max_chunks {
+        max_chunks = max_chunks.min(cap.max(1));
+    }
+    if rules.resumable == Some(false) {
+        max_chunks = 1;
+    }
+    // A login is only ever sent to the host it was saved for.
+    let target_host = ready.url.host_str().unwrap_or_default().to_string();
+    let basic_auth = if target_host.eq_ignore_ascii_case(&host) {
+        basic_auth
+    } else {
+        login_for(job, &target_host).await?
+    };
+    let DownloadTarget { url, mut headers, cookies } = ready;
+    headers.extend(cookie_header(&cookies));
+    Ok(DownloadRequest { url, headers, target, max_chunks, basic_auth, expected: None })
+}
+
+/// The stored login for `host`. The credential store may block, so it is read off the runtime.
+async fn login_for(job: &Job, host: &str) -> Result<Option<(String, String)>, Outcome> {
+    let (settings, secrets, host) = (job.settings.clone(), job.secrets.clone(), host.to_string());
+    blocking(move || lookup_login(&settings, secrets.as_ref(), &host)).await.map_err(|_| {
+        Outcome::Failed(TransferError::Internal("the login lookup stopped unexpectedly".into()))
+    })
+}
+
+/// All cookies as the one `Cookie` header a browser would send; none for no cookies.
+fn cookie_header(cookies: &[(String, String)]) -> Option<(String, String)> {
+    if cookies.is_empty() {
+        return None;
+    }
+    let value: Vec<String> = cookies.iter().map(|(name, value)| format!("{name}={value}")).collect();
+    Some(("Cookie".to_string(), value.join("; ")))
 }
 
 async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, Outcome> {
@@ -194,4 +277,25 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 
 fn describe(path: &Path, e: std::io::Error) -> String {
     format!("cannot replace {}: {e}", path.display())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookies_become_one_header() {
+        assert_eq!(cookie_header(&[]), None);
+        let cookies = [("a".to_string(), "1".to_string()), ("b".to_string(), "x y".to_string())];
+        assert_eq!(cookie_header(&cookies), Some(("Cookie".into(), "a=1; b=x y".into())));
+    }
+
+    #[test]
+    fn plugin_errors_keep_their_kind() {
+        assert_eq!(from_plugin(PluginError::Http(503)), TransferError::Http(503));
+        assert!(is_retryable(&from_plugin(PluginError::Network("x".into()))));
+        let failed = from_plugin(PluginError::Failed("Gone for good".into()));
+        assert!(!is_retryable(&failed));
+        assert_eq!(failed.to_string(), "Gone for good");
+    }
 }

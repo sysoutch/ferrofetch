@@ -378,6 +378,8 @@ struct Scripted {
     running: Mutex<HashMap<String, usize>>,
     peak: Mutex<HashMap<String, usize>>,
     peak_total: Mutex<(usize, usize)>,
+    /// Host of every check, in the order they started.
+    starts: Mutex<Vec<String>>,
 }
 
 impl Scripted {
@@ -387,6 +389,7 @@ impl Scripted {
             running: Mutex::default(),
             peak: Mutex::default(),
             peak_total: Mutex::default(),
+            starts: Mutex::default(),
         }
     }
     fn peak(&self, host: &str) -> usize {
@@ -395,10 +398,13 @@ impl Scripted {
     fn peak_total(&self) -> usize {
         self.peak_total.lock().unwrap().1
     }
+    fn starts(&self) -> Vec<String> {
+        self.starts.lock().unwrap().clone()
+    }
 }
 
 /// How long each scripted check holds its slot.
-const HOLD: Duration = Duration::from_millis(60);
+const HOLD: Duration = Duration::from_millis(100);
 
 #[async_trait]
 impl HostPlugin for Scripted {
@@ -416,6 +422,7 @@ impl HostPlugin for Scripted {
     }
     async fn check(&self, _cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError> {
         let host = url.host_str().unwrap_or_default().to_string();
+        self.starts.lock().unwrap().push(host.clone());
         {
             let mut running = self.running.lock().unwrap();
             let n = running.entry(host.clone()).or_default();
@@ -487,12 +494,14 @@ async fn checker_respects_total_limit_and_waiting_hosts_hold_no_global_slot() {
     let mut urls: Vec<Url> = (0..5).map(|i| url(&format!("https://busy.example/{i}"))).collect();
     urls.extend(["a", "b", "c"].iter().map(|h| url(&format!("https://{h}.example/x"))));
     let checker = Checker::new(2, 1);
-    let started = std::time::Instant::now();
     check_all(&checker, &registry, &urls).await;
     assert_eq!(plugin.peak_total(), 2);
     assert_eq!(plugin.peak("busy.example"), 1);
-    // busy.example alone needs 5 holds in a row; the others run beside it.
-    assert!(started.elapsed() < HOLD * 7, "{:?}", started.elapsed());
+    // The second total slot goes to the first other host at once, beside the first busy
+    // check. Had the waiting busy checks taken it, a.example would start only after
+    // several busy checks.
+    let starts = plugin.starts();
+    assert_eq!(starts[..2], ["busy.example", "a.example"], "{starts:?}");
 }
 
 #[tokio::test]

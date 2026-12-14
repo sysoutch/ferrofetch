@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-use ferrofetch_shared::{LinkId, LinkState, ListKind, Priority};
+use ferrofetch_shared::{LinkId, LinkInfo, LinkState, ListKind, Priority};
 
 use super::Model;
 
@@ -36,17 +36,21 @@ pub(crate) struct Busy<'a> {
     pub targets: &'a HashSet<PathBuf>,
 }
 
+/// A host's own download limit for a link (from the link's plugin), if it has one.
+pub(crate) type HostCap<'a> = dyn Fn(&LinkInfo) -> Option<usize> + 'a;
+
 /// Among enabled `Queued` links of the Downloads list, highest effective priority first
 /// (`max(link, package)`), ties by list order, while a total slot and a slot for the
-/// link's host are free, and no other transfer writes the same file. A link that cannot
-/// start is passed over, not waited for.
-pub(crate) fn pick(model: &Model, busy: Busy<'_>, limits: Limits) -> Vec<LinkId> {
-    let mut candidates: Vec<(Priority, LinkId, &str)> = model
+/// link's host are free, and no other transfer writes the same file. A host's slots are
+/// the lower of `limits.max_per_host` and its own limit from `host_cap`. A link that
+/// cannot start is passed over, not waited for.
+pub(crate) fn pick(model: &Model, busy: Busy<'_>, limits: Limits, host_cap: &HostCap<'_>) -> Vec<LinkId> {
+    let mut candidates: Vec<(Priority, &LinkInfo)> = model
         .links_in(ListKind::Downloads)
         .filter(|l| l.enabled && l.state == LinkState::Queued && !(busy.blocked)(l.id))
         .map(|l| {
             let package = model.package(l.package_id).map_or(Priority::Default, |p| p.priority);
-            (l.priority.max(package), l.id, l.host.as_str())
+            (l.priority.max(package), l)
         })
         .collect();
     // Stable: equal priorities keep list order.
@@ -56,14 +60,22 @@ pub(crate) fn pick(model: &Model, busy: Busy<'_>, limits: Limits) -> Vec<LinkId>
     let mut per_host: HashMap<&str, usize> =
         busy.per_host.iter().map(|(h, n)| (h.as_str(), *n)).collect();
     let mut targets = busy.targets.clone();
+    // Asked once per host and pass: a plugin decides its rules by host, and asking for
+    // every queued link of a long list would cost a URL parse each.
+    let mut host_limit: HashMap<&str, usize> = HashMap::new();
     let mut picked = Vec::new();
-    for (_, id, host) in candidates {
+    for (_, link) in candidates {
         if total >= limits.max_downloads {
             break;
         }
+        let (id, host) = (link.id, link.host.as_str());
         let Some(target) = model.target_of(id) else { continue };
+        let limit = *host_limit.entry(host).or_insert_with(|| {
+            // Zero from a plugin is read as one, like the settings' limits.
+            host_cap(link).map_or(limits.max_per_host, |cap| cap.max(1).min(limits.max_per_host))
+        });
         let on_host = per_host.entry(host).or_default();
-        if *on_host < limits.max_per_host && !targets.contains(&target) {
+        if *on_host < limit && !targets.contains(&target) {
             *on_host += 1;
             total += 1;
             targets.insert(target);
@@ -122,6 +134,10 @@ mod tests {
         }
     }
 
+    fn no_cap(_: &LinkInfo) -> Option<usize> {
+        None
+    }
+
     fn ids(v: Vec<LinkId>) -> Vec<u64> {
         v.into_iter().map(|l| l.0).collect()
     }
@@ -142,15 +158,15 @@ mod tests {
         let free = |_| false;
         let no_files = HashSet::new();
         let busy = || Busy { total: 0, per_host: &none, blocked: &free, targets: &no_files };
-        assert_eq!(ids(pick(&model, busy(), Limits::new(2, 9))), [3, 4]);
-        assert_eq!(ids(pick(&model, busy(), Limits::new(9, 9))), [3, 4, 1, 2]);
+        assert_eq!(ids(pick(&model, busy(), Limits::new(2, 9), &no_cap)), [3, 4]);
+        assert_eq!(ids(pick(&model, busy(), Limits::new(9, 9), &no_cap)), [3, 4, 1, 2]);
         // Host "a" has one slot: 4 takes it, 1 and 2 are passed over.
-        assert_eq!(ids(pick(&model, busy(), Limits::new(9, 1))), [3, 4]);
+        assert_eq!(ids(pick(&model, busy(), Limits::new(9, 1), &no_cap)), [3, 4]);
         // Slots already in use count, and blocked links are skipped.
         let a_busy = HashMap::from([("a".to_string(), 1)]);
         let blocked = |l: LinkId| l == LinkId(3);
         let busy = Busy { total: 1, per_host: &a_busy, blocked: &blocked, targets: &no_files };
-        assert_eq!(ids(pick(&model, busy, Limits::new(3, 2))), [4]);
+        assert_eq!(ids(pick(&model, busy, Limits::new(3, 2), &no_cap)), [4]);
     }
 
     #[test]
@@ -167,10 +183,35 @@ mod tests {
         let free = |_| false;
         let no_files = HashSet::new();
         let busy = Busy { total: 0, per_host: &none, blocked: &free, targets: &no_files };
-        assert_eq!(ids(pick(&model, busy, Limits::new(9, 9))), [1, 3]);
+        assert_eq!(ids(pick(&model, busy, Limits::new(9, 9), &no_cap)), [1, 3]);
         let in_use = HashSet::from([PathBuf::from("1")]);
         let busy = Busy { total: 1, per_host: &none, blocked: &free, targets: &in_use };
-        assert_eq!(ids(pick(&model, busy, Limits::new(9, 9))), [3]);
+        assert_eq!(ids(pick(&model, busy, Limits::new(9, 9), &no_cap)), [3]);
+    }
+
+    #[test]
+    fn host_cap_is_the_lower_limit() {
+        let model = Model::new(
+            vec![package(1, &[1, 2, 3, 4], Priority::Default)],
+            vec![
+                link(1, 1, "a", Priority::Default),
+                link(2, 1, "a", Priority::Default),
+                link(3, 1, "b", Priority::Default),
+                link(4, 1, "b", Priority::Default),
+            ],
+            (2, 5),
+        );
+        let none = HashMap::new();
+        let free = |_| false;
+        let no_files = HashSet::new();
+        let busy = || Busy { total: 0, per_host: &none, blocked: &free, targets: &no_files };
+        let a_one = |l: &LinkInfo| (l.host == "a").then_some(1);
+        assert_eq!(ids(pick(&model, busy(), Limits::new(9, 2), &a_one)), [1, 3, 4]);
+        // The settings' limit stays the ceiling, and a zero from a plugin reads as one.
+        let generous = |_: &LinkInfo| Some(5);
+        assert_eq!(ids(pick(&model, busy(), Limits::new(9, 1), &generous)), [1, 3]);
+        let zero = |_: &LinkInfo| Some(0);
+        assert_eq!(ids(pick(&model, busy(), Limits::new(9, 2), &zero)), [1, 3]);
     }
 
     #[test]

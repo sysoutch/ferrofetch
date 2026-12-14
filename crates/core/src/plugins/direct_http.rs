@@ -18,6 +18,11 @@ use ferrofetch_shared::Availability;
 /// smaller; a page beyond this is not one, and reading on would only cost memory.
 pub const MAX_PAGE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Longest `crawl` spends reading a page. The client's read timeout only bounds the gap
+/// between pieces; a server dripping a byte at a time would otherwise hold the call for
+/// as long as it likes.
+pub const MAX_PAGE_SECS: u64 = 60;
+
 /// Extensions (lower case, no dot) that make a link on a page a file worth offering.
 /// Numbered archive parts (`.001`, `.r00`) are matched by pattern, see `is_numbered_part`.
 pub const FILE_EXTENSIONS: &[&str] = &[
@@ -77,7 +82,10 @@ impl HostPlugin for DirectHttp {
         }
         // Relative links are relative to where the page really is, after redirects.
         let page_url = response.url().clone();
-        let body = read_capped(response, MAX_PAGE_BYTES).await?;
+        let deadline = std::time::Duration::from_secs(MAX_PAGE_SECS);
+        let body = tokio::time::timeout(deadline, read_capped(response, MAX_PAGE_BYTES))
+            .await
+            .map_err(|_| PluginError::Network(format!("The page took longer than {MAX_PAGE_SECS} s to load")))??;
         // Parsing a large page takes long enough to stall other tasks on this thread.
         tokio::task::spawn_blocking(move || file_links(&String::from_utf8_lossy(&body), &page_url))
             .await

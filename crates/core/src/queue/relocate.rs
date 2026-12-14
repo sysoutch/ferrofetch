@@ -61,8 +61,9 @@ impl Actor {
         let mut ends: Vec<watch::Receiver<()>> = Vec::new();
         for &id in &links {
             // A question about the old place no longer applies; the check runs again
-            // at the new one.
-            if matches!(self.model.link(id).map(|l| &l.state), Some(LinkState::NeedsInput { .. })) {
+            // at the new one. A host plugin's question does not depend on the place
+            // and stays open.
+            if self.asks_about_file(id) {
                 self.close_prompt_of(id);
                 self.set_state(id, LinkState::Queued);
             }

@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ferrofetch_core::engine::{Engine, EngineConfig};
+use ferrofetch_core::plugins::Registry;
 use ferrofetch_core::storage::{ChangeSet, MemorySecrets, SecretStore, Store};
 use ferrofetch_core::{fault, TransferState};
 use ferrofetch_shared::{
@@ -58,6 +59,7 @@ fn config(data: &Path, downloads: &Path, secrets: Arc<MemorySecrets>) -> EngineC
         default_download_dir: downloads.to_path_buf(),
         secrets,
         retry_scale_ms: Some(10),
+        registry: Arc::new(Registry::with_builtin()),
     }
 }
 
@@ -71,11 +73,16 @@ async fn harness() -> Harness {
 const TEST_RETRY_MS: u64 = 10;
 
 async fn harness_with(retry_ms: u64) -> Harness {
+    harness_full(retry_ms, Registry::with_builtin()).await
+}
+
+async fn harness_full(retry_ms: u64, registry: Registry) -> Harness {
     let data = TempDir::new().unwrap();
     let downloads = data.path().join("downloads");
     let secrets = Arc::new(MemorySecrets::default());
     let mut cfg = config(&data.path().join("engine"), &downloads, secrets.clone());
     cfg.retry_scale_ms = Some(retry_ms);
+    cfg.registry = Arc::new(registry);
     let engine = Engine::open(cfg).await.unwrap();
     let rx = engine.subscribe();
     let h = Harness { engine, rx, server: TestServer::start().await, secrets, data, downloads };
@@ -2285,4 +2292,433 @@ async fn removing_several_blocking_links_at_once_announces_once() {
     h.engine.remove(links(&[&l[0], &l[2]]), RemoveMode::ListOnly).await;
     assert_eq!(finished_names_so_far(&mut rx), ["pk"]);
     assert_eq!(h.engine.snapshot().await.links.len(), 1);
+}
+
+// ---------------------------------------------------------------- host plugins in the queue
+
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use base64::Engine as _;
+use ferrofetch_core::plugins::{
+    CheckResult, DirectHttp, DownloadTarget, HostPlugin, HostRules, PluginContext, PluginError,
+    Resolved,
+};
+use url::Url;
+
+/// One scripted answer of `ScriptPlugin::resolve`.
+#[derive(Clone)]
+enum Step {
+    Answer(Resolved),
+    Fail(PluginError),
+    /// Never answers: only a cancel ends the call.
+    Hang,
+}
+
+/// Handles links whose path starts with `/s/`. Each call to `resolve` takes the next
+/// step scripted for the link's path; with none left it answers `Ready` with the link
+/// itself. Every call is recorded with the answer it was given.
+struct ScriptPlugin {
+    script: Mutex<HashMap<String, VecDeque<Step>>>,
+    calls: Mutex<Vec<(String, Option<String>)>>,
+    rules: HostRules,
+}
+
+const SCRIPTED_PREFIX: &str = "/s/";
+
+impl ScriptPlugin {
+    fn new(rules: HostRules) -> Arc<ScriptPlugin> {
+        Arc::new(ScriptPlugin { script: Mutex::default(), calls: Mutex::default(), rules })
+    }
+    fn script(&self, path: &str, steps: Vec<Step>) {
+        self.script.lock().unwrap().insert(path.to_string(), steps.into());
+    }
+    fn calls(&self, path: &str) -> Vec<Option<String>> {
+        let calls = self.calls.lock().unwrap();
+        calls.iter().filter(|(p, _)| p == path).map(|(_, a)| a.clone()).collect()
+    }
+}
+
+#[async_trait]
+impl HostPlugin for ScriptPlugin {
+    fn id(&self) -> &'static str {
+        "scripted"
+    }
+    fn handles(&self, url: &Url) -> bool {
+        url.path().starts_with(SCRIPTED_PREFIX)
+    }
+    fn rules(&self, _host: &str) -> HostRules {
+        self.rules.clone()
+    }
+    async fn crawl(&self, _cx: &PluginContext, _url: &Url) -> Result<Vec<Url>, PluginError> {
+        Ok(Vec::new())
+    }
+    async fn check(&self, _cx: &PluginContext, _url: &Url) -> Result<CheckResult, PluginError> {
+        Err(PluginError::Failed("not scripted".into()))
+    }
+    async fn resolve(
+        &self,
+        _cx: &PluginContext,
+        url: &Url,
+        answer: Option<String>,
+    ) -> Result<Resolved, PluginError> {
+        self.calls.lock().unwrap().push((url.path().to_string(), answer));
+        let step = self.script.lock().unwrap().get_mut(url.path()).and_then(|s| s.pop_front());
+        match step {
+            Some(Step::Answer(r)) => Ok(r),
+            Some(Step::Fail(e)) => Err(e),
+            Some(Step::Hang) => std::future::pending().await,
+            None => Ok(Resolved::Ready(DownloadTarget {
+                url: url.clone(),
+                headers: vec![],
+                cookies: vec![],
+            })),
+        }
+    }
+}
+
+/// The scripted plugin first, then plain HTTP for everything else.
+async fn plugin_harness(plugin: &Arc<ScriptPlugin>) -> Harness {
+    let plugins: Vec<Arc<dyn HostPlugin>> = vec![plugin.clone(), Arc::new(DirectHttp)];
+    harness_full(TEST_RETRY_MS, Registry::with(plugins)).await
+}
+
+/// Every state the event stream announces for `id`, in order, without repeats in a row,
+/// until `stop` holds for one of them.
+async fn states_until(
+    rx: &mut Receiver<EngineEvent>,
+    id: LinkId,
+    stop: impl Fn(&LinkState) -> bool,
+) -> Vec<LinkState> {
+    let mut seen: Vec<LinkState> = Vec::new();
+    wait_for(rx, |e| {
+        let EngineEvent::LinksUpserted(ls) = e else { return false };
+        for l in ls.iter().filter(|l| l.id == id) {
+            if seen.last() != Some(&l.state) {
+                seen.push(l.state.clone());
+            }
+        }
+        seen.last().is_some_and(&stop)
+    })
+    .await;
+    seen
+}
+
+#[tokio::test]
+async fn waiting_counts_down_then_downloads() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    h.settings(|s| s.general.max_downloads = 1).await;
+    plugin.script("/s/w.bin", vec![Step::Answer(Resolved::Wait { seconds: 2 })]);
+    let w = h.file("/s/w.bin", 5_000, 1, None);
+    let other = h.file("/other.bin", 5_000, 2, None);
+    let (_, l) = h.add("p", &[w, other]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let seen = states_until(&mut rx, l[0].id, |s| *s == LinkState::Finished).await;
+    let wait_2 = seen.iter().position(|s| *s == LinkState::Waiting { seconds_left: 2 });
+    let wait_1 = seen.iter().position(|s| *s == LinkState::Waiting { seconds_left: 1 });
+    assert!(wait_2.is_some() && wait_1 > wait_2, "counts down 2, 1: {seen:?}");
+    assert_eq!(seen.last(), Some(&LinkState::Finished));
+    assert_eq!(seen[seen.len() - 2], LinkState::Downloading, "{seen:?}");
+    // The waiting link held no slot: with one slot, the other link ran during the wait.
+    let snap = h.until("both finished", all_finished).await;
+    let other_done = link_in(&snap, l[1].id).finished_at.unwrap();
+    let wait_done = link_in(&snap, l[0].id).finished_at.unwrap();
+    assert!(other_done <= wait_done);
+    assert_eq!(plugin.calls("/s/w.bin"), [None, None], "resolved again after the wait");
+    assert_eq!(std::fs::read(h.target("w.bin")).unwrap(), pattern_bytes(5_000, 1));
+    assert_eq!(h.server.hits("/s/w.bin"), 1, "nothing fetched before the wait was over");
+}
+
+#[tokio::test]
+async fn waiting_link_frees_its_slot_for_the_other_link_at_once() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    h.settings(|s| s.general.max_downloads = 1).await;
+    plugin.script("/s/w.bin", vec![Step::Answer(Resolved::Wait { seconds: 30 })]);
+    let w = h.file("/s/w.bin", 5_000, 1, None);
+    let other = h.file("/other.bin", 5_000, 2, None);
+    let (_, l) = h.add("p", &[w, other]).await;
+    h.engine.start().await;
+    let snap = h
+        .until("other finished while waiting", |s| state_of(s, l[1].id) == LinkState::Finished)
+        .await;
+    assert!(matches!(state_of(&snap, l[0].id), LinkState::Waiting { seconds_left } if seconds_left > 20));
+    // Stopping the waiting link ends the wait; nothing is fetched.
+    h.engine.stop_items(links(&[&l[0]])).await;
+    let snap = h.until("engine stopped", |s| s.run_state == RunState::Stopped).await;
+    assert_eq!(state_of(&snap, l[0].id), LinkState::Stopped);
+    assert_eq!(h.server.hits("/s/w.bin"), 0);
+}
+
+fn plugin_prompt(e: &EngineEvent) -> Option<(u64, String)> {
+    match e {
+        EngineEvent::Prompt(UserPrompt { id, kind: PromptKind::Plugin { text } }) => {
+            Some((*id, text.clone()))
+        }
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn ask_prompts_then_downloads_with_answer() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    h.settings(|s| s.general.max_downloads = 1).await;
+    plugin.script("/s/a.bin", vec![Step::Answer(Resolved::Ask { text: "Password?".into() })]);
+    let a = h.file("/s/a.bin", 6_000, 3, None);
+    let other = h.file("/other.bin", 5_000, 4, None);
+    let (_, l) = h.add("p", &[a, other]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let prompt = wait_for(&mut rx, |e| plugin_prompt(e).is_some()).await;
+    let (id, text) = plugin_prompt(&prompt).unwrap();
+    assert_eq!(text, "Password?");
+    // While the question is open the link holds no slot: the other link runs and finishes.
+    let snap = h.until("other finished", |s| state_of(s, l[1].id) == LinkState::Finished).await;
+    assert_eq!(state_of(&snap, l[0].id), LinkState::NeedsInput { prompt_id: id });
+    assert_eq!(snap.run_state, RunState::Running, "an open question keeps the run going");
+    assert_eq!(h.server.hits("/s/a.bin"), 0);
+
+    h.engine.answer_prompt(id, PromptAnswer::Text("secret".into())).await;
+    wait_for(&mut rx, |e| *e == EngineEvent::PromptClosed(id)).await;
+    let snap = h.until("asked link finished", all_finished).await;
+    assert_eq!(state_of(&snap, l[0].id), LinkState::Finished);
+    assert_eq!(plugin.calls("/s/a.bin"), [None, Some("secret".to_string())]);
+    assert_eq!(std::fs::read(h.target("a.bin")).unwrap(), pattern_bytes(6_000, 3));
+}
+
+#[tokio::test]
+async fn cancelled_ask_ends_stopped() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    plugin.script("/s/c.bin", vec![Step::Answer(Resolved::Ask { text: "Code?".into() })]);
+    let c = h.file("/s/c.bin", 5_000, 5, None);
+    let (_, l) = h.add("p", &[c]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let prompt = wait_for(&mut rx, |e| plugin_prompt(e).is_some()).await;
+    let (id, _) = plugin_prompt(&prompt).unwrap();
+    h.engine.answer_prompt(id, PromptAnswer::Cancel).await;
+    wait_for(&mut rx, |e| *e == EngineEvent::PromptClosed(id)).await;
+    let snap = h.until("engine stopped", |s| s.run_state == RunState::Stopped).await;
+    assert_eq!(state_of(&snap, l[0].id), LinkState::Stopped);
+    assert_eq!(plugin.calls("/s/c.bin"), [None], "not resolved again");
+    assert_eq!(h.server.hits("/s/c.bin"), 0);
+}
+
+#[tokio::test]
+async fn plugin_prompt_closes_when_link_is_stopped_reset_or_removed() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    let ask = || Step::Answer(Resolved::Ask { text: "?".into() });
+    for n in ["x", "y", "z"] {
+        // The reset link asks a second time; a third question is never reached.
+        plugin.script(&format!("/s/{n}.bin"), vec![ask(), ask()]);
+    }
+    let list: Vec<String> =
+        ["x", "y", "z"].iter().map(|n| h.file(&format!("/s/{n}.bin"), 1_000, 1, None)).collect();
+    let (_, l) = h.add("p", &list).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let mut asked: HashMap<LinkId, u64> = HashMap::new();
+    h.until("all three asked", |s| {
+        s.links.iter().all(|l| matches!(l.state, LinkState::NeedsInput { .. }))
+    })
+    .await;
+    for link in h.engine.snapshot().await.links {
+        if let LinkState::NeedsInput { prompt_id } = link.state {
+            asked.insert(link.id, prompt_id);
+        }
+    }
+    h.engine.stop_items(links(&[&l[0]])).await;
+    h.engine.reset(links(&[&l[1]])).await;
+    h.engine.remove(links(&[&l[2]]), RemoveMode::ListOnly).await;
+    let mut closed = Vec::new();
+    wait_for(&mut rx, |e| {
+        if let EngineEvent::PromptClosed(id) = e {
+            closed.push(*id);
+        }
+        closed.len() == 3
+    })
+    .await;
+    closed.sort();
+    let mut expected: Vec<u64> = asked.values().copied().collect();
+    expected.sort();
+    assert_eq!(closed, expected);
+    let snap = h.until("reset link asks again", |s| {
+        matches!(state_of(s, l[1].id), LinkState::NeedsInput { prompt_id } if prompt_id != asked[&l[1].id])
+    })
+    .await;
+    assert_eq!(state_of(&snap, l[0].id), LinkState::Stopped);
+    assert!(snap.links.iter().all(|x| x.id != l[2].id));
+    // Answering a withdrawn question does nothing.
+    h.engine.answer_prompt(asked[&l[0].id], PromptAnswer::Text("late".into())).await;
+    assert_eq!(state_of(&h.engine.snapshot().await, l[0].id), LinkState::Stopped);
+    assert_eq!(plugin.calls("/s/x.bin"), [None]);
+}
+
+#[tokio::test]
+async fn ready_target_with_other_url_and_header_is_what_gets_downloaded() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    // The real file demands a login, which only the plugin's header carries.
+    let b = Behaviour { basic_auth: Some(("u".into(), "p".into())), ..Behaviour::default() };
+    let real = h.server.add_file("/real/file.bin", pattern_bytes(9_000, 6), b);
+    let auth = base64::engine::general_purpose::STANDARD.encode("u:p");
+    let target = DownloadTarget {
+        url: Url::parse(&real).unwrap(),
+        headers: vec![("Authorization".into(), format!("Basic {auth}"))],
+        cookies: vec![("session".into(), "abc".into()), ("lang".into(), "en".into())],
+    };
+    plugin.script("/s/page", vec![Step::Answer(Resolved::Ready(target))]);
+    // The link itself points nowhere the server knows.
+    let link = format!("http://127.0.0.1:{}/s/page", h.server.port());
+    let (_, l) = h.add("p", &[link]).await;
+    h.engine.start().await;
+    let snap = h.until("finished", all_finished).await;
+    assert_eq!(state_of(&snap, l[0].id), LinkState::Finished);
+    assert_eq!(std::fs::read(h.target("page")).unwrap(), pattern_bytes(9_000, 6));
+    assert_eq!(h.server.hits("/s/page"), 0);
+    assert!(h.server.hits("/real/file.bin") >= 1);
+}
+
+#[tokio::test]
+async fn plugin_error_with_retryable_status_waits_then_succeeds() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let h = plugin_harness(&plugin).await;
+    plugin.script("/s/r.bin", vec![Step::Fail(PluginError::Http(503))]);
+    let r = h.file("/s/r.bin", 4_000, 7, None);
+    let (_, l) = h.add("p", &[r]).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let seen = states_until(&mut rx, l[0].id, |s| *s == LinkState::Finished).await;
+    assert!(seen.iter().any(|s| matches!(s, LinkState::Waiting { .. })), "{seen:?}");
+    assert_eq!(plugin.calls("/s/r.bin").len(), 2);
+    assert_eq!(std::fs::read(h.target("r.bin")).unwrap(), pattern_bytes(4_000, 7));
+}
+
+#[tokio::test]
+async fn plugin_failure_fails_the_link_with_its_text() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    plugin.script("/s/f.bin", vec![Step::Fail(PluginError::Failed("The host removed this file".into()))]);
+    plugin.script("/s/g.bin", vec![Step::Fail(PluginError::Http(403))]);
+    let f = h.file("/s/f.bin", 1_000, 1, None);
+    let g = h.file("/s/g.bin", 1_000, 2, None);
+    let (_, l) = h.add("p", &[f, g]).await;
+    h.engine.start().await;
+    let snap = h.until("engine stopped", |s| s.run_state == RunState::Stopped).await;
+    assert_eq!(
+        state_of(&snap, l[0].id),
+        LinkState::Failed { reason: "The host removed this file".into() }
+    );
+    assert_eq!(state_of(&snap, l[1].id), LinkState::Failed { reason: "Server answered HTTP 403".into() });
+    assert_eq!(plugin.calls("/s/g.bin").len(), 1, "a 403 is not retried");
+}
+
+#[tokio::test]
+async fn link_no_plugin_handles_fails_with_reason() {
+    // Only the scripted plugin: a plain link has no plugin, as an ftp link would not.
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = harness_full(TEST_RETRY_MS, Registry::with(vec![plugin.clone()])).await;
+    let plain = h.file("/plain.bin", 1_000, 1, None);
+    let (_, l) = h.add("p", &[plain]).await;
+    h.engine.start().await;
+    let snap = h.until("engine stopped", |s| s.run_state == RunState::Stopped).await;
+    let LinkState::Failed { reason } = state_of(&snap, l[0].id) else {
+        panic!("expected a failure: {:?}", states(&snap))
+    };
+    assert!(reason.contains("not supported"), "{reason}");
+    assert_eq!(h.server.hits("/plain.bin"), 0);
+}
+
+#[tokio::test]
+async fn stop_and_shutdown_while_resolving_end_the_call() {
+    let plugin = ScriptPlugin::new(HostRules::default());
+    let mut h = plugin_harness(&plugin).await;
+    plugin.script("/s/hang.bin", vec![Step::Hang, Step::Hang]);
+    let u = h.file("/s/hang.bin", 1_000, 1, None);
+    let (_, l) = h.add("p", &[u]).await;
+    h.engine.start().await;
+    h.until("resolving", |_| plugin.calls("/s/hang.bin").len() == 1).await;
+    tokio::time::timeout(WAIT, h.engine.stop()).await.expect("stop returns while resolving");
+    let snap = h.engine.snapshot().await;
+    assert_eq!(state_of(&snap, l[0].id), LinkState::Queued);
+    h.engine.start().await;
+    h.until("resolving again", |_| plugin.calls("/s/hang.bin").len() == 2).await;
+    tokio::time::timeout(WAIT, h.engine.shutdown()).await.expect("shutdown returns while resolving");
+}
+
+#[tokio::test]
+async fn host_rule_max_downloads_caps_the_host() {
+    let rules = HostRules { max_downloads: Some(1), ..HostRules::default() };
+    let plugin = ScriptPlugin::new(rules);
+    let h = plugin_harness(&plugin).await;
+    h.settings(|s| {
+        s.general.max_downloads = 4;
+        s.general.max_per_host = 2;
+    })
+    .await;
+    let list: Vec<String> = (0..3)
+        .map(|i| h.file(&format!("/s/{i}.bin"), 20_000, i as u8, Some(60_000)))
+        .collect();
+    h.add("p", &list).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    let mut seen = HashMap::new();
+    let mut most = 0;
+    wait_for(&mut rx, |e| {
+        track(&mut seen, e);
+        most = most.max(seen.values().filter(|s| **s == LinkState::Downloading).count());
+        matches!(e, EngineEvent::RunStateChanged(RunState::Stopped))
+    })
+    .await;
+    assert_eq!(most, 1);
+    assert_eq!(h.server.max_parallel_total(), 1);
+    assert!(all_finished(&h.engine.snapshot().await));
+
+    // Control: plain links on the same host, under no plugin rule, use both host slots.
+    let list: Vec<String> = (0..3)
+        .map(|i| h.file(&format!("/plain/p{i}.bin"), 20_000, i as u8, Some(60_000)))
+        .collect();
+    h.add("plain", &list).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.start().await;
+    wait_for(&mut rx, |e| matches!(e, EngineEvent::RunStateChanged(RunState::Stopped))).await;
+    assert_eq!(h.server.max_parallel_total(), 2);
+}
+
+/// Downloads one 4 MiB file with four connections allowed and returns the most
+/// connections the server saw at once.
+async fn connections_used(rules: HostRules, scripted: bool) -> u32 {
+    const LEN: usize = 4 * 1024 * 1024;
+    let plugin = ScriptPlugin::new(rules);
+    let mut h = plugin_harness(&plugin).await;
+    h.settings(|s| s.general.max_chunks = 4).await;
+    let path = if scripted { "/s/big.bin" } else { "/big.bin" };
+    let u = h.file(path, LEN, 8, Some(4_000_000));
+    h.add("p", &[u]).await;
+    h.engine.start().await;
+    h.until("finished", all_finished).await;
+    assert_eq!(std::fs::read(h.target("big.bin")).unwrap(), pattern_bytes(LEN, 8));
+    h.server.max_parallel(path)
+}
+
+#[tokio::test]
+async fn host_rule_max_chunks_gives_one_connection() {
+    let one = HostRules { max_chunks: Some(1), ..HostRules::default() };
+    assert_eq!(connections_used(one, true).await, 1);
+    // Control: without the rule the same file uses several connections.
+    assert!(connections_used(HostRules::default(), true).await > 1);
+}
+
+#[tokio::test]
+async fn host_rule_not_resumable_gives_one_connection() {
+    let rules = HostRules { resumable: Some(false), ..HostRules::default() };
+    assert_eq!(connections_used(rules, true).await, 1);
+    // The plain link on the same server is not under the scripted plugin's rules.
+    assert!(connections_used(HostRules::default(), false).await > 1);
 }

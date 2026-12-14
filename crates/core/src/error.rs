@@ -19,6 +19,9 @@ pub enum TransferError {
     Cancelled,
     #[error("Not supported: {0}")]
     Unsupported(String),
+    /// A host plugin's own reason, already worded for the user.
+    #[error("{0}")]
+    Host(String),
     /// A bug in the engine, not something the link or the network did.
     #[error("Internal error: {0}")]
     Internal(String),

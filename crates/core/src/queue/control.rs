@@ -107,6 +107,7 @@ impl Actor {
             self.close_prompt_of(id);
             self.drop_wait(id);
             self.exists_answer.remove(&id);
+            self.host_answer.remove(&id);
             if self.cancel_run(id, Intent::Stop) {
                 running.push(id);
             }
@@ -128,6 +129,7 @@ impl Actor {
             self.close_prompt_of(id);
             self.drop_wait(id);
             self.exists_answer.remove(&id);
+            self.host_answer.remove(&id);
             if self.cancel_run(id, Intent::Discard) {
                 running.push(id);
             }
@@ -179,6 +181,7 @@ impl Actor {
             self.close_prompt_of(id);
             self.drop_wait(id);
             self.exists_answer.remove(&id);
+            self.host_answer.remove(&id);
             if self.cancel_run(id, Intent::Discard) {
                 running.push(id);
             }

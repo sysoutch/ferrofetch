@@ -8,23 +8,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ferrofetch_shared::{
-    EngineEvent, LinkId, LinkState, ListKind, Notice, PackageId, RunState, Settings, Snapshot,
+    EngineEvent, LinkId, LinkInfo, LinkState, ListKind, Notice, PackageId, RunState, Settings,
+    Snapshot,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, WeakUnboundedSender};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::{interval, Instant, MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
+use url::Url;
 
 use super::dirty::Dirty;
 use super::holds::{self, Holds, Touch};
 use super::relocate::PendingMove;
 use super::progress::{self, LinkProgress, SpeedMeter};
+use super::prompts::OpenPrompt;
 use super::scheduler::{self, Busy, Limits};
 use super::transfer::{self, ExistsChoice, Job};
 use super::{Clients, Command, Internal, Model, Msg, Outcome, Persist, Reply};
 use crate::constants::{COUNTDOWN_INTERVAL_MS, PROGRESS_INTERVAL_MS, STORE_FLUSH_MS};
 use crate::events::{EventBus, Feed};
+use crate::plugins::Registry;
 use crate::storage::SecretStore;
 use crate::throttle::Limiter;
 use crate::transfer::RetryPolicy;
@@ -65,6 +69,7 @@ pub(crate) struct ActorParts {
     pub data_dir: PathBuf,
     pub secrets: Arc<dyn SecretStore>,
     pub retry_base_ms: Option<u64>,
+    pub registry: Arc<Registry>,
     pub limiter: Arc<Limiter>,
     pub clients: Arc<Clients>,
     pub bus: EventBus,
@@ -80,6 +85,9 @@ pub(crate) struct Actor {
     pub(super) data_dir: PathBuf,
     pub(super) secrets: Arc<dyn SecretStore>,
     retry_base_ms: Option<u64>,
+    /// Host plugins: each run asks the link's plugin what to download, and the
+    /// scheduler applies the plugin's limits for the host.
+    registry: Arc<Registry>,
     pub(super) run_state: RunState,
     /// Whether this run started anything, so stopping on an empty queue is not
     /// announced as "all finished".
@@ -102,12 +110,14 @@ pub(crate) struct Actor {
     pub(super) retry_attempt: HashMap<LinkId, u32>,
     /// A "file exists" answer waiting for the link's next run.
     pub(super) exists_answer: HashMap<LinkId, ExistsChoice>,
+    /// The user's answer to a host plugin's question, waiting for the link's next run.
+    pub(super) host_answer: HashMap<LinkId, String>,
     /// Packages whose completeness the command or report being handled may have
     /// changed, in the order they were named. Judged once each when it is done (see
     /// `judge_affected`), never in the middle of it.
     affected: Vec<PackageId>,
-    /// Open prompts and the link each one is about.
-    pub(super) prompts: BTreeMap<u64, LinkId>,
+    /// Open prompts, each with the link it is about.
+    pub(super) prompts: BTreeMap<u64, OpenPrompt>,
     pub(super) next_prompt: u64,
     next_run: u64,
     pub(super) limiter: Arc<Limiter>,
@@ -139,6 +149,7 @@ impl Actor {
             data_dir: parts.data_dir,
             secrets: parts.secrets,
             retry_base_ms: parts.retry_base_ms,
+            registry: parts.registry,
             run_state: RunState::Stopped,
             started_any: false,
             running: HashMap::new(),
@@ -152,6 +163,7 @@ impl Actor {
             waiting: HashMap::new(),
             retry_attempt: HashMap::new(),
             exists_answer: HashMap::new(),
+            host_answer: HashMap::new(),
             affected: Vec::new(),
             prompts: BTreeMap::new(),
             next_prompt: FIRST_PROMPT_ID,
@@ -212,7 +224,7 @@ impl Actor {
             Msg::Command(Command::Shutdown(reply)) => return Flow::Exit(Some(reply)),
             Msg::Command(cmd) => {
                 let prompt_link = match &cmd {
-                    Command::AnswerPrompt(id, ..) => self.prompts.get(id).copied(),
+                    Command::AnswerPrompt(id, ..) => self.prompts.get(id).map(|p| p.link),
                     _ => None,
                 };
                 match holds::touches(&cmd, &self.model, prompt_link) {
@@ -493,7 +505,14 @@ impl Actor {
                 targets: &targets,
             };
             let g = &self.settings.general;
-            let picks = scheduler::pick(&self.model, busy, Limits::new(g.max_downloads, g.max_per_host));
+            let registry = &self.registry;
+            // A host's own limit, from the plugin for the link.
+            let host_cap = |l: &LinkInfo| {
+                let url = Url::parse(&l.url).ok()?;
+                registry.find(&url)?.rules(&l.host).max_downloads.map(usize::from)
+            };
+            let limits = Limits::new(g.max_downloads, g.max_per_host);
+            let picks = scheduler::pick(&self.model, busy, limits, &host_cap);
             for id in picks {
                 self.start_transfer(id, false);
             }
@@ -551,6 +570,7 @@ impl Actor {
             .remove(&id)
             .unwrap_or_else(|| ExistsChoice::from_policy(self.settings.general.file_exists));
         let attempt = self.retry_attempt.remove(&id).unwrap_or(0);
+        let answer = self.host_answer.remove(&id);
         self.waiting.remove(&id);
         self.next_run += 1;
         let run = self.next_run;
@@ -568,6 +588,8 @@ impl Actor {
             settings: self.settings.clone(),
             secrets: self.secrets.clone(),
             clients: self.clients.clone(),
+            registry: self.registry.clone(),
+            answer,
             limiter: self.limiter.clone(),
             cancel: cancel.clone(),
             progress: live.clone(),
@@ -650,6 +672,7 @@ impl Actor {
                 (None, Outcome::Skipped(reason)) => self.settle(id, LinkState::Skipped { reason }),
                 (None, Outcome::Cancelled) => self.set_state(id, LinkState::Queued),
                 (None, Outcome::AskExists(path)) => self.ask_exists(id, path),
+                (None, Outcome::AskHost(text)) => self.ask_host(id, text),
                 (None, Outcome::RetryAfter { wait, attempt }) => self.start_wait(id, run, wait, attempt),
             }
         }
