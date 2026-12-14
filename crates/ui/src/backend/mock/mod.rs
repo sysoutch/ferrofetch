@@ -13,6 +13,8 @@
 //! - `__ferrofetchMock.dump()` returns the mock's lists (both orders, each package's
 //!   name, priority, folder and links, each link's state, flags and name) and what was
 //!   last opened, to check from the console that a command changed the model;
+//! - `__ferrofetchMock.counters()` returns `{rowsList, rollups}` (debug builds; `null`
+//!   in a release build): see `state/debug_counters.rs` for healthy numbers;
 //! - `__ferrofetchMock.changeSettingsLater(ms)` changes the settings as the engine would
 //!   (a learned password, revision + 1) at once but reports it only after `ms`, so a
 //!   save made meanwhile is refused as stale and must be built again.
@@ -247,5 +249,16 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
     });
     let _ = js_sys::Reflect::set(&triggers, &"dump".into(), dump.as_ref());
     dump.forget();
+    let counters =
+        Closure::<dyn Fn() -> JsValue>::new(|| match crate::state::debug_counters::read() {
+            Some((rows_list, rollups)) => {
+                let text =
+                    serde_json::json!({ "rowsList": rows_list, "rollups": rollups }).to_string();
+                js_sys::JSON::parse(&text).unwrap_or(JsValue::NULL)
+            }
+            None => JsValue::NULL,
+        });
+    let _ = js_sys::Reflect::set(&triggers, &"counters".into(), counters.as_ref());
+    counters.forget();
     let _ = js_sys::Reflect::set(&window, &DEBUG_GLOBAL.into(), &triggers);
 }

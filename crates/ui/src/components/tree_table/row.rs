@@ -9,7 +9,7 @@ use leptos::prelude::*;
 
 use super::cells::Cell;
 use super::{drag, row_dom_id, TableActions, TableState};
-use crate::state::stores;
+use crate::state::{debug_counters, stores};
 
 /// Where a row's values come from.
 #[derive(Clone, Copy)]
@@ -31,6 +31,7 @@ impl RowData {
             RowRef::Package(id) => {
                 let info = lists.packages.with_untracked(|m| m.get(&id).copied())?;
                 let rollup = Memo::new(move |_| {
+                    debug_counters::rollup_ran();
                     // Each link's signal is read tracked, in place (no copies): the
                     // package row follows its links' progress, and only theirs.
                     let mut builder = RollupBuilder::new();

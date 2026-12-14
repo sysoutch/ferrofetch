@@ -36,7 +36,7 @@ use wasm_bindgen::JsCast;
 use crate::components::context_menu::{ContextMenu, MenuItem, MenuRequest};
 use crate::components::icon::{Icon, IconName};
 use crate::i18n::{t, Key};
-use crate::state::stores;
+use crate::state::{debug_counters, stores};
 use crate::state::ui_prefs::{ColumnPref, TablePrefs};
 
 use header::Header;
@@ -97,6 +97,7 @@ impl TableState {
         let columns = Memo::new(move |_| prefs.with(TablePrefs::visible));
 
         let rows = Memo::new(move |_| {
+            debug_counters::rows_list_recomputed();
             let order = lists.order(list).get();
             // Package signals are read tracked: they change with their links, never
             // with progress.

@@ -3,6 +3,7 @@
 
 pub mod appearance;
 mod apply;
+pub mod debug_counters;
 pub mod lists;
 pub mod notices;
 pub mod prefs;
