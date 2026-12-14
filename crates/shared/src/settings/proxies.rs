@@ -47,6 +47,42 @@ pub fn stale_proxy_passwords(before: &[ProxyEntry], after: &[ProxyEntry]) -> Vec
     stale
 }
 
+/// An id no entry of `list` has: one above the largest.
+pub fn next_proxy_id(list: &[ProxyEntry]) -> u64 {
+    list.iter().map(|p| p.id).max().unwrap_or(0) + 1
+}
+
+/// Gives every entry a distinct non-zero id; an entry with none (0) or with one an
+/// earlier entry already has gets the next free one. Ids already distinct stay.
+pub(super) fn assign_proxy_ids(list: &mut [ProxyEntry]) {
+    let mut seen: Vec<u64> = Vec::with_capacity(list.len());
+    let mut needs_id = Vec::new();
+    for (index, proxy) in list.iter().enumerate() {
+        if proxy.id == 0 || seen.contains(&proxy.id) {
+            needs_id.push(index);
+        } else {
+            seen.push(proxy.id);
+        }
+    }
+    let mut next = next_proxy_id(list);
+    for index in needs_id {
+        list[index].id = next;
+        next += 1;
+    }
+}
+
+/// Applies `change` to the entry with `id`, wherever it is now; nothing when it is gone.
+/// Returns whether an entry was changed.
+pub fn edit_proxy(list: &mut [ProxyEntry], id: u64, change: impl FnOnce(&mut ProxyEntry)) -> bool {
+    match list.iter_mut().find(|p| p.id == id) {
+        Some(proxy) => {
+            change(proxy);
+            true
+        }
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,12 +97,64 @@ mod tests {
 
     fn entry(host: &str, port: u16) -> ProxyEntry {
         ProxyEntry {
+            id: 0,
             enabled: true,
             kind: ProxyKind::Http,
             host: host.into(),
             port,
             username: Some("u".into()),
         }
+    }
+
+    fn with_id(id: u64, host: &str) -> ProxyEntry {
+        ProxyEntry {
+            id,
+            ..entry(host, 1)
+        }
+    }
+
+    fn ids(list: &[ProxyEntry]) -> Vec<u64> {
+        list.iter().map(|p| p.id).collect()
+    }
+
+    #[test]
+    fn every_entry_gets_a_distinct_non_zero_id() {
+        let mut list = vec![
+            with_id(0, "a"),
+            with_id(5, "b"),
+            with_id(5, "c"),
+            with_id(0, "d"),
+            with_id(2, "e"),
+        ];
+        assign_proxy_ids(&mut list);
+        assert_eq!(
+            ids(&list),
+            [6, 5, 7, 8, 2],
+            "kept where distinct, the rest above the largest"
+        );
+        let mut again = list.clone();
+        assign_proxy_ids(&mut again);
+        assert_eq!(again, list, "a repaired list stays as it is");
+        assert_eq!(next_proxy_id(&list), 9);
+        assert_eq!(next_proxy_id(&[]), 1);
+    }
+
+    #[test]
+    fn an_edit_finds_its_entry_by_id_wherever_it_is() {
+        let mut list = vec![with_id(1, "a"), with_id(2, "b"), with_id(3, "c")];
+        // The edit was made when entry 2 was second; meanwhile it moved to the top.
+        list.swap(0, 1);
+        assert!(edit_proxy(&mut list, 2, |p| p.port = 3128));
+        assert_eq!((list[0].host.as_str(), list[0].port), ("b", 3128));
+        assert_eq!(
+            list[1].port, 1,
+            "the entry now at its old place is untouched"
+        );
+        // An entry that is gone is not replaced by another.
+        list.retain(|p| p.id != 3);
+        let before = list.clone();
+        assert!(!edit_proxy(&mut list, 3, |p| p.port = 9));
+        assert_eq!(list, before);
     }
 
     #[test]

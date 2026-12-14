@@ -8,6 +8,7 @@ use std::fmt;
 use serde_json::Value;
 
 use super::keys::{choices, default_of};
+use super::proxies::assign_proxy_ids;
 use super::{default_user_agent, Settings};
 
 /// The smallest and largest value a number setting may take, both included.
@@ -235,6 +236,7 @@ pub fn normalize_settings(s: &mut Settings) {
 
     // An entry that cannot be used is kept for the user to fix, but switched off; the
     // host loses surrounding blanks, which never belong to it.
+    assign_proxy_ids(&mut connection.proxies);
     for proxy in &mut connection.proxies {
         proxy.host = proxy.host.trim().to_string();
         let usable = check_proxy_host(&proxy.host).is_ok()
@@ -453,6 +455,7 @@ mod tests {
 
     fn proxy(host: &str, port: u16) -> ProxyEntry {
         ProxyEntry {
+            id: 0,
             enabled: true,
             kind: ProxyKind::Http,
             host: host.into(),
@@ -478,6 +481,8 @@ mod tests {
             .iter()
             .map(|p| (p.host.as_str(), p.port, p.enabled))
             .collect();
+        let ids: Vec<u64> = s.connection.proxies.iter().map(|p| p.id).collect();
+        assert_eq!(ids, [1, 2, 3, 4, 5], "a file without ids gets them");
         assert_eq!(
             got,
             [

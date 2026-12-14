@@ -94,6 +94,12 @@ impl<S: Revisioned> SettingsSync<S> {
         self.reported.is_some()
     }
 
+    /// The newest settings the engine reported or confirmed saving; `None` before the
+    /// first report. Edits not yet confirmed are not in it.
+    pub fn reported(&self) -> Option<&S> {
+        self.reported.as_ref()
+    }
+
     /// What the UI shows; `None` before the first report.
     pub fn local(&self) -> Option<S> {
         let mut local = self.reported.clone()?;
@@ -444,6 +450,24 @@ mod tests {
         assert_eq!(sync.local(), Some(s(1, 0, 1, 0)));
         assert_eq!(sync.send_succeeded(), None);
         assert!(!sync.busy());
+    }
+
+    #[test]
+    fn the_confirmed_settings_leave_out_waiting_edits() {
+        let mut sync = ready_at(s(1, 0, 0, 0));
+        sync.edit(theme(1));
+        assert_eq!(
+            sync.reported(),
+            Some(&s(1, 0, 0, 0)),
+            "the edit is not confirmed yet"
+        );
+        assert_eq!(sync.local(), Some(s(1, 1, 0, 0)));
+        sync.send_succeeded();
+        assert_eq!(sync.reported(), Some(&s(2, 1, 0, 0)));
+        // A failed send never reaches the confirmed settings.
+        sync.edit(language(1));
+        sync.send_failed();
+        assert_eq!(sync.reported(), Some(&s(2, 1, 0, 0)));
     }
 
     #[test]

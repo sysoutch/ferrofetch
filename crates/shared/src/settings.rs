@@ -8,8 +8,8 @@ mod keys;
 mod proxies;
 mod validate;
 
-pub use proxies::{proxy_address, stale_proxy_passwords, ProxyAddress};
 pub use keys::{all_keys, choices, key_value, set_key, SettingEntry};
+pub use proxies::{edit_proxy, next_proxy_id, proxy_address, stale_proxy_passwords, ProxyAddress};
 pub use validate::{
     check_proxy_host, check_proxy_port, check_setting, normalize_settings, Bounds, SettingProblem,
     CHECK_PARALLEL_BOUNDS, CHECK_PER_HOST_BOUNDS, MAX_CHUNKS_BOUNDS, MAX_DOWNLOADS_BOUNDS,
@@ -87,6 +87,10 @@ impl ProxyKind {
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 #[serde(default)]
 pub struct ProxyEntry {
+    /// Tells entries apart while the list is edited (moves, removals, edits that are
+    /// applied again on newer settings). Distinct and non-zero once the settings have
+    /// been through `normalize_settings`; older files have none and get one there.
+    pub id: u64,
     pub enabled: bool,
     pub kind: ProxyKind,
     pub host: String,
