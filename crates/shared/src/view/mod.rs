@@ -22,4 +22,5 @@ pub mod settings_sync;
 pub mod snapshot_loads;
 pub mod sort;
 pub mod startup_warnings;
+pub mod typed_password;
 pub mod window;
