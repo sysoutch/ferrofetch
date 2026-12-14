@@ -27,11 +27,17 @@
 //! - `__ferrofetchMock.changeSettingsLater(ms)` changes the settings as the engine would
 //!   (a learned password, revision + 1) at once but reports it only after `ms`, so a
 //!   save made meanwhile is refused as stale and must be built again.
+//! - `__ferrofetchMock.countdown("sleep" | "shutdown", seconds?)` starts the shell's
+//!   when-finished countdown (60 seconds unless given); `countdownRan()` lists the actions
+//!   that reached zero (nothing ever runs). A run that ends with every download finished
+//!   starts it too when the when-finished setting is Sleep or Shutdown.
 //!
 //! URL parameters: `?links=N` generates N links (`&packages=P` puts them in P
 //! packages); `?fail_snapshot=1` makes the first
 //! snapshot fail (the start-up error screen).
 
+mod clipboard;
+mod countdown;
 mod fixtures;
 mod grabber;
 mod model;
@@ -41,12 +47,13 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use ferrofetch_shared::EngineEvent;
+use ferrofetch_shared::{Countdown, EngineEvent, Notice};
 use leptos::prelude::{set_interval_with_handle, set_timeout};
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 
 use super::{check_command, Backend};
+use countdown::MockCountdown;
 use model::Model;
 
 /// How often the engine reports progress; the mock matches it.
@@ -73,6 +80,7 @@ struct Inner {
     /// The next `update_settings` is answered (and applied) only after this many
     /// milliseconds, so a save can be seen in flight.
     hold_next_save_ms: Cell<u32>,
+    countdown: Rc<MockCountdown>,
 }
 
 impl Inner {
@@ -92,6 +100,11 @@ impl Inner {
     fn emit(self: &Rc<Self>, events: Vec<EngineEvent>) {
         if events.is_empty() {
             return;
+        }
+        // As the shell does on the engine's notice: the when-finished countdown.
+        if events.contains(&EngineEvent::Notice(Notice::AllFinished)) {
+            let action = self.model.borrow().settings.general.on_finish;
+            self.countdown.start(action, None);
         }
         let inner = Rc::clone(self);
         set_timeout(
@@ -125,6 +138,7 @@ pub fn create() -> Rc<dyn Backend> {
         resync_listeners: RefCell::new(Vec::new()),
         fail_snapshot: Cell::new(url_param(FAIL_SNAPSHOT_PARAM).is_some()),
         hold_next_save_ms: Cell::new(0),
+        countdown: Rc::new(MockCountdown::default()),
     });
 
     let ticker = Rc::clone(&inner);
@@ -144,6 +158,18 @@ pub fn create() -> Rc<dyn Backend> {
 impl Backend for MockBackend {
     async fn call(&self, cmd: &'static str, args: Value) -> Result<Value, String> {
         check_command(cmd);
+        match cmd {
+            // The shell's own work, played by the browser.
+            "copy_text" => {
+                let text = args.get("text").and_then(Value::as_str).unwrap_or_default();
+                return clipboard::copy_text(text).await.map(|()| Value::Null);
+            }
+            "cancel_on_finish" => {
+                self.inner.countdown.cancel();
+                return Ok(Value::Null);
+            }
+            _ => {}
+        }
         if cmd == "snapshot" && self.inner.fail_snapshot.replace(false) {
             return Err(SNAPSHOT_FAILURE.into());
         }
@@ -167,6 +193,10 @@ impl Backend for MockBackend {
 
     fn on_resync(&self, f: Box<dyn Fn()>) {
         self.inner.resync_listeners.borrow_mut().push(f);
+    }
+
+    fn on_countdown(&self, f: Box<dyn Fn(Countdown)>) {
+        self.inner.countdown.listen(f);
     }
 }
 
@@ -304,6 +334,20 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
         "failNextSnapshot",
         Closure::new(move |_: JsValue| i.fail_snapshot.set(true)),
     );
+    let countdown = Rc::clone(&inner.countdown);
+    let start = Closure::<dyn Fn(JsValue, JsValue)>::new(move |kind: JsValue, seconds: JsValue| {
+        let action = countdown::action_named(&kind.as_string().unwrap_or_default());
+        countdown.start(action, seconds.as_f64().map(|s| s as u32));
+    });
+    let _ = js_sys::Reflect::set(&triggers, &"countdown".into(), start.as_ref());
+    start.forget();
+    let countdown = Rc::clone(&inner.countdown);
+    let ran = Closure::<dyn Fn() -> JsValue>::new(move || {
+        let text = serde_json::to_string(&*countdown.ran.borrow()).unwrap_or_default();
+        js_sys::JSON::parse(&text).unwrap_or(JsValue::NULL)
+    });
+    let _ = js_sys::Reflect::set(&triggers, &"countdownRan".into(), ran.as_ref());
+    ran.forget();
     let i = Rc::clone(inner);
     add_trigger(
         &triggers,

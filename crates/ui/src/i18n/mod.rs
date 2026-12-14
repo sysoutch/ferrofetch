@@ -94,6 +94,12 @@ pub enum Key {
     Cancel,
     Ok,
 
+    // When finished: the countdown before Sleep or Shutdown
+    CountdownSleepTitle,
+    CountdownShutdownTitle,
+    CountdownText,
+    CountdownLeft,
+
     // Notices
     NotificationsLabel,
     NoticePackageFinished,
@@ -432,7 +438,7 @@ pub enum Key {
     RemoveLogin,
     RemoveLoginTitle,
     RemoveLoginText,
-    TrayLaterNote,
+    TrayNote,
     SettingCloseToTray,
     SettingNotifyFinished,
     SettingNotifyFailed,

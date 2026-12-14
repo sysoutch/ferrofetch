@@ -10,7 +10,7 @@ use std::cell::OnceCell;
 use std::rc::Rc;
 
 use async_trait::async_trait;
-use ferrofetch_shared::{EngineEvent, COMMAND_NAMES};
+use ferrofetch_shared::{Countdown, EngineEvent, COMMAND_NAMES};
 use serde_json::Value;
 
 pub use commands::*;
@@ -29,6 +29,10 @@ pub trait Backend {
     fn on_resync(&self, f: Box<dyn Fn()>) {
         let _ = f;
     }
+
+    /// Registers a handler for the when-finished countdown (`EVENT_COUNTDOWN`), for the
+    /// life of the app.
+    fn on_countdown(&self, f: Box<dyn Fn(Countdown)>);
 }
 
 thread_local! {

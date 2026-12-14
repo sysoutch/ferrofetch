@@ -1,5 +1,6 @@
-//! Tray and notifications. The settings exist now; the tray icon and the system
-//! notifications that use them arrive in a later version, and the page says so.
+//! Tray and notifications: what closing the window does, and which packages are worth a
+//! Windows notification. The shell reads them live (`crates/app/src/window.rs`,
+//! `notify.rs`), so a change applies without a restart.
 
 use leptos::prelude::*;
 
@@ -12,7 +13,7 @@ use crate::state::SettingsPage;
 #[component]
 pub fn TrayPage() -> impl IntoView {
     view! {
-        <Page page=SettingsPage::Tray note=Some(Key::TrayLaterNote)>
+        <Page page=SettingsPage::Tray note=Some(Key::TrayNote)>
             <Toggle
                 id="tray-close"
                 label=Key::SettingCloseToTray

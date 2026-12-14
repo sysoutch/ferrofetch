@@ -1,9 +1,10 @@
 //! The window: toolbar, tabs, the active tab's panel, status bar, and the layers above
-//! them (prompts, the add-links dialog, toasts).
+//! them (prompts, the add-links dialog, the when-finished countdown, toasts).
 
 use leptos::prelude::*;
 
 use crate::components::dialogs::add_links::AddLinksDialog;
+use crate::components::dialogs::countdown::CountdownDialog;
 use crate::components::link_intake::LinkIntake;
 use crate::components::load_failed::LoadFailed;
 use crate::components::prompt_host::PromptHost;
@@ -61,6 +62,8 @@ pub fn App() -> impl IntoView {
         <PromptHost/>
         <AddLinksDialog/>
         <LinkIntake/>
+        // Opens when the shell starts counting, so it lands above any dialog open then.
+        <CountdownDialog/>
         <ToastHost/>
     }
 }

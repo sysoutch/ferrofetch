@@ -16,7 +16,7 @@ pub mod totals;
 pub mod ui_prefs;
 
 use ferrofetch_shared::view::snapshot_loads::SnapshotLoads;
-use ferrofetch_shared::EngineEvent;
+use ferrofetch_shared::{Countdown, EngineEvent};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use std::cell::{Cell, RefCell};
@@ -49,6 +49,8 @@ pub struct Stores {
     pub recent_folders: RecentFolders,
     /// Whether the first snapshot has arrived, or failed.
     pub load: RwSignal<LoadState>,
+    /// The when-finished countdown the shell is running, if any.
+    pub countdown: RwSignal<Option<Countdown>>,
 }
 
 thread_local! {
@@ -71,6 +73,7 @@ pub fn init() -> Stores {
         ui: UiPrefs::new(),
         recent_folders: RecentFolders::new(),
         load: RwSignal::new(LoadState::Loading),
+        countdown: RwSignal::new(None),
     };
     STORES.with(|cell| cell.set(Some(stores)));
     stores.totals.start_idle_sampler();
@@ -112,6 +115,11 @@ pub fn connect() {
         }
     }));
     backend.on_resync(Box::new(request_load));
+    backend.on_countdown(Box::new(|countdown| {
+        stores()
+            .countdown
+            .set(countdown.is_running().then_some(countdown));
+    }));
     request_load();
 }
 

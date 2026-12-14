@@ -3,6 +3,7 @@
 
 pub mod add_links;
 pub mod confirm;
+pub mod countdown;
 pub mod file_exists;
 pub mod password;
 pub mod plugin_question;

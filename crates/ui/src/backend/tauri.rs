@@ -4,7 +4,7 @@
 use std::cell::RefCell;
 
 use async_trait::async_trait;
-use ferrofetch_shared::{EngineEvent, EVENT_ENGINE, EVENT_RESYNC};
+use ferrofetch_shared::{Countdown, EngineEvent, EVENT_COUNTDOWN, EVENT_ENGINE, EVENT_RESYNC};
 use serde_json::Value;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -99,6 +99,22 @@ impl Backend for TauriBackend {
 
     fn on_resync(&self, f: Box<dyn Fn()>) {
         self.listen(EVENT_RESYNC, move |_| f());
+    }
+
+    fn on_countdown(&self, f: Box<dyn Fn(Countdown)>) {
+        self.listen(EVENT_COUNTDOWN, move |event| {
+            let countdown = js_sys::Reflect::get(&event, &JsValue::from_str(EVENT_PAYLOAD))
+                .ok()
+                .and_then(|payload| js_sys::JSON::stringify(&payload).ok())
+                .map(String::from)
+                .and_then(|text| serde_json::from_str::<Countdown>(&text).ok());
+            match countdown {
+                Some(countdown) => f(countdown),
+                None => web_sys::console::error_1(&JsValue::from_str(
+                    "A countdown event could not be read.",
+                )),
+            }
+        });
     }
 }
 

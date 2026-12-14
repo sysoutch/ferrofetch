@@ -183,3 +183,15 @@ pub async fn open_file(link: LinkId) -> Result<(), String> {
 pub async fn pick_folder() -> Result<Option<String>, String> {
     invoke("pick_folder", Value::Null).await
 }
+
+/// Puts `text` on the clipboard as the app's own (the clipboard watcher skips it).
+pub async fn copy_text(text: String) -> Result<(), String> {
+    invoke("copy_text", json!({ "text": text })).await
+}
+
+// When finished
+
+/// Cancels the when-finished countdown (and closes its dialog).
+pub async fn cancel_on_finish() -> Result<(), String> {
+    invoke("cancel_on_finish", Value::Null).await
+}

@@ -46,6 +46,26 @@
     flex: 1 1 auto;
 }
 
+/* The when-finished countdown: the time left large, in the accent ink, with tabular
+   digits so the number does not jitter as it counts. */
+.countdown-left {
+    display: flex;
+    align-items: baseline;
+    gap: var(--space-3);
+    margin-top: var(--space-6);
+}
+
+.countdown-time {
+    font-size: var(--text-xl);
+    font-weight: var(--font-weight-strong);
+    font-variant-numeric: tabular-nums;
+    color: var(--c-accent-ink);
+}
+
+.countdown-caption {
+    color: var(--c-text-muted);
+}
+
 .prompt-queue {
     display: flex;
     align-items: center;
