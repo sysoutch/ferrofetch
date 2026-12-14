@@ -17,6 +17,11 @@ pub struct Behaviour {
     pub basic_auth: Option<(String, String)>,
     /// Value for the `ETag` header (sent verbatim).
     pub etag: Option<String>,
+    /// Value for the `Last-Modified` header (sent verbatim).
+    pub last_modified: Option<String>,
+    /// Treat every `If-Range` as naming an older file, whatever it says (a server whose
+    /// validators differ from answer to answer).
+    pub if_range_never_holds: bool,
     /// Answer range requests with a plain 200 and the whole body.
     pub ignore_range: bool,
     /// Send a `Content-Range` whose start is off by one.
@@ -38,6 +43,8 @@ impl Default for Behaviour {
             fail_first: 0,
             basic_auth: None,
             etag: None,
+            last_modified: None,
+            if_range_never_holds: false,
             ignore_range: false,
             wrong_content_range: false,
             content_disposition: None,

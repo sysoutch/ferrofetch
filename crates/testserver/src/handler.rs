@@ -78,6 +78,7 @@ pub async fn handle(State(shared): State<Shared>, req: Request) -> Response<Body
         .get(header::RANGE)
         .and_then(|v| v.to_str().ok())
         .filter(|_| behaviour.ranges && !behaviour.ignore_range)
+        .filter(|_| if_range_holds(req.headers(), &behaviour))
         .map(|v| parse_range(v, len))
         .unwrap_or(RangeRequest::Ignore);
 
@@ -88,6 +89,9 @@ pub async fn handle(State(shared): State<Shared>, req: Request) -> Response<Body
     }
     if let Some(etag) = &behaviour.etag {
         builder = builder.header(header::ETAG, etag);
+    }
+    if let Some(modified) = &behaviour.last_modified {
+        builder = builder.header(header::LAST_MODIFIED, modified);
     }
     if let Some(cd) = &behaviour.content_disposition {
         builder = builder.header(header::CONTENT_DISPOSITION, HeaderValue::from_str(cd).unwrap());
@@ -126,6 +130,19 @@ pub async fn handle(State(shared): State<Shared>, req: Request) -> Response<Body
             guard,
         }))
         .unwrap()
+}
+
+/// A range request with `If-Range` is honoured only while the validator it names is
+/// the file's current `ETag` or `Last-Modified`; otherwise the whole file is sent with
+/// 200, as a real server does when the file changed.
+fn if_range_holds(headers: &HeaderMap, behaviour: &Behaviour) -> bool {
+    let Some(wanted) = headers.get(header::IF_RANGE).and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    if behaviour.if_range_never_holds {
+        return false;
+    }
+    behaviour.etag.as_deref() == Some(wanted) || behaviour.last_modified.as_deref() == Some(wanted)
 }
 
 fn throttle(b: &Behaviour) -> Option<u64> {

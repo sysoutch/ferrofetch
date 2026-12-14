@@ -178,6 +178,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn if_range_sends_the_whole_file_once_the_validator_is_stale() {
+        let server = TestServer::start().await;
+        let data = pattern_bytes(100, 1);
+        let tagged = Behaviour {
+            etag: Some("\"v1\"".into()),
+            last_modified: Some("Mon, 01 Jan 2024 00:00:00 GMT".into()),
+            ..Behaviour::default()
+        };
+        let url = server.add_file("/v.bin", data.clone(), tagged);
+        let ranged = |validator: &'static str| {
+            reqwest::Client::new().get(&url).header("Range", "bytes=10-19").header("If-Range", validator).send()
+        };
+        let current = ranged("\"v1\"").await.unwrap();
+        assert_eq!(current.status(), 206);
+        assert_eq!(current.headers()["last-modified"], "Mon, 01 Jan 2024 00:00:00 GMT");
+        assert_eq!(ranged("Mon, 01 Jan 2024 00:00:00 GMT").await.unwrap().status(), 206);
+        let stale = ranged("\"v0\"").await.unwrap();
+        assert_eq!(stale.status(), 200);
+        assert_eq!(stale.bytes().await.unwrap().as_ref(), &data[..]);
+    }
+
+    #[tokio::test]
     async fn counts_served_bytes() {
         let server = TestServer::start().await;
         let url = server.add_file("/s.bin", pattern_bytes(1_000, 4), Behaviour::default());

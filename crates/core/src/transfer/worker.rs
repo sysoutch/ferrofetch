@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use reqwest::header::{CONTENT_RANGE, RANGE};
+use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
 use reqwest::{Response, StatusCode};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -26,6 +26,23 @@ pub(crate) struct Source {
     pub url: Url,
     pub headers: Vec<(String, String)>,
     pub basic_auth: Option<(String, String)>,
+    /// What identifies the file the bytes on disk came from (see `validator_of`). Sent
+    /// as `If-Range` with every ranged request once set, so the server sends a range
+    /// only while it still has that very file, and the whole file otherwise.
+    pub validator: Option<String>,
+}
+
+/// Start of a weak entity tag. `If-Range` compares strongly, so a weak tag never
+/// matches there and must not be sent.
+const WEAK_ETAG_PREFIX: &str = "W/";
+
+/// The validator later ranged requests are made conditional on: the `ETag` if it is a
+/// strong one, else the `Last-Modified` date, else none (then requests stay
+/// unconditional, as a server without validators leaves no other choice).
+pub(crate) fn validator_of(etag: Option<&str>, last_modified: Option<&str>) -> Option<String> {
+    etag.filter(|tag| !tag.trim_start().starts_with(WEAK_ETAG_PREFIX))
+        .or(last_modified)
+        .map(str::to_string)
 }
 
 impl Source {
@@ -45,6 +62,9 @@ impl Source {
         if let Some((from, to)) = range {
             let to = to.map(|t| t.to_string()).unwrap_or_default();
             builder = builder.header(RANGE, format!("bytes={from}-{to}"));
+            if let Some(validator) = &self.validator {
+                builder = builder.header(IF_RANGE, validator);
+            }
         }
         tokio::select! {
             biased;
@@ -171,6 +191,9 @@ pub(crate) enum ChunkFailure {
     /// The server stopped honouring ranges for this file; the download must restart
     /// on one plain connection.
     RangeRefused,
+    /// The server answered a conditional range with the whole file: it no longer has
+    /// the file the bytes on disk came from. The download must restart from zero.
+    Changed,
 }
 
 /// Downloads what is missing of one chunk, reconnecting from where it stopped.
@@ -261,6 +284,11 @@ impl ChunkWorker {
             // the file shrank. Either way these bytes cannot go at `from`.
             return match partial_range(&response, from) {
                 Some(r) if r.total == Some(self.total) => Ok(response),
+                // A whole-file answer to a request that carried `If-Range`: the
+                // validator no longer holds, so this is another file.
+                None if status == StatusCode::OK && self.source.validator.is_some() => {
+                    Err(Attempt::Stop(ChunkFailure::Changed))
+                }
                 _ => Err(Attempt::Stop(ChunkFailure::RangeRefused)),
             };
         }
@@ -271,6 +299,16 @@ impl ChunkWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_validator_is_a_strong_etag_or_else_the_date() {
+        let date = "Mon, 01 Jan 2024 00:00:00 GMT";
+        assert_eq!(validator_of(Some("\"v1\""), Some(date)).as_deref(), Some("\"v1\""));
+        assert_eq!(validator_of(Some("W/\"v1\""), Some(date)).as_deref(), Some(date));
+        assert_eq!(validator_of(None, Some(date)).as_deref(), Some(date));
+        assert_eq!(validator_of(Some("W/\"v1\""), None), None);
+        assert_eq!(validator_of(None, None), None);
+    }
 
     #[test]
     fn parses_content_range() {

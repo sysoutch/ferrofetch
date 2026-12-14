@@ -8,7 +8,7 @@ use super::download::Context;
 use super::part_file::PartFile;
 use super::plan::ChunkRange;
 use super::state_file::TransferState;
-use super::worker::{ChunkFailure, ChunkWorker};
+use super::worker::{validator_of, ChunkFailure, ChunkWorker, Source};
 use super::writer::{spawn_writer, Persist, Progress};
 use crate::error::TransferError;
 
@@ -17,6 +17,8 @@ pub(super) enum ChunksEnd {
     Failed { part: PartFile, error: TransferError, written: u64 },
     /// A worker got an answer that ignores or misplaces its range.
     Fallback { part: PartFile, progress: Progress },
+    /// A worker learned that the server now has another file under this address.
+    Changed { part: PartFile, progress: Progress },
 }
 
 /// Runs one worker per unfinished chunk and waits for all of them. The first real failure
@@ -32,6 +34,12 @@ pub(super) async fn run_chunks(
     let sink = progress.sink.clone();
     let workers_cancel = ctx.cancel.child_token();
     let total = state.total.unwrap_or(0);
+    // Every request a worker makes itself is for the rest of the file whose first
+    // answer was the probe's: conditional on that file still being there.
+    let source = Source {
+        validator: validator_of(state.etag.as_deref(), state.last_modified.as_deref()),
+        ..ctx.source.clone()
+    };
     let persist = Persist { target: ctx.target.clone(), state: state.clone() };
     let (tx, writer) = spawn_writer(part, state.chunks.clone(), Some(persist), progress);
 
@@ -48,7 +56,7 @@ pub(super) async fn run_chunks(
             .map(|(_, r)| r);
         workers.spawn(
             ChunkWorker {
-                source: ctx.source.clone(),
+                source: source.clone(),
                 index,
                 range,
                 total,
@@ -72,6 +80,7 @@ pub(super) async fn run_chunks(
     }
     let mut first_error = None;
     let mut refused = false;
+    let mut changed = false;
     while let Some(joined) = workers.join_next().await {
         live -= 1;
         sink.set_connections(connections(live));
@@ -79,6 +88,10 @@ pub(super) async fn run_chunks(
             Ok(Ok(())) => {}
             Ok(Err(ChunkFailure::RangeRefused)) => {
                 refused = true;
+                workers_cancel.cancel();
+            }
+            Ok(Err(ChunkFailure::Changed)) => {
+                changed = true;
                 workers_cancel.cancel();
             }
             // Stopped by us or by the user; which one is decided below.
@@ -104,6 +117,11 @@ pub(super) async fn run_chunks(
     }
     if ctx.cancel.is_cancelled() {
         return failed(end.part, TransferError::Cancelled);
+    }
+    // Before `refused`: once the file is another one, what the other workers were told
+    // about ranges no longer matters.
+    if changed {
+        return Ok(ChunksEnd::Changed { part: end.part, progress: end.progress });
     }
     if refused {
         return Ok(ChunksEnd::Fallback { part: end.part, progress: end.progress });

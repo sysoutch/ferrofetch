@@ -591,3 +591,104 @@ async fn range_support_lost_mid_download_falls_back() {
     assert_eq!(sink.bytes(), len as u64);
     assert!(!state_of(&target).exists());
 }
+
+// ------------------------------------------------- a file replaced while it downloads
+
+const DROP_AFTER: u64 = 500_000;
+const OLD_STAMP: &str = "Mon, 01 Jan 2024 00:00:00 GMT";
+const NEW_STAMP: &str = "Tue, 02 Jan 2024 00:00:00 GMT";
+
+/// Starts a one-connection download of a file whose connection drops after
+/// `DROP_AFTER` bytes, swaps the served bytes for `new` (same size) while the first
+/// connection is still sending the old ones, and returns the download's end. `during`
+/// and `after` are how the file is served before and after the swap.
+async fn replaced_mid_run(name: &str, during: Behaviour, after: Behaviour) -> (Vec<u8>, Vec<u8>, PathBuf, Arc<RecordingSink>) {
+    let server = TestServer::start().await;
+    let len = 2 * MIB;
+    let (old, new) = (pattern_bytes(len, 31), pattern_bytes(len, 32));
+    let path = format!("/{name}.bin");
+    let slow = Behaviour { throttle_bps: Some(400_000), drop_after: Some(DROP_AFTER), ..during };
+    let url = server.add_file(&path, old.clone(), slow);
+    let target = temp_dir(name).join(format!("{name}.bin"));
+    let sink = Arc::new(RecordingSink::default());
+    let task = spawn_download(request(&url, &target, 1), sink.clone(), CancellationToken::new());
+    wait_for("the first bytes", || sink.bytes() > 0).await;
+    // The connection in flight keeps sending the old bytes until it drops; every
+    // request from now on is answered from the new file.
+    server.replace_file(&path, new.clone());
+    server.set_behaviour(&path, after);
+    tokio::time::timeout(WAIT, task).await.expect("download hung").unwrap().unwrap();
+    (old, new, target, sink)
+}
+
+#[tokio::test]
+async fn a_file_replaced_mid_run_restarts_by_its_etag() {
+    let tag = |v: &str| Behaviour { etag: Some(format!("\"{v}\"")), ..Behaviour::default() };
+    let (_, new, target, _) = replaced_mid_run("swapped-etag", tag("v1"), tag("v2")).await;
+    let got = std::fs::read(&target).unwrap();
+    assert!(got == new, "old and new bytes were stitched together");
+    assert!(!state_of(&target).exists());
+}
+
+#[tokio::test]
+async fn a_file_replaced_mid_run_restarts_by_its_last_modified() {
+    let stamp = |v: &str| Behaviour { last_modified: Some(v.into()), ..Behaviour::default() };
+    let (_, new, target, _) = replaced_mid_run("swapped-date", stamp(OLD_STAMP), stamp(NEW_STAMP)).await;
+    let got = std::fs::read(&target).unwrap();
+    assert!(got == new, "old and new bytes were stitched together");
+}
+
+#[tokio::test]
+async fn a_weak_etag_is_not_used_but_the_date_beside_it_is() {
+    // `If-Range` only ever matches a strong tag; a weak one would restart every reconnect.
+    let both = |tag: &str, date: &str| Behaviour {
+        etag: Some(format!("W/\"{tag}\"")),
+        last_modified: Some(date.into()),
+        ..Behaviour::default()
+    };
+    let (_, new, target, _) = replaced_mid_run("swapped-weak", both("v1", OLD_STAMP), both("v2", NEW_STAMP)).await;
+    assert!(std::fs::read(&target).unwrap() == new, "old and new bytes were stitched together");
+}
+
+#[tokio::test]
+async fn without_a_validator_a_reconnect_continues_as_before() {
+    // Nothing to tell the two files apart by (same size): the reconnect continues.
+    let (old, new, target, _) = replaced_mid_run("swapped-blind", Behaviour::default(), Behaviour::default()).await;
+    let got = std::fs::read(&target).unwrap();
+    let cut = DROP_AFTER as usize;
+    assert!(got[..cut] == old[..cut] && got[cut..] == new[cut..]);
+}
+
+#[tokio::test]
+async fn an_unchanged_file_with_a_validator_resumes_after_a_drop() {
+    let server = TestServer::start().await;
+    let len = 2 * MIB;
+    let data = pattern_bytes(len, 33);
+    let b = Behaviour { etag: Some("\"same\"".into()), drop_after: Some(DROP_AFTER), ..Behaviour::default() };
+    let url = server.add_file("/steady.bin", data.clone(), b);
+    let target = temp_dir("steady").join("steady.bin");
+    let sink = Arc::new(RecordingSink::default());
+    download(request(&url, &target, 1), sink.clone()).await.unwrap();
+    assert!(std::fs::read(&target).unwrap() == data);
+    assert_eq!(server.bytes_served("/steady.bin"), len as u64, "every reconnect continued, none restarted");
+}
+
+#[tokio::test]
+async fn a_server_whose_validator_never_holds_still_delivers_one_whole_file() {
+    // Every conditional range is answered with the whole file (tags that differ from
+    // answer to answer, as mirrors behind one name can have): after one restart the
+    // file comes on one plain connection instead of failing or restarting for ever.
+    let server = TestServer::start().await;
+    let len = 3 * MIB;
+    let data = pattern_bytes(len, 34);
+    let restless = Behaviour { etag: Some("\"a\"".into()), if_range_never_holds: true, ..Behaviour::default() };
+    let url = server.add_file("/restless.bin", data.clone(), restless);
+    let target = temp_dir("restless").join("restless.bin");
+    let sink = Arc::new(RecordingSink::default());
+    download(request(&url, &target, 3), sink.clone()).await.unwrap();
+    assert!(std::fs::read(&target).unwrap() == data);
+    let connections = sink.connections();
+    assert_eq!(connections[connections.len() - 2], 1, "ended on one plain connection: {connections:?}");
+    assert_eq!(sink.bytes(), len as u64, "no byte is counted twice");
+    assert!(!state_of(&target).exists());
+}

@@ -46,6 +46,9 @@ pub trait ProgressSink: Send + Sync {
 /// When the server honours ranges, the file is fetched in up to `max_chunks` parallel
 /// ranges and progress is kept in `<target>.part.state`, so a later call continues where
 /// this one stopped, unless the remote file changed (size, ETag or Last-Modified).
+/// While it runs, every further ranged request is conditional on the validator the
+/// first answer carried (`If-Range`), so a file replaced on the server mid-run is
+/// noticed even at the same size, and the download starts over instead of mixing two files.
 /// On cancel or a failure after bytes were written, the `.part` (and state) stay for that
 /// resume; after a failure with nothing written they are removed. A checksum mismatch
 /// ends with `Checksum` and removes them too, as resuming would only rebuild the bad bytes.
@@ -62,6 +65,19 @@ pub async fn run_download(
     result
 }
 
+/// How often one call starts over because the server turned out to have another file
+/// under the address (a worker's conditional range came back as the whole file). After
+/// that the file is fetched on one plain connection, which cannot mix two files; this
+/// also keeps a server whose validators differ from answer to answer usable.
+const MAX_CHANGED_RESTARTS: u32 = 1;
+
+/// How one pass over the server ended.
+enum Pass {
+    Done(PathBuf),
+    /// The file changed while it was being downloaded; nothing on disk can be kept.
+    Changed(Progress),
+}
+
 /// `run_download` without the final connection reset, so every early return is covered.
 async fn download(
     client: &reqwest::Client,
@@ -75,7 +91,24 @@ async fn download(
         url: req.url.clone(),
         headers: req.headers.clone(),
         basic_auth: req.basic_auth.clone(),
+        // The probe is never conditional: its own answer says which file is there.
+        validator: None,
     };
+    let mut ctx = Context { source, target: req.target.clone(), limiter, cancel, expected: None };
+    let mut progress = Progress::new(sink);
+    for _ in 0..=MAX_CHANGED_RESTARTS {
+        // The saved state still names the old file, so the pass after a change takes
+        // the path of any resume that finds a changed file: it starts from zero.
+        match pass(&mut ctx, &req, progress).await? {
+            Pass::Done(path) => return Ok(path),
+            Pass::Changed(kept) => progress = kept,
+        }
+    }
+    run_single(&ctx, None, progress).await
+}
+
+/// Probes the server and runs the path its answer calls for.
+async fn pass(ctx: &mut Context, req: &DownloadRequest, progress: Progress) -> Result<Pass, TransferError> {
     let saved = {
         let target = req.target.clone();
         blocking(move || saved_state(&target)).await?
@@ -90,15 +123,14 @@ async fn download(
         None => (0, None),
     };
     let probe_at = probe_range.0;
-    let probe = source.get(Some(probe_range), &cancel).await?;
+    let probe = ctx.source.get(Some(probe_range), &ctx.cancel).await?;
     let status = probe.status();
     // Where the expected checksum comes from, most deliberate first: the caller, the link.
-    let mut expected = req.expected.or_else(|| checksum_from_url(&req.url));
+    let mut expected = req.expected.clone().or_else(|| checksum_from_url(&req.url));
     if expected.is_none() && covers_whole_file(&probe) {
         expected = checksum_from_headers(probe.headers());
     }
-    let ctx = Context { source, target: req.target, limiter, cancel, expected };
-    let progress = Progress::new(sink);
+    ctx.expected = expected;
 
     if status == StatusCode::PARTIAL_CONTENT {
         // Ranges are trusted only when the answer starts where asked and states the size.
@@ -111,24 +143,24 @@ async fn download(
                     saved,
                     probe_span: (probe_at, last),
                 };
-                run_ranged(&ctx, ranged, probe, progress).await
+                run_ranged(ctx, ranged, probe, progress).await
             }
             _ => {
                 drop(probe);
-                run_single(&ctx, None, progress).await
+                run_single(ctx, None, progress).await.map(Pass::Done)
             }
         };
     }
     if status == StatusCode::RANGE_NOT_SATISFIABLE {
         // An empty file, or one shorter than the saved progress: fetch it plainly.
         drop(probe);
-        return run_single(&ctx, None, progress).await;
+        return run_single(ctx, None, progress).await.map(Pass::Done);
     }
     if !status.is_success() {
         return Err(TransferError::Http(status.as_u16()));
     }
     // A plain 200: the server ignored the range and is sending the whole file. Use it.
-    run_single(&ctx, Some(probe), progress).await
+    run_single(ctx, Some(probe), progress).await.map(Pass::Done)
 }
 
 /// What every phase of one download shares.
@@ -190,7 +222,7 @@ async fn run_ranged(
     ranged: Ranged,
     probe: Response,
     mut progress: Progress,
-) -> Result<PathBuf, TransferError> {
+) -> Result<Pass, TransferError> {
     let fresh = TransferState {
         url: ranged.url,
         total: Some(ranged.total),
@@ -225,7 +257,7 @@ async fn run_ranged(
                 Ok(())
             })
             .await??;
-            Ok(ctx.target.clone())
+            Ok(Pass::Done(ctx.target.clone()))
         }
         ChunksEnd::Failed { part, error, written } => {
             if written == 0 && error != TransferError::Cancelled {
@@ -243,7 +275,13 @@ async fn run_ranged(
             // The ranges cannot be trusted after all: start over on one plain connection.
             // The single path recreates the `.part` and removes the state file.
             drop(part);
-            run_single(ctx, None, progress).await
+            run_single(ctx, None, progress).await.map(Pass::Done)
+        }
+        ChunksEnd::Changed { part, progress } => {
+            // The `.part` holds bytes of a file the server no longer has. It is closed
+            // here; the next pass truncates it (and removes its state first).
+            drop(part);
+            Ok(Pass::Changed(progress))
         }
     }
 }
