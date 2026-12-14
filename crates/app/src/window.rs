@@ -38,7 +38,16 @@ pub fn show<R: Runtime>(app: &AppHandle<R>) {
         let _ = page(&window).show();
         let _ = window.show();
         let _ = window.set_focus();
+        // After the web view was hidden, the keyboard would otherwise stay with the
+        // window frame: give it to the page.
+        let _ = page(&window).set_focus();
     }
+}
+
+/// Whether the window is in the tray (not shown at all). A minimized window counts as
+/// shown: the user can see it in the taskbar.
+pub fn is_hidden<R: Runtime>(app: &AppHandle<R>) -> bool {
+    main(app).is_some_and(|window| !window.is_visible().unwrap_or(true))
 }
 
 /// Hides the window and tells the page so. WebView2 keeps a page "visible" while only

@@ -3,6 +3,7 @@
 //! (tray, clipboard watching, notifications, the when-finished action). No download
 //! logic lives here.
 
+pub mod attention;
 pub mod cli;
 pub mod clipboard;
 pub mod commands;
@@ -28,6 +29,7 @@ use ferrofetch_core::{Engine, EngineConfig};
 use tauri::{AppHandle, Manager, RunEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
 
+use crate::attention::AttentionState;
 use crate::clipboard::ClipboardState;
 use crate::on_finish::control::OnFinishControl;
 use crate::state::AppState;
@@ -54,6 +56,7 @@ pub fn run() {
         .manage(AppState::new())
         .manage(OnFinishControl::new())
         .manage(ClipboardState::default())
+        .manage(AttentionState::default())
         // Must be the first plugin: a second launch has to be caught before anything else starts.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             window::show(app);
@@ -147,6 +150,7 @@ async fn start_engine(app: AppHandle, config: EngineConfig, args: Vec<String>) {
 /// say why and leave. Starting with an empty engine would hide the user's lists.
 fn fail_start(app: &AppHandle, message: String) {
     window::hide(app);
+    tray::remove(app);
     let leaving = app.clone();
     app.dialog()
         .message(message)

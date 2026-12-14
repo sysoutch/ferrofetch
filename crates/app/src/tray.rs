@@ -120,6 +120,16 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Takes the icon out of the notification area for good (the app is leaving). Done
+/// explicitly: the managed `Tray` holds a handle to the icon until the process is gone,
+/// and Windows would otherwise keep a dead icon until the mouse passes over it.
+pub fn remove(app: &AppHandle) {
+    if let Some(tray) = app.try_state::<Tray>() {
+        let _ = tray.icon.set_visible(false);
+    }
+    let _ = app.remove_tray_by_id(TRAY_ID);
+}
+
 /// The engine as it was when the shell began to follow it.
 pub fn started(app: &AppHandle, run_state: RunState, links: &[LinkInfo]) {
     let Some(tray) = app.try_state::<Tray>() else {

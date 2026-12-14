@@ -6,6 +6,7 @@ use ferrofetch_core::Engine;
 use ferrofetch_shared::EngineEvent;
 use tauri::{AppHandle, Manager};
 
+use crate::attention;
 use crate::notify;
 use crate::on_finish::control as on_finish;
 use crate::state::AppState;
@@ -28,5 +29,6 @@ pub fn on_event(app: &AppHandle, event: &EngineEvent) {
         notify::on_notice(app, notice);
     }
     tray::on_event(app, event);
+    attention::on_event(app, event);
     on_finish::on_event(app, event);
 }
