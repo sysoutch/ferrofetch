@@ -93,6 +93,8 @@ pub(crate) enum Internal {
     /// Link checks that have ended since the last report, gathered so a paste of
     /// thousands of links is not one message (and one save, one event) per link.
     Checked(Vec<checks::CheckReport>),
+    /// A background task has something to tell the user that belongs to no single link.
+    Warned(String),
     /// A page was read for file links (or could not be).
     Scanned { link: LinkId, gen: u64, found: Result<Vec<url::Url>, String> },
     /// A finished checksum file was read from disk.

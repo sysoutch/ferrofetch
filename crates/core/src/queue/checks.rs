@@ -73,7 +73,17 @@ impl Actor {
 async fn run_checks(items: Vec<(LinkId, u64, Url)>, tools: Tools) {
     let hosts: HashSet<String> = items.iter().filter_map(|(_, _, u)| u.host_str().map(str::to_string)).collect();
     let logins = logins_for(&tools, hosts).await;
-    let client = tools.clients.pick().await;
+    let client = match tools.clients.pick().await {
+        Ok(client) => client,
+        Err(reason) => {
+            // No check goes out without the proxy the user switched on: the links stay
+            // of unknown availability, and one warning says why.
+            let reports = items.iter().map(|(link, gen, url)| CheckReport { link: *link, gen: *gen, result: unknown(url) });
+            send(&tools.report, Internal::Checked(reports.collect()));
+            send(&tools.report, Internal::Warned(format!("The links could not be checked. {reason}")));
+            return;
+        }
+    };
     let mut running: FuturesUnordered<_> = items
         .into_iter()
         .map(|(link, gen, url)| {
@@ -121,7 +131,8 @@ async fn scan(tools: &Tools, url: &Url) -> Result<Vec<Url>, String> {
     };
     let host = url.host_str().unwrap_or_default().to_string();
     let logins = logins_for(tools, HashSet::from([host.clone()])).await;
-    let cx = PluginContext { client: tools.clients.pick().await, basic_auth: logins.get(&host).cloned() };
+    let client = tools.clients.pick().await.map_err(str::to_string)?;
+    let cx = PluginContext { client, basic_auth: logins.get(&host).cloned() };
     match AssertUnwindSafe(plugin.crawl(&cx, url)).catch_unwind().await {
         Ok(Ok(found)) => Ok(found),
         Ok(Err(e)) => Err(e.to_string()),

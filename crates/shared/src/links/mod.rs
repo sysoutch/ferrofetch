@@ -2,9 +2,11 @@
 //! the engine and the front end (the add-links dialog's live count) read text the same
 //! way; the engine re-exports them from `ferrofetch_core::links`.
 
+mod credentials;
 mod dedupe;
 mod extract;
 
+pub use credentials::{strip_url_credentials, url_without_credentials};
 pub use dedupe::normalize_for_dedupe;
 pub use extract::find_urls;
 

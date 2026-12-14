@@ -174,7 +174,7 @@ async fn a_failing_credential_store_is_an_error_for_the_caller() {
 }
 
 #[tokio::test]
-async fn hand_edited_proxies_are_switched_off_when_unusable() {
+async fn hand_edited_proxies_stay_switched_on_when_unusable() {
     let data = TempDir::new().unwrap();
     let mut on_disk = Settings::default();
     let proxy = |host: &str, port: u16| ProxyEntry {
@@ -190,7 +190,9 @@ async fn hand_edited_proxies_are_switched_off_when_unusable() {
     let engine = Engine::open(config(data.path(), Arc::default())).await.unwrap();
     let proxies = engine.snapshot().await.settings.connection.proxies;
     let got: Vec<(&str, bool)> = proxies.iter().map(|p| (p.host.as_str(), p.enabled)).collect();
-    assert_eq!(got, [("ok.example", true), ("", false), ("bad\u{1}host", false), ("zero.example", false)]);
+    // Only the blanks go. A proxy that is switched on means "not directly": switching an
+    // unusable one off would send downloads out without it (they fail with a reason instead).
+    assert_eq!(got, [("ok.example", true), ("", true), ("bad\u{1}host", true), ("zero.example", true)]);
     engine.shutdown().await;
 }
 
@@ -349,7 +351,7 @@ async fn loading_repairs_proxies_without_deleting_passwords() {
     let engine = Engine::open(config_with(data.path(), store.clone())).await.unwrap();
     let proxies = engine.snapshot().await.settings.connection.proxies;
     assert!(proxies.iter().all(|p| p.id >= 1 && p.id <= ferrofetch_shared::MAX_PROXY_ID), "{proxies:?}");
-    assert!(!proxies[1].enabled, "the unusable entry is switched off");
+    assert!(proxies[1].enabled, "the unusable entry stays as the user set it");
     for p in &on_disk.connection.proxies {
         assert_eq!(store.get(&proxy_key(&p.host, p.port)).as_deref(), Some("pw"), "{}", p.host);
     }

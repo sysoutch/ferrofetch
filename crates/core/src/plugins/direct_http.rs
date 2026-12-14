@@ -10,7 +10,7 @@ use url::Url;
 use super::host_plugin::{
     CheckResult, DownloadTarget, HostPlugin, HostRules, PluginContext, PluginError, Resolved,
 };
-use crate::links::normalize_for_dedupe;
+use crate::links::{normalize_for_dedupe, strip_url_credentials};
 use crate::transfer::{checksum_from_headers, checksum_from_url, file_name_from_response};
 use ferrofetch_shared::Availability;
 
@@ -126,7 +126,7 @@ async fn send(cx: &PluginContext, mut request: RequestBuilder) -> Result<Respons
     if let Some((user, password)) = &cx.basic_auth {
         request = request.basic_auth(user, Some(password));
     }
-    request.send().await.map_err(|e| PluginError::Network(e.to_string()))
+    request.send().await.map_err(|e| PluginError::Network(strip_url_credentials(&e.to_string())))
 }
 
 /// Only the name (from the URL) and the checksum in the link are known.
@@ -199,7 +199,7 @@ async fn read_capped(mut response: Response, cap: usize) -> Result<Vec<u8>, Plug
                 body.extend_from_slice(&chunk[..chunk.len().min(room)]);
             }
             Ok(None) => break,
-            Err(e) => return Err(PluginError::Network(e.to_string())),
+            Err(e) => return Err(PluginError::Network(strip_url_credentials(&e.to_string()))),
         }
     }
     Ok(body)

@@ -207,9 +207,9 @@ fn check_user_agent(text: &str) -> Result<(), SettingProblem> {
 /// Every setting brought into range: numbers clamped to their bounds, a speed limit
 /// below the minimum raised to it, an unusable user agent replaced by the default, a
 /// download folder that is not a full path emptied (the engine then keeps or fills in
-/// its own), and a proxy with an unusable host or port switched off (kept, so the user
-/// can fix it; its host loses surrounding blanks). Values already in range, the other
-/// lists and the revision are left alone.
+/// its own), and a proxy's host without surrounding blanks (an unusable entry stays, and
+/// stays switched on if it was: see below). Values already in range, the other lists
+/// and the revision are left alone.
 pub fn normalize_settings(s: &mut Settings) {
     let general = &mut s.general;
     general.max_downloads = MAX_DOWNLOADS_BOUNDS.clamp_u32(general.max_downloads);
@@ -230,16 +230,14 @@ pub fn normalize_settings(s: &mut Settings) {
         connection.user_agent = default_user_agent();
     }
 
-    // An entry that cannot be used is kept for the user to fix, but switched off; the
-    // host loses surrounding blanks, which never belong to it.
+    // An entry that cannot be used is kept as it is for the user to fix, switch
+    // included: a proxy that is switched on means "not directly", and switching it off
+    // here would quietly send the next download out without one (the engine fails it
+    // with a reason instead). Only the host loses surrounding blanks, which never
+    // belong to it.
     assign_proxy_ids(&mut connection.proxies);
     for proxy in &mut connection.proxies {
         proxy.host = proxy.host.trim().to_string();
-        let usable = check_proxy_host(&proxy.host).is_ok()
-            && check_proxy_port(u64::from(proxy.port)).is_ok();
-        if !usable {
-            proxy.enabled = false;
-        }
     }
 
     let grabber = &mut s.grabber;
@@ -479,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn unusable_proxies_are_kept_but_switched_off() {
+    fn unusable_proxies_are_kept_and_stay_switched_on() {
         let mut s = Settings::default();
         s.connection.proxies = vec![
             proxy("  good.example ", 8080),
@@ -501,10 +499,10 @@ mod tests {
             got,
             [
                 ("good.example", 8080, true),
-                ("", 8080, false),
-                ("bad host", 8080, false),
-                ("ctrl\u{7}host", 8080, false),
-                ("noport.example", 0, false),
+                ("", 8080, true),
+                ("bad host", 8080, true),
+                ("ctrl\u{7}host", 8080, true),
+                ("noport.example", 0, true),
             ]
         );
     }

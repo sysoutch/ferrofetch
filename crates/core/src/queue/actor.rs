@@ -34,6 +34,7 @@ use crate::constants::{
     STORE_FLUSH_MS,
 };
 use crate::events::{EventBus, Feed};
+use crate::links::strip_url_credentials;
 use crate::plugins::Registry;
 use crate::storage::SecretStore;
 use crate::throttle::Limiter;
@@ -286,6 +287,7 @@ impl Actor {
             Internal::ReadyToMove { job } => self.on_ready_to_move(job),
             Internal::Relocated { job, result } => self.on_relocated(job, result),
             Internal::Checked(reports) => self.on_checked(reports),
+            Internal::Warned(text) => self.emit(EngineEvent::Notice(Notice::Warning { text })),
             Internal::Scanned { link, gen, found } => self.on_scanned(link, gen, found),
             Internal::ChecksumFile { link, token, text } => self.on_checksum_file(link, token, text),
             Internal::Verified { link, token, outcome } => self.on_verified(link, token, outcome),
@@ -451,6 +453,7 @@ impl Actor {
     /// Sends `event` after the list changes made before it, so subscribers see the state
     /// an event refers to before the event itself.
     pub(super) fn emit(&mut self, event: EngineEvent) {
+        let event = without_logins(event);
         match &event {
             EngineEvent::Prompt(prompt) => {
                 self.asked.insert(prompt.id, prompt.clone());
@@ -572,6 +575,7 @@ impl Actor {
     }
 
     pub(super) fn warn(&mut self, message: String) {
+        let message = strip_url_credentials(&message);
         if !self.warnings.contains(&message) {
             self.warnings.push(message);
         }
@@ -813,6 +817,13 @@ impl Actor {
     }
 
     pub(super) fn set_state(&mut self, id: LinkId, state: LinkState) {
+        // A reason is shown in the list and in notifications: like every text that
+        // leaves the engine it carries no login from a link (see `without_logins`).
+        let state = match state {
+            LinkState::Failed { reason } => LinkState::Failed { reason: strip_url_credentials(&reason) },
+            LinkState::Skipped { reason } => LinkState::Skipped { reason: strip_url_credentials(&reason) },
+            other => other,
+        };
         if let Some(link) = self.model.link_mut(id) {
             link.state = state;
             self.touch_link(id);
@@ -1110,6 +1121,22 @@ impl Actor {
         tasks.shutdown().await;
         self.save_before_closing().await;
         self.persist.close().await;
+    }
+}
+
+/// The last door for texts on their way out: a warning or a failure notice never
+/// carries the user name or password of a URL (a link may be typed as
+/// `https://user:password@host/file`, and it stays so only in the list). The places that
+/// build such texts already leave logins out; this holds whatever a later one forgets.
+fn without_logins(event: EngineEvent) -> EngineEvent {
+    match event {
+        EngineEvent::Notice(Notice::Warning { text }) => {
+            EngineEvent::Notice(Notice::Warning { text: strip_url_credentials(&text) })
+        }
+        EngineEvent::Notice(Notice::PackageFailed { name, reason }) => {
+            EngineEvent::Notice(Notice::PackageFailed { name, reason: strip_url_credentials(&reason) })
+        }
+        other => other,
     }
 }
 

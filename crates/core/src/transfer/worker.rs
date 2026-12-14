@@ -5,6 +5,7 @@ use std::error::Error as _;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ferrofetch_shared::links::strip_url_credentials;
 use futures::StreamExt;
 use reqwest::header::{CONTENT_RANGE, IF_RANGE, RANGE};
 use reqwest::{Response, StatusCode};
@@ -76,6 +77,13 @@ impl Source {
 
 /// Reqwest's own `Display` hides the cause ("error sending request"); join the chain.
 pub(crate) fn network_error(e: &reqwest::Error) -> TransferError {
+    TransferError::Network(network_error_text(e))
+}
+
+/// The error and its causes as one sentence. It names the URL; a login inside that URL
+/// (as typed in a link, or sent back by a server in a redirect) is taken out, since
+/// this text becomes a failure reason and a notification.
+pub(crate) fn network_error_text(e: &reqwest::Error) -> String {
     let mut text = e.to_string();
     let mut source = e.source();
     while let Some(s) = source {
@@ -83,7 +91,7 @@ pub(crate) fn network_error(e: &reqwest::Error) -> TransferError {
         text.push_str(&s.to_string());
         source = s.source();
     }
-    TransferError::Network(text)
+    strip_url_credentials(&text)
 }
 
 /// A parsed `Content-Range: bytes first-last/total` (`total` is `None` for `*`).

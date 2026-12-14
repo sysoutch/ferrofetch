@@ -68,6 +68,8 @@ pub fn is_retryable(e: &TransferError) -> bool {
         | TransferError::Cancelled
         | TransferError::Unsupported(_)
         | TransferError::Host(_)
+        // Only a change of the settings makes a proxy usable.
+        | TransferError::Proxy(_)
         | TransferError::Internal(_) => false,
     }
 }

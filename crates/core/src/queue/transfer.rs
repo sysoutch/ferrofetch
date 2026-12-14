@@ -130,6 +130,12 @@ async fn attempt(job: &Job) -> Outcome {
         client = job.clients.pick() => client,
         _ = job.cancel.cancelled() => return Outcome::Cancelled,
     };
+    // A proxy is switched on and none can be used: the download fails, it does not go
+    // out without one.
+    let client = match client {
+        Ok(client) => client,
+        Err(reason) => return Outcome::Failed(TransferError::Proxy(reason.to_string())),
+    };
     let request = match build_request(job, target, &client).await {
         Ok(r) => r,
         Err(outcome) => return outcome,

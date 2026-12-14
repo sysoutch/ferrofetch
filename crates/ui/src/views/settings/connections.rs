@@ -468,7 +468,9 @@ fn ProxyRow(
                     <input
                         id=dom_id("enabled")
                         type="checkbox"
-                        disabled=move || !editable.get() || !has_host()
+                        // Without a host it cannot be switched on; one that is on
+                        // (a hand-edited file) can always be switched off.
+                        disabled=move || !editable.get() || (!has_host() && !entry.with(|e| e.enabled))
                         aria-describedby=move || (!has_host()).then(|| dom_id("needs-host"))
                         prop:checked=move || entry.with(|e| e.enabled)
                         on:change=move |event| set_enabled(event_target_checked(&event))
@@ -535,7 +537,9 @@ fn ProxyRow(
                                     <button
                                         type="button"
                                         class="button button-quiet"
-                                        disabled=move || !editable.get() || !has_host()
+                                        // Without a host it cannot be switched on; one that is on
+                        // (a hand-edited file) can always be switched off.
+                        disabled=move || !editable.get() || (!has_host() && !entry.with(|e| e.enabled))
                                         on:click=forget_password
                                     >
                                         {move || t(Key::RemoveStoredPassword)}
@@ -550,7 +554,9 @@ fn ProxyRow(
                         <button
                             type="button"
                             class="button"
-                            disabled=move || !editable.get() || !has_host() || password.with(String::is_empty)
+                            // Without a host it cannot be switched on; one that is on
+                        // (a hand-edited file) can always be switched off.
+                        disabled=move || !editable.get() || (!has_host() && !entry.with(|e| e.enabled)) || password.with(String::is_empty)
                             on:click=save_password
                         >
                             {move || t(Key::SavePassword)}
@@ -558,7 +564,9 @@ fn ProxyRow(
                         <button
                             type="button"
                             class="button button-quiet"
-                            disabled=move || !editable.get() || !has_host()
+                            // Without a host it cannot be switched on; one that is on
+                        // (a hand-edited file) can always be switched off.
+                        disabled=move || !editable.get() || (!has_host() && !entry.with(|e| e.enabled))
                             on:click=forget_password
                         >
                             {move || t(Key::RemoveStoredPassword)}

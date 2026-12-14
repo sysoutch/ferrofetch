@@ -6,4 +6,6 @@
 mod checker;
 
 pub use checker::Checker;
-pub use ferrofetch_shared::links::{find_urls, normalize_for_dedupe};
+pub use ferrofetch_shared::links::{
+    find_urls, normalize_for_dedupe, strip_url_credentials, url_without_credentials,
+};

@@ -19,6 +19,10 @@ pub enum TransferError {
     Cancelled,
     #[error("Not supported: {0}")]
     Unsupported(String),
+    /// The user switched a proxy on and none of the enabled ones can be used; nothing
+    /// was sent without one. Already worded for the user.
+    #[error("{0}")]
+    Proxy(String),
     /// A host plugin's own reason, already worded for the user.
     #[error("{0}")]
     Host(String),

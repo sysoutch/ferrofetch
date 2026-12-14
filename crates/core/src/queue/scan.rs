@@ -8,6 +8,7 @@ use url::Url;
 use super::actor::Actor;
 use super::grabber::Intake;
 use super::grouper::Grouper;
+use crate::links::strip_url_credentials;
 use crate::packaging::Overrides;
 
 impl Actor {
@@ -47,9 +48,12 @@ impl Actor {
                 self.settle_leavers(&mut grouper);
                 None
             }
-            Ok(urls) if urls.is_empty() => Some(format!("No file links were found on {}.", link.url)),
+            // The page is named without a login typed into its link.
+            Ok(urls) if urls.is_empty() => {
+                Some(format!("No file links were found on {}.", strip_url_credentials(&link.url)))
+            }
             Ok(_) => None,
-            Err(e) => Some(format!("{} could not be read: {e}", link.url)),
+            Err(e) => Some(format!("{} could not be read: {e}", strip_url_credentials(&link.url))),
         };
         if self.model.link(id).is_some_and(|l| l.state == LinkState::Checking) {
             self.set_state(id, LinkState::Queued);
