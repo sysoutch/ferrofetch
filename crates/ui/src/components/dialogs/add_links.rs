@@ -4,15 +4,24 @@
 //! engine's own reader; the engine still drops links its lists already have) and sends
 //! the text with the choices made here. OK is disabled while no link is found.
 //!
+//! The text lives in the text area itself: typing never sets it from state (a long
+//! list would be copied on every key). The count follows a short pause in typing
+//! (`COUNT_PAUSE`), at once after a paste or a drop. Text arriving from outside (a
+//! paste elsewhere, a drop: `prefs.add_links_text`) is added to the area and counted
+//! at once.
+//!
 //! The dialog closes as soon as the call is sent; a failure becomes a notice. Its text
 //! and choices are cleared whenever it closes, so it never reopens with stale text; a
 //! stray Escape does not lose a typed list: with text in it, Escape asks first.
 
 use ferrofetch_shared::links::find_urls;
 use ferrofetch_shared::{AddLinksRequest, Priority};
+use std::time::Duration;
+
 use leptos::html;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use wasm_bindgen::JsCast;
 
 use crate::backend;
 use crate::components::modal::Modal;
@@ -30,6 +39,10 @@ const PASSWORD_ID: &str = "add-links-password";
 const PRIORITY_ID: &str = "add-links-priority";
 const EXTRACT_ID: &str = "add-links-extract";
 const START_ID: &str = "add-links-start";
+/// How long typing must pause before the links are counted again.
+const COUNT_PAUSE: Duration = Duration::from_millis(300);
+/// `InputEvent.inputType` values of text put in at once, counted without waiting.
+const INSERTED_AT_ONCE: &[&str] = &["insertFromPaste", "insertFromDrop"];
 /// The priority levels, highest first, as the select lists them.
 const PRIORITIES: [Priority; 5] = [
     Priority::Highest,
@@ -109,13 +122,77 @@ pub fn AddLinksDialog() -> impl IntoView {
     let text_area = NodeRef::<html::Textarea>::new();
     let keep_button = NodeRef::<html::Button>::new();
 
-    let found = Memo::new(move |_| text.with(|t| find_urls(t).len()));
+    // The distinct links in the text area, as last counted.
+    let found = RwSignal::new(0usize);
+    let pending_count = StoredValue::new(None::<TimeoutHandle>);
+    let area_text = move || {
+        text_area
+            .get_untracked()
+            .map(|area| area.value())
+            .unwrap_or_default()
+    };
+    let count_now = move || {
+        if let Some(handle) = pending_count.try_get_value().flatten() {
+            handle.clear();
+            pending_count.set_value(None);
+        }
+        let n = find_urls(&area_text()).len();
+        if found.get_untracked() != n {
+            found.set(n);
+        }
+    };
+    let count_later = move || {
+        if let Some(handle) = pending_count.get_value() {
+            handle.clear();
+        }
+        let handle = set_timeout_with_handle(
+            move || {
+                // The dialog may have gone meanwhile (`try_set_value` hands the value
+                // back when it has).
+                if pending_count.try_set_value(None).is_none() {
+                    count_now();
+                }
+            },
+            COUNT_PAUSE,
+        )
+        .ok();
+        pending_count.set_value(handle);
+    };
+    on_cleanup(move || {
+        if let Some(handle) = pending_count.try_get_value().flatten() {
+            handle.clear();
+        }
+    });
+    // Text from outside (a paste elsewhere, a drop) goes after what the area holds.
+    Effect::new(move |_| {
+        let incoming = text.get();
+        if incoming.is_empty() {
+            return;
+        }
+        let Some(area) = text_area.get() else { return };
+        let held = area.value();
+        if held.trim().is_empty() {
+            area.set_value(&incoming);
+        } else {
+            area.set_value(&format!("{held}\n{incoming}"));
+        }
+        text.set(String::new());
+        count_now();
+    });
     let default_folder = move || s.settings.current.with(|s| s.general.download_dir.clone());
 
     // Closing clears everything, so the next opening starts fresh.
     let close = move || {
         open.set(false);
         text.set(String::new());
+        if let Some(area) = text_area.get_untracked() {
+            area.set_value("");
+        }
+        if let Some(handle) = pending_count.get_value() {
+            handle.clear();
+            pending_count.set_value(None);
+        }
+        found.set(0);
         save_to.set(String::new());
         package_name.set(String::new());
         password.set(String::new());
@@ -135,7 +212,7 @@ pub fn AddLinksDialog() -> impl IntoView {
     let on_escape = Callback::new(move |_| {
         if asking_discard.get_untracked() {
             keep_editing();
-        } else if text.with_untracked(|t| t.trim().is_empty()) {
+        } else if area_text().trim().is_empty() {
             close();
         } else {
             asking_discard.set(true);
@@ -160,12 +237,14 @@ pub fn AddLinksDialog() -> impl IntoView {
     });
 
     let submit = move || {
+        // A list typed just now may not be counted yet.
+        count_now();
         if found.get_untracked() == 0 {
             return;
         }
         let folder = given(save_to.get_untracked());
         let request = AddLinksRequest {
-            text: text.get_untracked(),
+            text: area_text(),
             save_to: folder.clone(),
             package_name: given(package_name.get_untracked()),
             // A password is taken as typed: blanks can be part of it.
@@ -227,8 +306,17 @@ pub fn AddLinksDialog() -> impl IntoView {
                     class="text-input text-area"
                     spellcheck="false"
                     aria-describedby="add-links-count"
-                    prop:value=move || text.get()
-                    on:input=move |event| text.set(event_target_value(&event))
+                    on:input=move |event: web_sys::Event| {
+                        let at_once = event
+                            .dyn_ref::<web_sys::InputEvent>()
+                            .and_then(|e| e.input_type().into())
+                            .is_some_and(|kind: String| INSERTED_AT_ONCE.contains(&kind.as_str()));
+                        if at_once {
+                            count_now();
+                        } else {
+                            count_later();
+                        }
+                    }
                 ></textarea>
                 <p id="add-links-count" class="add-links-count" aria-live="polite">
                     {count}
