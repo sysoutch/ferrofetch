@@ -24,7 +24,11 @@ pub struct Overrides {
 impl Overrides {
     /// Blank names and folders count as not given.
     pub fn from_request(req: &AddLinksRequest) -> Overrides {
-        let given = |s: &Option<String>| s.as_ref().map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let given = |s: &Option<String>| {
+            s.as_ref()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
         Overrides {
             package_name: given(&req.package_name),
             save_to: given(&req.save_to),
@@ -79,15 +83,29 @@ pub struct Placement {
 
 /// Request beats rule beats default, field by field. `source` is where the link came
 /// from (its own URL, or the page it was found on); `date` fills `<date:...>`.
-pub fn place(link: &LinkInfo, source: &str, overrides: &Overrides, settings: &Settings, date: LocalDate) -> Placement {
+pub fn place(
+    link: &LinkInfo,
+    source: &str,
+    overrides: &Overrides,
+    settings: &Settings,
+    date: LocalDate,
+) -> Placement {
     let actions = apply_packagizer(&settings.packagizer, link, source);
     let automatic = package_name_for(&link.name);
     let ext = extension(&link.name);
 
-    let name_template = overrides.package_name.clone().or_else(|| actions.package_name.clone());
+    let name_template = overrides
+        .package_name
+        .clone()
+        .or_else(|| actions.package_name.clone());
     let package_name = name_template
         .map(|t| {
-            let values = Placeholders { host: &link.host, package: &automatic, ext, date };
+            let values = Placeholders {
+                host: &link.host,
+                package: &automatic,
+                ext,
+                date,
+            };
             expand_placeholders(&t, &values).trim().to_string()
         })
         .filter(|n| !n.is_empty())
@@ -98,8 +116,15 @@ pub fn place(link: &LinkInfo, source: &str, overrides: &Overrides, settings: &Se
         .clone()
         .or_else(|| actions.save_to.clone().filter(|s| !s.trim().is_empty()))
         .unwrap_or_else(|| settings.general.download_dir.clone());
-    let values = Placeholders { host: &link.host, package: &package_name, ext, date };
-    let save_to = expand_placeholders(&folder_template, &values).trim().to_string();
+    let values = Placeholders {
+        host: &link.host,
+        package: &package_name,
+        ext,
+        date,
+    };
+    let save_to = expand_placeholders(&folder_template, &values)
+        .trim()
+        .to_string();
 
     let chosen = (overrides.priority != Priority::Default).then_some(overrides.priority);
     Placement {
@@ -107,7 +132,10 @@ pub fn place(link: &LinkInfo, source: &str, overrides: &Overrides, settings: &Se
         save_to,
         link_priority: chosen.or(actions.priority).unwrap_or_default(),
         package_priority: overrides.priority,
-        auto_extract: overrides.auto_extract.or(actions.auto_extract).unwrap_or(settings.extraction.enabled),
+        auto_extract: overrides
+            .auto_extract
+            .or(actions.auto_extract)
+            .unwrap_or(settings.extraction.enabled),
         archive_password: overrides.archive_password.clone(),
         enabled: actions.enabled.unwrap_or(true),
         auto_start: overrides.auto_start || actions.auto_start == Some(true),

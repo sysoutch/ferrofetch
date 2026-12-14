@@ -24,13 +24,25 @@ pub fn sanitize_file_name(raw: &str) -> String {
 
     let cleaned: String = rest
         .chars()
-        .map(|c| if c.is_control() || FORBIDDEN_NAME_CHARS.contains(&c) { '_' } else { c })
+        .map(|c| {
+            if c.is_control() || FORBIDDEN_NAME_CHARS.contains(&c) {
+                '_'
+            } else {
+                c
+            }
+        })
         .collect();
-    let mut name = cleaned.trim_matches(' ').trim_end_matches(['.', ' ']).to_string();
+    let mut name = cleaned
+        .trim_matches(' ')
+        .trim_end_matches(['.', ' '])
+        .to_string();
 
     // "CON.tar.gz" is as reserved as "CON": Windows looks only at the part before the first dot.
     let stem = name.split('.').next().unwrap_or("").trim_end();
-    if RESERVED_DEVICE_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+    if RESERVED_DEVICE_NAMES
+        .iter()
+        .any(|r| r.eq_ignore_ascii_case(stem))
+    {
         name.insert(0, '_');
     }
 

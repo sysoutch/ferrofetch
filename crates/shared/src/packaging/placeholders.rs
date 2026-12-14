@@ -29,14 +29,22 @@ impl LocalDate {
     pub fn today() -> LocalDate {
         use chrono::Datelike;
         let now = chrono::Local::now();
-        LocalDate { year: now.year(), month: now.month(), day: now.day() }
+        LocalDate {
+            year: now.year(),
+            month: now.month(),
+            day: now.day(),
+        }
     }
 
     /// The local day of a moment in Unix seconds (today if it cannot be shown).
     pub fn of_unix(secs: i64) -> LocalDate {
         use chrono::{Datelike, TimeZone};
         match chrono::Local.timestamp_opt(secs, 0).single() {
-            Some(t) => LocalDate { year: t.year(), month: t.month(), day: t.day() },
+            Some(t) => LocalDate {
+                year: t.year(),
+                month: t.month(),
+                day: t.day(),
+            },
             None => LocalDate::today(),
         }
     }
@@ -78,7 +86,9 @@ fn value_of(token: &str, v: &Placeholders<'_>) -> Option<String> {
         HOST => Some(safe(v.host)),
         PACKAGE => Some(safe(v.package)),
         EXT => Some(safe(v.ext)),
-        _ => token.strip_prefix(DATE_PREFIX).map(|pattern| date(pattern, v.date)),
+        _ => token
+            .strip_prefix(DATE_PREFIX)
+            .map(|pattern| date(pattern, v.date)),
     }
 }
 
@@ -105,15 +115,30 @@ mod tests {
     use super::*;
 
     fn values<'a>(host: &'a str, package: &'a str, ext: &'a str) -> Placeholders<'a> {
-        Placeholders { host, package, ext, date: LocalDate { year: 2026, month: 3, day: 7 } }
+        Placeholders {
+            host,
+            package,
+            ext,
+            date: LocalDate {
+                year: 2026,
+                month: 3,
+                day: 7,
+            },
+        }
     }
 
     #[test]
     fn known_placeholders_are_replaced() {
         let v = values("example.org", "Movie", "iso");
-        assert_eq!(expand_placeholders("D:/<host>/<package>.<ext>", &v), "D:/example.org/Movie.iso");
+        assert_eq!(
+            expand_placeholders("D:/<host>/<package>.<ext>", &v),
+            "D:/example.org/Movie.iso"
+        );
         assert_eq!(expand_placeholders("<date:YYYY-MM-DD>", &v), "2026-03-07");
-        assert_eq!(expand_placeholders("x/<date:DD.MM.YYYY>/y", &v), "x/07.03.2026/y");
+        assert_eq!(
+            expand_placeholders("x/<date:DD.MM.YYYY>/y", &v),
+            "x/07.03.2026/y"
+        );
         // Unknown or unclosed: left as written.
         assert_eq!(expand_placeholders("<other> <host", &v), "<other> <host");
     }

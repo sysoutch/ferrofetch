@@ -5,7 +5,9 @@ use super::constants::{DEFAULT_PACKAGE_NAME, FIRST_COPY_NUMBER, MAX_EXTENSION_LE
 
 /// Extensions of archives that are split into numbered volumes (`movie.7z.001`) or that
 /// wrap another archive (`movie.tar.gz`); dropped together with the volume number.
-const ARCHIVE_EXTENSIONS: &[&str] = &["7z", "zip", "rar", "tar", "gz", "bz2", "xz", "zst", "lz", "cab", "arj"];
+const ARCHIVE_EXTENSIONS: &[&str] = &[
+    "7z", "zip", "rar", "tar", "gz", "bz2", "xz", "zst", "lz", "cab", "arj",
+];
 
 /// Compression layers over a tar: `a.tar.gz` is the package `a`, not `a.tar`.
 const TAR_LAYERS: &[&str] = &["gz", "bz2", "xz", "zst", "lz", "lzma", "z"];
@@ -108,7 +110,13 @@ fn strip_volume(name: &str) -> Option<&str> {
     if ext.len() == SPLIT_DIGITS && all_digits(&ext) {
         // `movie.7z.001`: the archive's own extension goes too.
         return Some(match split_extension(stem) {
-            (inner, Some(archive)) if ARCHIVE_EXTENSIONS.iter().any(|a| a.eq_ignore_ascii_case(archive)) => inner,
+            (inner, Some(archive))
+                if ARCHIVE_EXTENSIONS
+                    .iter()
+                    .any(|a| a.eq_ignore_ascii_case(archive)) =>
+            {
+                inner
+            }
             _ => stem,
         });
     }
@@ -126,7 +134,16 @@ mod tests {
 
     #[test]
     fn volumes_of_one_archive_share_a_name() {
-        for n in ["movie.part1.rar", "movie.PART02.rar", "movie.r00", "movie.z01", "movie.7z.001", "movie.001", "movie.zip", "movie.rar"] {
+        for n in [
+            "movie.part1.rar",
+            "movie.PART02.rar",
+            "movie.r00",
+            "movie.z01",
+            "movie.7z.001",
+            "movie.001",
+            "movie.zip",
+            "movie.rar",
+        ] {
             assert_eq!(package_name_for(n), "movie", "{n}");
         }
         assert_eq!(package_name_for("Movie.rar"), "Movie");
@@ -135,7 +152,10 @@ mod tests {
 
     #[test]
     fn separators_become_spaces() {
-        assert_eq!(package_name_for("My.Holiday__2024.part3.rar"), "My Holiday 2024");
+        assert_eq!(
+            package_name_for("My.Holiday__2024.part3.rar"),
+            "My Holiday 2024"
+        );
         assert_eq!(package_name_for("debian-13.iso"), "debian-13");
         // Nothing left: the default name.
         assert_eq!(package_name_for("..."), DEFAULT_PACKAGE_NAME);

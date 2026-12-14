@@ -6,5 +6,7 @@ use super::matching::matches;
 
 /// Whether any enabled rule matches the link.
 pub fn is_filtered(rules: &[FilterRule], link: &LinkInfo, source: &str) -> bool {
-    rules.iter().any(|r| r.enabled && matches(&r.when, link, source))
+    rules
+        .iter()
+        .any(|r| r.enabled && matches(&r.when, link, source))
 }

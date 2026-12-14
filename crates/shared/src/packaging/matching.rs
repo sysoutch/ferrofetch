@@ -18,7 +18,8 @@ const REGEX_CACHE_LIMIT: usize = 256;
 /// Every condition present holds; an empty set of conditions matches every link.
 /// `source` is the URL the link came from (for a link found on a page, the page).
 pub fn matches(c: &RuleConditions, link: &LinkInfo, source: &str) -> bool {
-    let text = |m: &Option<TextMatch>, value: &str| m.as_ref().is_none_or(|m| text_matches(m, value));
+    let text =
+        |m: &Option<TextMatch>, value: &str| m.as_ref().is_none_or(|m| text_matches(m, value));
     text(&c.file_name, &link.name)
         && text(&c.host, &link.host)
         && text(&c.source_url, source)
@@ -42,12 +43,16 @@ fn extension_matches(wanted: &[String], name: &str) -> bool {
     if wanted.is_empty() {
         return true;
     }
-    let Some((stem, ext)) = name.rsplit_once('.') else { return false };
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
     if stem.is_empty() {
         return false;
     }
     let ext = ext.to_lowercase();
-    wanted.iter().any(|w| w.trim().trim_start_matches('.').to_lowercase() == ext)
+    wanted
+        .iter()
+        .any(|w| w.trim().trim_start_matches('.').to_lowercase() == ext)
 }
 
 /// The whole of `text` matches `pattern`: `*` is any run of characters (also none), `?`
@@ -94,7 +99,10 @@ fn compiled(pattern: &str) -> Option<Regex> {
     if cache.len() >= REGEX_CACHE_LIMIT {
         cache.clear();
     }
-    let built = RegexBuilder::new(pattern).size_limit(REGEX_SIZE_LIMIT).build().ok();
+    let built = RegexBuilder::new(pattern)
+        .size_limit(REGEX_SIZE_LIMIT)
+        .build()
+        .ok();
     cache.insert(pattern.to_string(), built.clone());
     built
 }
@@ -120,13 +128,20 @@ mod tests {
         let text = "a".repeat(5_000);
         let started = std::time::Instant::now();
         assert!(!wildcard(&pattern, &text));
-        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
     fn huge_or_broken_patterns_do_not_compile() {
         assert!(compiled("(unclosed").is_none());
-        assert!(compiled(r"\w{1000}{1000}").is_none(), "beyond the size limit");
+        assert!(
+            compiled(r"\w{1000}{1000}").is_none(),
+            "beyond the size limit"
+        );
         assert!(compiled("^a.*z$").is_some());
     }
 

@@ -370,8 +370,10 @@ mod tests {
     }
 
     fn absurd() -> Settings {
-        let mut s = Settings::default();
-        s.revision = 41;
+        let mut s = Settings {
+            revision: 41,
+            ..Settings::default()
+        };
         s.general.max_downloads = 0;
         s.general.max_per_host = u32::MAX;
         s.general.max_chunks = 0;

@@ -8,7 +8,10 @@ use super::matching::matches;
 /// value stands, later rules only fill what is still unset.
 pub fn apply_packagizer(rules: &[PackagizerRule], link: &LinkInfo, source: &str) -> RuleActions {
     let mut out = RuleActions::default();
-    for rule in rules.iter().filter(|r| r.enabled && matches(&r.when, link, source)) {
+    for rule in rules
+        .iter()
+        .filter(|r| r.enabled && matches(&r.when, link, source))
+    {
         let then = &rule.then;
         fill(&mut out.save_to, &then.save_to);
         fill(&mut out.package_name, &then.package_name);
