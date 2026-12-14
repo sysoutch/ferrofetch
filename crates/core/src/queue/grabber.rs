@@ -93,7 +93,7 @@ impl GrabberState {
         self.intakes.insert(paste, OpenIntake { intake, pending: 0, told_password_kept: HashSet::new() });
     }
 
-    fn intake(&self, id: Option<u64>) -> Option<&Intake> {
+    pub fn intake(&self, id: Option<u64>) -> Option<&Intake> {
         id.and_then(|i| self.intakes.get(&i)).map(|o| &o.intake)
     }
 
@@ -177,8 +177,8 @@ impl Actor {
     }
 
     /// Puts the links not yet in either list into the Grabber at once, checking (or
-    /// unsupported, which is never checked), and starts their checks. Returns how many
-    /// were new.
+    /// unsupported, which is never checked), and starts their checks (a page its plugin
+    /// expands is crawled instead, see `on_expanded`). Returns how many were new.
     pub(super) fn take_in(&mut self, urls: Vec<Url>, intake: Intake) -> usize {
         let mut known = self.known_links();
         let fresh: Vec<Url> = urls.into_iter().filter(|u| known.insert(normalize_for_dedupe(u))).collect();
@@ -214,7 +214,7 @@ impl Actor {
             self.finish_link(id, Some(paste), placed, &mut grouper, &mut auto_add);
         }
         self.settle_leavers(&mut grouper);
-        self.spawn_checks(checks);
+        self.start_checks(checks);
         // Unsupported links are never auto added; the list stays empty.
         debug_assert!(auto_add.is_empty());
         count
@@ -272,7 +272,7 @@ impl Actor {
             self.finish_link(id, Some(paste), placed, &mut grouper, &mut auto_add);
         }
         self.settle_leavers(&mut grouper);
-        self.spawn_checks(checks);
+        self.start_checks(checks);
     }
 
     /// Normalised keys of every link in either list, for telling duplicates apart.
@@ -476,6 +476,26 @@ impl Actor {
         self.placed_for_good(id);
         if self.settings.grabber.auto_add && self.model.link(id).is_some_and(movable) {
             auto_add.push(id);
+        }
+    }
+
+    /// A page whose expansion found nothing to replace it (or that left the Grabber
+    /// meanwhile) stays as what it is: a web page, waiting, placed for good (a restart does not crawl it again; "check again"
+    /// does).
+    pub(super) fn keep_page(&mut self, id: LinkId) {
+        self.grabber.placed.remove(&id);
+        self.placed_for_good(id);
+        let Some(link) = self.model.link_mut(id) else { return };
+        link.availability = Availability::WebPage;
+        if link.state == LinkState::Checking {
+            link.state = LinkState::Queued;
+        }
+        let package = link.package_id;
+        self.touch_link(id);
+        // Moved to Downloads meanwhile, as `apply_check` does: its package is judged
+        // again now that the link no longer waits.
+        if !self.model.package(package).is_some_and(|p| p.list == ListKind::Grabber) {
+            self.affect(package);
         }
     }
 

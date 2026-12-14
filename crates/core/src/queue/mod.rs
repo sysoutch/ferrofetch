@@ -103,6 +103,9 @@ pub(crate) enum Internal {
     Warned(String),
     /// A page was read for file links (or could not be).
     Scanned { link: LinkId, gen: u64, found: Result<Vec<url::Url>, String> },
+    /// A page added to the Grabber was crawled for the links that replace it (or could
+    /// not be).
+    Expanded { link: LinkId, gen: u64, found: Result<crate::plugins::Crawled, String> },
     /// A finished checksum file was read from disk.
     ChecksumFile { link: LinkId, token: u64, text: Result<String, String> },
     /// A finished file was hashed against the checksum it is expected to have.

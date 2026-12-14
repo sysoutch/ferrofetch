@@ -1,17 +1,26 @@
-//! The video plugin (`tool_media`) on its own against the fake tool (`ferrofetch-faketool`):
-//! crawling a page into part links, checking parts, building the download job, and that
-//! nothing runs while video sites are off. Nothing here reaches the internet: the fake
-//! tool only looks at its arguments and URL, and the URLs point at a port nobody serves.
+//! The video plugin (`tool_media`) against the fake tool (`ferrofetch-faketool`): first
+//! on its own (crawling a page into part links, checking parts, building the download
+//! job, and that nothing runs while video sites are off), then in the engine, where a
+//! video page added to the Link Grabber becomes a package of its parts. Nothing here
+//! reaches the internet: the fake tool only looks at its arguments and URL, and the URLs
+//! point at a port nobody serves.
+
+mod common;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use common::{all_finished, harness, until_on, wait_for, Harness};
 use ferrofetch_core::plugins::tool_media::{download_args, LIVE_NOT_SUPPORTED};
 use ferrofetch_core::plugins::{
     HostPlugin, PluginContext, PluginError, Resolved, ToolJob, ToolMedia, ToolSlot, FEATURE_OFF,
 };
+use ferrofetch_core::storage::Store;
 use ferrofetch_shared::links::{with_media_part, MediaPart};
-use ferrofetch_shared::{Availability, Settings, VideoParts};
+use ferrofetch_shared::{
+    AddLinksRequest, Availability, EngineEvent, LinkInfo, LinkState, ListKind, Notice,
+    PackageInfo, Priority, Selection, Settings, Snapshot, VideoParts,
+};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::Value;
 use tempfile::TempDir;
@@ -405,4 +414,320 @@ async fn a_tool_path_that_is_not_full_is_never_started() {
         matches!(&err, PluginError::Failed(reason) if reason.contains("not a full path")),
         "{err:?}"
     );
+}
+
+// ---------------------------------------------------------------- in the Link Grabber
+
+/// The fragments of the three part links of a video, in order.
+const THREE_FRAGMENTS: [&str; 3] = [
+    "#ferrofetch-part=video",
+    "#ferrofetch-part=audio",
+    "#ferrofetch-part=thumbnail",
+];
+/// The prefix of a tool download's work folder (`tool_work_dir`).
+const WORK_FOLDER_PREFIX: &str = ".ferrofetch-tool-";
+/// How often the list database is looked at while waiting for a save.
+const STORE_POLL: Duration = Duration::from_millis(20);
+
+/// Video sites on with the fake tool, the test site listed and `parts` chosen; links
+/// wait in the Grabber to be confirmed.
+async fn video_on(h: &Harness, parts: VideoParts) {
+    let video = settings(parts).video;
+    h.settings(|s| {
+        s.video = video;
+        s.grabber.auto_add = false;
+    })
+    .await;
+}
+
+/// A paste of `text` with nothing chosen.
+fn paste(text: &str) -> AddLinksRequest {
+    AddLinksRequest {
+        text: text.into(),
+        save_to: None,
+        package_name: None,
+        archive_password: None,
+        priority: Priority::Default,
+        auto_extract: None,
+        auto_start: false,
+    }
+}
+
+/// No link is being checked or crawled any more, and `count` links exist.
+async fn settled(h: &mut Harness, count: usize) -> Snapshot {
+    h.until(&format!("{count} links settled"), |s| {
+        s.links.len() == count && s.links.iter().all(|l| l.state != LinkState::Checking)
+    })
+    .await
+}
+
+fn grabber_package<'a>(snap: &'a Snapshot, name: &str) -> &'a PackageInfo {
+    snap.packages
+        .iter()
+        .find(|p| p.list == ListKind::Grabber && p.name == name)
+        .unwrap_or_else(|| panic!("no Grabber package {name}: {:?}", snap.packages))
+}
+
+fn links_of<'a>(snap: &'a Snapshot, p: &PackageInfo) -> Vec<&'a LinkInfo> {
+    p.links
+        .iter()
+        .map(|id| snap.links.iter().find(|l| l.id == *id).unwrap())
+        .collect()
+}
+
+fn names_of(snap: &Snapshot, p: &PackageInfo) -> Vec<String> {
+    links_of(snap, p).iter().map(|l| l.name.clone()).collect()
+}
+
+/// Every file under `dir`, at any depth, but none in the engine's own data folder.
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|n| n == "engine") {
+            continue;
+        }
+        if path.is_dir() {
+            out.extend(files_under(&path));
+        } else {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// How many links the list database holds right now, read beside the running engine
+/// (the database lets a reader in while it writes).
+fn stored_links(h: &Harness) -> usize {
+    let store = Store::open(&h.data.path().join("engine")).unwrap();
+    store.load().unwrap().links.len()
+}
+
+#[tokio::test]
+async fn a_video_page_becomes_a_package_of_its_parts() {
+    let mut h = harness().await;
+    video_on(&h, three_parts()).await;
+    h.engine.add_links(paste(page("/watch/a", None).as_str())).await.unwrap();
+    let snap = settled(&mut h, 3).await;
+    let p = grabber_package(&snap, "Clip a");
+    assert_eq!(names_of(&snap, p), ["Clip a.mp4", "Clip a.m4a", "Clip a.jpg"]);
+    for (l, fragment) in links_of(&snap, p).iter().zip(THREE_FRAGMENTS) {
+        assert_eq!(l.availability, Availability::Online, "{}", l.name);
+        assert!(l.url.ends_with(fragment), "{}", l.url);
+    }
+    assert_eq!(snap.packages.len(), 1, "{:?}", snap.packages);
+    assert!(
+        snap.links.iter().all(|l| l.url.contains('#')),
+        "the page link is left: {:?}",
+        snap.links
+    );
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_playlist_becomes_one_package_named_after_it() {
+    let mut h = harness().await;
+    video_on(&h, video_only()).await;
+    h.engine.add_links(paste(page("/list/3", None).as_str())).await.unwrap();
+    let snap = settled(&mut h, 3).await;
+    let p = grabber_package(&snap, "List 3");
+    assert_eq!(names_of(&snap, p), ["Clip v1.mp4", "Clip v2.mp4", "Clip v3.mp4"]);
+    assert_eq!(snap.packages.len(), 1, "{:?}", snap.packages);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_users_package_name_and_folder_win() {
+    let mut h = harness().await;
+    video_on(&h, three_parts()).await;
+    let mine = h.data.path().join("mine");
+    let req = AddLinksRequest {
+        package_name: Some("Mine".into()),
+        save_to: Some(mine.display().to_string()),
+        ..paste(page("/watch/a", None).as_str())
+    };
+    h.engine.add_links(req).await.unwrap();
+    let snap = settled(&mut h, 3).await;
+    let p = grabber_package(&snap, "Mine");
+    assert_eq!(p.save_to, mine.display().to_string());
+    assert_eq!(names_of(&snap, p), ["Clip a.mp4", "Clip a.m4a", "Clip a.jpg"]);
+    assert_eq!(snap.packages.len(), 1, "{:?}", snap.packages);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn adding_the_same_video_again_adds_nothing() {
+    let mut h = harness().await;
+    video_on(&h, three_parts()).await;
+    let url = page("/watch/a", None).to_string();
+    h.engine.add_links(paste(&url)).await.unwrap();
+    let before = settled(&mut h, 3).await;
+    h.engine.add_links(paste(&url)).await.unwrap();
+    // The page link is there until its crawl ends; then its parts are all known.
+    let after = settled(&mut h, 3).await;
+    let ids = |s: &Snapshot| s.links.iter().map(|l| l.id).collect::<Vec<_>>();
+    assert_eq!(ids(&after), ids(&before));
+    assert_eq!(after.packages.len(), 1, "{:?}", after.packages);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn parts_download_into_the_package_folder() {
+    let mut h = harness().await;
+    video_on(&h, three_parts()).await;
+    h.engine.add_links(paste(page("/watch/a", None).as_str())).await.unwrap();
+    let snap = settled(&mut h, 3).await;
+    let folder = PathBuf::from(&grabber_package(&snap, "Clip a").save_to);
+    h.engine.confirm(Selection::default()).await.unwrap();
+    h.engine.start().await;
+    h.until("all parts finished", all_finished).await;
+    for name in ["Clip a.mp4", "Clip a.m4a", "Clip a.jpg"] {
+        assert!(folder.join(name).is_file(), "{name} in {}", folder.display());
+    }
+    assert_eq!(folder, h.downloads);
+    let left: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(WORK_FOLDER_PREFIX))
+        .collect();
+    assert!(left.is_empty(), "work folders left: {left:?}");
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_evil_title_stays_in_the_package_folder() {
+    let mut h = harness().await;
+    video_on(&h, three_parts()).await;
+    let before = files_under(h.data.path());
+    h.engine.add_links(paste(page("/evil", None).as_str())).await.unwrap();
+    let snap = settled(&mut h, 3).await;
+    assert_eq!(snap.packages.len(), 1, "{:?}", snap.packages);
+    let folder = PathBuf::from(&snap.packages[0].save_to);
+    h.engine.confirm(Selection::default()).await.unwrap();
+    h.engine.start().await;
+    h.until("all parts finished", all_finished).await;
+    let new: Vec<PathBuf> = files_under(h.data.path())
+        .into_iter()
+        .filter(|f| !before.contains(f))
+        .collect();
+    assert_eq!(new.len(), 3, "{new:?}");
+    for file in &new {
+        assert_eq!(file.parent(), Some(folder.as_path()), "{}", file.display());
+    }
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_page_that_cannot_be_read_stays_with_a_warning() {
+    let mut h = harness().await;
+    video_on(&h, three_parts()).await;
+    let mut rx = h.engine.subscribe();
+    let url = page("/gone", None).to_string();
+    h.engine.add_links(paste(&url)).await.unwrap();
+    let warning = wait_for(&mut rx, |e| {
+        matches!(e, EngineEvent::Notice(Notice::Warning { text }) if text.contains("could not be read"))
+    })
+    .await;
+    let EngineEvent::Notice(Notice::Warning { text }) = warning else { unreachable!() };
+    assert!(text.starts_with(&url), "{text}");
+    let snap = settled(&mut h, 1).await;
+    let l = &snap.links[0];
+    assert_eq!((&l.state, l.availability), (&LinkState::Queued, Availability::WebPage));
+    assert_eq!(l.url, url);
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn with_the_feature_off_the_tool_is_never_started() {
+    let mut h = harness().await;
+    video_on(&h, three_parts()).await;
+    h.settings(|s| s.video.enabled = false).await;
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("calls.log");
+    h.engine.add_links(paste(page("/watch/a", Some(&log)).as_str())).await.unwrap();
+    // Checked as any web link: nothing serves the port, so it is not online.
+    let snap = settled(&mut h, 1).await;
+    assert_ne!(snap.links[0].availability, Availability::Online);
+    assert!(snap.packages.iter().all(|p| p.name != "Clip a"), "{:?}", snap.packages);
+    assert!(!log.exists(), "the tool ran while video sites were off");
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn switching_off_fails_queued_parts_with_a_reason() {
+    let mut h = harness().await;
+    video_on(&h, three_parts()).await;
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("calls.log");
+    h.engine.add_links(paste(page("/watch/a", Some(&log)).as_str())).await.unwrap();
+    settled(&mut h, 3).await;
+    h.engine.confirm(Selection::default()).await.unwrap();
+    h.settings(|s| s.video.enabled = false).await;
+    h.engine.start().await;
+    let snap = h
+        .until("all parts failed", |s| {
+            s.links.len() == 3
+                && s.links.iter().all(|l| matches!(&l.state, LinkState::Failed { .. }))
+        })
+        .await;
+    for l in &snap.links {
+        let LinkState::Failed { reason } = &l.state else { unreachable!() };
+        assert!(reason.contains("Video sites are switched off"), "{reason}");
+    }
+    // The crawl asked the tool once; no download was ever started.
+    let calls = log_lines(&log);
+    assert!(!calls.is_empty());
+    for call in &calls {
+        let args = call["args"].as_array().unwrap();
+        assert!(args.iter().any(|a| a == "--dump-single-json"), "{call}");
+    }
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_cut_off_expansion_resumes_after_a_restart() {
+    let h = harness().await;
+    video_on(&h, three_parts()).await;
+    h.engine.add_links(paste(page("/watch/a", None).as_str())).await.unwrap();
+    // The engine saves the page link right after the paste; once the database has it,
+    // the process is killed, most likely while the crawl still runs.
+    let deadline = Instant::now() + common::WAIT;
+    while stored_links(&h) == 0 {
+        assert!(Instant::now() < deadline, "the page link was never saved");
+        tokio::time::sleep(STORE_POLL).await;
+    }
+    h.engine.abort_for_tests().await;
+    let engine = h.reopen().await;
+    let mut rx = engine.subscribe();
+    let snap = until_on(&engine, &mut rx, "the parts in their package", |s| {
+        s.links.len() == 3
+            && s.links.iter().all(|l| l.state != LinkState::Checking)
+            && s.packages.iter().any(|p| p.name == "Clip a")
+    })
+    .await;
+    assert_eq!(
+        names_of(&snap, grabber_package(&snap, "Clip a")),
+        ["Clip a.mp4", "Clip a.m4a", "Clip a.jpg"]
+    );
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn auto_add_and_auto_start_reach_the_parts() {
+    let mut h = harness().await;
+    video_on(&h, three_parts()).await;
+    h.settings(|s| s.grabber.auto_add = true).await;
+    let req = AddLinksRequest {
+        auto_start: true,
+        ..paste(page("/watch/a", None).as_str())
+    };
+    h.engine.add_links(req).await.unwrap();
+    let snap = h
+        .until("three parts finished", |s| s.links.len() == 3 && all_finished(s))
+        .await;
+    assert!(snap
+        .packages
+        .iter()
+        .all(|p| p.list == ListKind::Downloads && p.name == "Clip a"));
+    h.engine.shutdown().await;
 }

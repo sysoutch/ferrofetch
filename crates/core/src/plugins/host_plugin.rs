@@ -118,6 +118,11 @@ pub trait HostPlugin: Send + Sync {
     /// The engine's settings, at start and after every change. Cheap and never blocks:
     /// called on the engine task. A plugin that reads no settings ignores it.
     fn settings_changed(&self, _settings: &Settings) {}
+    /// Whether `url` is a page to crawl as soon as it is added (its links replace it in
+    /// the Link Grabber), not a file to check. Cheap: called on the engine task.
+    fn expands(&self, _url: &Url) -> bool {
+        false
+    }
     /// The file links found behind `url` (a folder or page), in page order.
     async fn crawl(&self, cx: &PluginContext, url: &Url) -> Result<Vec<Url>, PluginError>;
     /// `crawl`, with the name the page gives its links together. Plugins whose pages

@@ -1,5 +1,6 @@
 //! Grabber actions on single links: reading a web page for the files it links to,
-//! taking a page as a file after all, and checking links again (also at startup, for
+//! replacing a page its plugin expands (a video page) by the links it holds, taking a
+//! page as a file after all, and checking links again (also at startup, for
 //! links whose check the last shutdown cut off).
 
 use ferrofetch_shared::{Availability, EngineEvent, LinkId, LinkState, ListKind, Notice, Selection};
@@ -10,6 +11,8 @@ use super::grabber::Intake;
 use super::grouper::Grouper;
 use crate::links::strip_url_credentials;
 use crate::packaging::Overrides;
+use crate::plugins::Crawled;
+use crate::transfer::sanitize_file_name;
 
 impl Actor {
     /// For a Grabber link the check found to be a web page: its plugin reads the page off
@@ -60,6 +63,49 @@ impl Actor {
         }
         if let Some(text) = warning {
             self.emit(EngineEvent::Notice(Notice::Warning { text }));
+        }
+        self.after_grabber_change(Vec::new());
+    }
+
+    /// A page added to the Grabber that its plugin expands (see `start_checks`) is
+    /// replaced by the links found on it, taken in as a paste with the page's paste's
+    /// choices: the user's folder, package name, priority and auto start hold, and the
+    /// package is named after the page only when the user named none. With none found,
+    /// or the page unreadable, the page stays as a web page and the user is told why.
+    pub(super) fn on_expanded(&mut self, id: LinkId, gen: u64, found: Result<Crawled, String>) {
+        let Some(paste) = self.grabber.take_report(id, gen) else { return };
+        // Read before the paste's count is closed: a paste with nothing left to check
+        // is forgotten at the end of this change.
+        let overrides = self.grabber.intake(paste).map(|i| i.overrides.clone()).unwrap_or_default();
+        if let Some(paste) = paste {
+            self.grabber.finish_one(paste);
+        }
+        let Some(link) = self.model.link(id).cloned() else { return self.after_grabber_change(Vec::new()) };
+        let in_grabber = self.model.package(link.package_id).is_some_and(|p| p.list == ListKind::Grabber);
+        let warning = match found {
+            Ok(crawled) if !crawled.links.is_empty() && in_grabber => {
+                let mut overrides = overrides;
+                if overrides.package_name.is_none() {
+                    // A plugin is outside code: the name it gives is made safe like a
+                    // file name before it names a package (and its folder).
+                    overrides.package_name =
+                        crawled.package_name.as_deref().map(sanitize_file_name).filter(|n| !n.trim().is_empty());
+                }
+                self.take_in(crawled.links, Intake::new(overrides, Some(link.url.clone()), None));
+                let mut grouper = Grouper::new(&self.model, ListKind::Grabber);
+                self.drop_grabber_link(id, &mut grouper);
+                self.settle_leavers(&mut grouper);
+                return self.after_grabber_change(Vec::new());
+            }
+            Ok(crawled) if crawled.links.is_empty() => Some(format!("No videos were found on {}.", link.url)),
+            // Moved out of the Grabber meanwhile: nothing replaces it there.
+            Ok(_) => None,
+            Err(e) => Some(format!("{} could not be read: {e}", link.url)),
+        };
+        self.keep_page(id);
+        if let Some(text) = warning {
+            // Neither the page nor the plugin's reason names a login typed into a link.
+            self.emit(EngineEvent::Notice(Notice::Warning { text: strip_url_credentials(&text) }));
         }
         self.after_grabber_change(Vec::new());
     }
@@ -140,7 +186,7 @@ impl Actor {
             }
             self.touch_link(id);
         }
-        self.spawn_checks(checks);
+        self.start_checks(checks);
     }
 
     fn in_grabber(&self, id: LinkId) -> bool {

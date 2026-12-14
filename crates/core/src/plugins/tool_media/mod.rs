@@ -246,6 +246,11 @@ impl HostPlugin for ToolMedia {
         video.enabled && !video.tool_path.is_empty() && host_listed(host, &video.hosts)
     }
 
+    fn expands(&self, url: &Url) -> bool {
+        // A video page, not one of its parts: its parts are what is downloaded.
+        self.handles(url) && media_part(url).is_none()
+    }
+
     fn rules(&self, _host: &str) -> HostRules {
         HostRules {
             max_chunks: Some(TOOL_CHUNKS),

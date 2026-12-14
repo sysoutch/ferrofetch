@@ -1,5 +1,6 @@
 //! The work behind the grabber that must not run on the engine task: online checks of
-//! new links and reading a page for file links. Each runs in its own task and reports
+//! new links, reading a page for file links, and crawling a page that is replaced by
+//! what it holds (a video page by its parts). Each runs in its own task and reports
 //! back with the generation it was started with, so a report for a link that was checked
 //! again, removed or changed meanwhile is recognised and dropped.
 
@@ -18,7 +19,7 @@ use super::actor::Actor;
 use super::{Clients, Internal, Msg};
 use crate::constants::CHECK_REPORT_MS;
 use crate::links::Checker;
-use crate::plugins::{CheckResult, PluginContext, Registry};
+use crate::plugins::{CheckResult, Crawled, HostPlugin, PluginContext, Registry};
 use crate::storage::{lookup_login, SecretStore};
 use crate::transfer::{checksum_from_url, file_name_from_response};
 
@@ -40,6 +41,21 @@ struct Tools {
 }
 
 impl Actor {
+    /// Starts what each `(link, generation, url)` needs: a page its plugin `expands` is
+    /// crawled for the links that replace it, any other link is checked.
+    pub(super) fn start_checks(&self, items: Vec<(LinkId, u64, Url)>) {
+        let (pages, files): (Vec<_>, Vec<_>) = items.into_iter().partition(|(_, _, url)| self.expands(url));
+        for (link, gen, url) in pages {
+            self.spawn_expand(link, gen, url);
+        }
+        self.spawn_checks(files);
+    }
+
+    /// Whether `url`'s plugin takes it as a page to crawl, not a file to check.
+    fn expands(&self, url: &Url) -> bool {
+        self.registry.find(url).is_some_and(|p| p.expands(url))
+    }
+
     /// Checks each `(link, generation, url)` in one task, within the checker's limits.
     pub(super) fn spawn_checks(&self, items: Vec<(LinkId, u64, Url)>) {
         if items.is_empty() {
@@ -55,6 +71,16 @@ impl Actor {
         self.spawn(async move {
             let found = scan(&tools, &url).await;
             send(&tools.report, Internal::Scanned { link, gen, found });
+        });
+    }
+
+    /// Crawls the page `url`, which its plugin `expands`, for the links (and the name)
+    /// that replace it; see `on_expanded`.
+    pub(super) fn spawn_expand(&self, link: LinkId, gen: u64, url: Url) {
+        let tools = self.tools();
+        self.spawn(async move {
+            let found = expand(&tools, &url).await;
+            send(&tools.report, Internal::Expanded { link, gen, found });
         });
     }
 
@@ -127,6 +153,28 @@ async fn run_checks(items: Vec<(LinkId, u64, Url)>, tools: Tools) {
 
 /// The page's file links, or why they could not be read.
 async fn scan(tools: &Tools, url: &Url) -> Result<Vec<Url>, String> {
+    let (plugin, cx) = plugin_for(tools, url).await?;
+    match AssertUnwindSafe(plugin.crawl(&cx, url)).catch_unwind().await {
+        Ok(Ok(found)) => Ok(found),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("Reading the page stopped unexpectedly".into()),
+    }
+}
+
+/// The links behind a page added to the Grabber and the name the page gives them, or
+/// why they could not be read.
+async fn expand(tools: &Tools, url: &Url) -> Result<Crawled, String> {
+    let (plugin, cx) = plugin_for(tools, url).await?;
+    match AssertUnwindSafe(plugin.crawl_named(&cx, url)).catch_unwind().await {
+        Ok(Ok(found)) => Ok(found),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("Reading the page stopped unexpectedly".into()),
+    }
+}
+
+/// The plugin for `url` and what it is lent for one call: the current client and the
+/// stored login for the link's host.
+async fn plugin_for(tools: &Tools, url: &Url) -> Result<(Arc<dyn HostPlugin>, PluginContext), String> {
     let Some(plugin) = tools.registry.find(url) else {
         return Err(format!("This type of link is not supported ({}://)", url.scheme()));
     };
@@ -134,11 +182,7 @@ async fn scan(tools: &Tools, url: &Url) -> Result<Vec<Url>, String> {
     let logins = logins_for(tools, HashSet::from([host.clone()])).await;
     let client = tools.clients.pick().await.map_err(str::to_string)?;
     let cx = PluginContext { client, basic_auth: logins.get(&host).cloned(), download: None };
-    match AssertUnwindSafe(plugin.crawl(&cx, url)).catch_unwind().await {
-        Ok(Ok(found)) => Ok(found),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("Reading the page stopped unexpectedly".into()),
-    }
+    Ok((plugin, cx))
 }
 
 /// Stored logins for the hosts that have one. The credential store may block, so it is

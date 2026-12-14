@@ -301,6 +301,7 @@ impl Actor {
             Internal::Warned(text) => self.emit(EngineEvent::Notice(Notice::Warning { text })),
             Internal::SecretStore { problem } => self.on_secret_store(problem),
             Internal::Scanned { link, gen, found } => self.on_scanned(link, gen, found),
+            Internal::Expanded { link, gen, found } => self.on_expanded(link, gen, found),
             Internal::ChecksumFile { link, token, text } => self.on_checksum_file(link, token, text),
             Internal::Verified { link, token, outcome } => self.on_verified(link, token, outcome),
             Internal::ExtractProgress { run, percent } => self.on_extract_progress(run, percent),
