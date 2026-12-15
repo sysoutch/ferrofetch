@@ -628,8 +628,8 @@ impl Actor {
         let mut settings = (*self.settings).clone();
         settings.extraction.passwords.push(password);
         settings.revision = ferrofetch_shared::next_revision(settings.revision);
-        self.settings = Arc::new(settings);
-        self.registry.settings_changed(&self.settings);
+        let old = std::mem::replace(&mut self.settings, Arc::new(settings));
+        self.settings_to_plugins(&old.video);
         self.save_settings_file().await;
         self.emit(EngineEvent::SettingsChanged(Box::new((*self.settings).clone())));
     }

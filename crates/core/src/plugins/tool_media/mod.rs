@@ -201,6 +201,26 @@ impl Drop for SharedLookup<'_> {
     }
 }
 
+/// Whether the plugin takes `url` under `video`: the feature is on, the tool is set and
+/// the link's host is on the list.
+fn takes(video: &VideoSettings, url: &Url) -> bool {
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    video.enabled && !video.tool_path.is_empty() && host_listed(host, &video.hosts)
+}
+
+/// Whether a run of the tool for `url` started under `old` must end now that the
+/// settings are `new`: the plugin no longer takes the link (video sites off, its host
+/// off the list, no tool), or the tool is another program. Ended at once, the user's
+/// "off" also stops a download that would otherwise run for hours.
+pub fn tool_run_outdated(old: &VideoSettings, new: &VideoSettings, url: &Url) -> bool {
+    !takes(new, url) || old.tool_path != new.tool_path
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     // Only plain maps are kept behind these locks; a panic cannot leave them inconsistent.
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -236,14 +256,7 @@ impl HostPlugin for ToolMedia {
     }
 
     fn handles(&self, url: &Url) -> bool {
-        if !matches!(url.scheme(), "http" | "https") {
-            return false;
-        }
-        let Some(host) = url.host_str() else {
-            return false;
-        };
-        let video = self.video();
-        video.enabled && !video.tool_path.is_empty() && host_listed(host, &video.hosts)
+        takes(&self.video(), url)
     }
 
     fn expands(&self, url: &Url) -> bool {
@@ -385,6 +398,25 @@ mod tests {
         assert!(!plugin.handles(&url("ftp://video.example/w")));
         plugin.settings_changed(&settings(true, "C:\\t\\yt-dlp.exe", &["other.example"]));
         assert!(!plugin.handles(&page));
+    }
+
+    #[test]
+    fn a_tool_run_is_outdated_when_the_settings_drop_it() {
+        let on = settings(true, "C:\\t\\yt-dlp.exe", &["video.example"]).video;
+        let part = url("https://www.video.example/w#ferrofetch-part=video");
+        let with = |change: fn(&mut VideoSettings)| {
+            let mut new = on.clone();
+            change(&mut new);
+            tool_run_outdated(&on, &new, &part)
+        };
+        assert!(!with(|_| {}));
+        // Changes that leave the run as it is: the parts chosen, the quality, ffmpeg.
+        assert!(!with(|v| v.parts.audio = !v.parts.audio));
+        assert!(!with(|v| v.hosts.push("other.example".into())));
+        assert!(with(|v| v.enabled = false));
+        assert!(with(|v| v.hosts = vec!["other.example".into()]));
+        assert!(with(|v| v.tool_path = "C:\\other\\yt-dlp.exe".into()));
+        assert!(with(|v| v.tool_path.clear()));
     }
 
     #[test]

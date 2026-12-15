@@ -4,13 +4,17 @@
 use std::sync::Arc;
 
 use ferrofetch_shared::{
-    next_revision, normalize_settings, stale_proxy_passwords, EngineEvent, Notice, Settings, SETTINGS_CHANGED_MEANWHILE,
+    next_revision, normalize_settings, stale_proxy_passwords, EngineEvent, LinkId, LinkState, Notice, Settings,
+    VideoSettings, SETTINGS_CHANGED_MEANWHILE,
 };
+use ferrofetch_shared::links::media_part;
+use url::Url;
 
-use super::actor::Actor;
+use super::actor::{Actor, Intent};
 use super::grabber::checker_for;
 use super::secrets_watch::PROBE_KEY;
 use crate::error::EngineError;
+use crate::plugins::tool_media::tool_run_outdated;
 use crate::storage::{proxy_key, remove_login, save_settings, set_login};
 
 /// What `set_proxy_password` answers for a proxy that has no host.
@@ -42,9 +46,9 @@ impl Actor {
             // Checks already running finish under the old limits; new ones use these.
             self.grabber.checker = Arc::new(checker_for(&new));
         }
-        self.settings = Arc::new(new);
+        let old = std::mem::replace(&mut self.settings, Arc::new(new));
         // Plugins see the change before anything below schedules or checks a link.
-        self.registry.settings_changed(&self.settings);
+        self.settings_to_plugins(&old.video);
         // A password goes only once the settings without its entry are on disk: if the
         // file could not be written, a restart would bring the entry back, and its
         // password must still be there (the failed write is already a warning).
@@ -68,6 +72,32 @@ impl Actor {
         // Raised limits start more transfers now; lowered ones let running ones finish.
         self.schedule();
         Ok(())
+    }
+
+    /// Hands the current settings to the plugins, after every change of them. A video
+    /// download running under the old settings that the new ones no longer allow (video
+    /// sites switched off, its host taken off the list, another tool) is ended now, with
+    /// its whole process tree, and queued again: its next start fails with the reason,
+    /// or runs the new tool. Otherwise it would run on until it ends by itself, maybe
+    /// for hours after the user switched video sites off. HTTP downloads are untouched.
+    pub(super) fn settings_to_plugins(&mut self, old_video: &VideoSettings) {
+        self.registry.settings_changed(&self.settings);
+        if *old_video == self.settings.video {
+            return;
+        }
+        let outdated: Vec<LinkId> = self
+            .running
+            .keys()
+            .copied()
+            .filter(|id| {
+                let url = self.model.link(*id).and_then(|l| Url::parse(&l.url).ok());
+                // Only the video plugin's parts run the tool; nothing else is touched.
+                url.is_some_and(|url| {
+                    media_part(&url).is_some() && tool_run_outdated(old_video, &self.settings.video, &url)
+                })
+            })
+            .collect();
+        self.stop_runs(&outdated, Intent::Requeue, LinkState::Queued);
     }
 
     /// Deletes the stored passwords of proxy addresses no entry uses any more, off the
@@ -127,8 +157,8 @@ impl Actor {
         match result {
             Ok(Ok(mut settings)) => {
                 settings.revision = next_revision(self.settings.revision);
-                self.settings = Arc::new(settings);
-                self.registry.settings_changed(&self.settings);
+                let old = std::mem::replace(&mut self.settings, Arc::new(settings));
+                self.settings_to_plugins(&old.video);
                 self.save_settings_file().await;
                 self.emit(EngineEvent::SettingsChanged(Box::new((*self.settings).clone())));
                 Ok(())

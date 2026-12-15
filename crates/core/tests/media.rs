@@ -811,3 +811,65 @@ async fn check_again_keeps_the_folder_of_the_pages_package() {
     assert_eq!(names_of(&snap, p), ["Clip a.mp4"]);
     h.engine.shutdown().await;
 }
+
+/// Steps of a download slow enough to be running when the settings change under it.
+const SLOW_STEPS: u64 = 200;
+const SLOW_STEP_MS: u64 = 50;
+/// After the tool was ended, its heartbeat child's file is looked at this long apart.
+const HEARTBEAT_CHECKS: [Duration; 2] = [Duration::from_millis(300), Duration::from_millis(600)];
+const HEARTBEAT_FILE: &str = "heartbeat.txt";
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// The heartbeat child in `dir` is gone: its file does not grow any more.
+async fn assert_heartbeat_stopped(dir: &Path) {
+    let heartbeat = dir.join(HEARTBEAT_FILE);
+    let before = file_len(&heartbeat);
+    let start = Instant::now();
+    for check in HEARTBEAT_CHECKS {
+        tokio::time::sleep(check.saturating_sub(start.elapsed())).await;
+        assert_eq!(file_len(&heartbeat), before, "the tool still runs after {check:?}");
+    }
+}
+
+#[tokio::test]
+async fn settings_that_drop_a_running_video_stop_its_tool_now() {
+    // Video sites switched off, and the video's host taken off the list: either way the
+    // running tool (and the child it started) ends at once, and the part fails with why.
+    let changes: [fn(&mut Settings); 2] = [
+        |s| s.video.enabled = false,
+        |s| s.video.hosts = vec!["other.example".into()],
+    ];
+    for change in changes {
+        let mut h = harness().await;
+        video_on(&h, video_only()).await;
+        let beat = TempDir::new().unwrap();
+        let encoded = utf8_percent_encode(&beat.path().to_string_lossy(), NON_ALPHANUMERIC).to_string();
+        let raw = format!(
+            "{SITE}/watch/a?steps={SLOW_STEPS}&step_ms={SLOW_STEP_MS}&child=1&beat_dir={encoded}"
+        );
+        h.engine.add_links(paste(&raw)).await.unwrap();
+        h.until("the part in place of the page", |s| {
+            s.links.len() == 1 && s.links[0].url.contains('#') && s.links[0].state != LinkState::Checking
+        })
+        .await;
+        h.engine.confirm(Selection::default()).await.unwrap();
+        h.engine.start().await;
+        let heartbeat = beat.path().join(HEARTBEAT_FILE);
+        let deadline = Instant::now() + common::WAIT;
+        while file_len(&heartbeat) == 0 {
+            assert!(Instant::now() < deadline, "the tool's child never started");
+            tokio::time::sleep(STORE_POLL).await;
+        }
+        h.settings(change).await;
+        assert_heartbeat_stopped(beat.path()).await;
+        let snap = h
+            .until("the part failed", |s| matches!(&s.links[0].state, LinkState::Failed { .. }))
+            .await;
+        let LinkState::Failed { reason } = &snap.links[0].state else { unreachable!() };
+        assert!(reason.contains("Video sites are switched off"), "{reason}");
+        h.engine.shutdown().await;
+    }
+}
