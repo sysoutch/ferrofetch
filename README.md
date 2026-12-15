@@ -49,6 +49,24 @@ any test. The details are in
 Not there yet: plugins for hosting sites, FTP and streams, and builds that have been
 tried on Linux or macOS (they are compiled, but nobody has run them).
 
+## Video sites
+
+Ferrofetch can hand pages of video sites to yt-dlp, a separate program that you add yourself in Settings, Video sites. It can be found on
+your computer, chosen as a file, or downloaded by Ferrofetch from yt-dlp's official
+releases, in which case the file is checked against the SHA-256 sums published with the
+release and is not kept if it does not match. This is **off by default**: nothing runs
+yt-dlp until you switch it on, and only links to the hosts on the page's list go to it.
+
+- **What can be fetched:** the video, the audio on its own, subtitles in the languages
+  you list, the thumbnail and the description, each as its own entry in the Link
+  Grabber, for single videos and for playlists. The quality can be capped at 1080p or
+  720p, and ffmpeg can be named for formats that need merging.
+- **What is not there:** signing in to a site, live streams, fetching ffmpeg for you,
+  and automatic updates of yt-dlp (there is a "Check for update" button for the copy
+  Ferrofetch downloaded).
+
+yt-dlp has its own licence, and you are responsible for what you download with it.
+
 ## Screenshots
 
 The screenshots show the interface with built-in demo data.
@@ -111,12 +129,18 @@ cargo run -p ferrofetch-testserver -- --port 8765 --dir <folder>
 It serves every file in the folder; `.html` files are served as web pages, and files in
 a `no-range` subfolder are served without range support.
 
+The video-site tests never run the real yt-dlp: they run `ferrofetch-faketool`, a
+stand-in built only with the `test-util` feature of `ferrofetch-core`
+(`cargo build -p ferrofetch-core --features test-util --bin ferrofetch-faketool`),
+which answers from the URL it is given and never opens a network connection.
+
 ## How it was checked
 
 The real app was driven end to end on Windows 11 against that test server: pasting
 links, the Link Grabber, page scans, downloads with pause, stop and resume, a kill in
 the middle of a download, checksum failures, extraction with password questions, every
-settings page in both themes and both languages, and a list of 10,000 links. What was
+settings page in both themes and both languages, and a list of 10,000 links. The video
+sites were checked the same way with the stand-in tool in place of yt-dlp. What was
 seen, with screenshots and numbers, and what was not covered, is in
 [docs/testing/2026-12-e2e.md](docs/testing/2026-12-e2e.md).
 
