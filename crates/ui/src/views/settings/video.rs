@@ -71,6 +71,7 @@ pub fn VideoPage() -> impl IntoView {
                     choose=Callback::new(move |value| settings.change(move |s| s.video.quality = value))
                 />
                 <p class="page-note">{move || t(Key::VideoSpeedNote)}</p>
+                <p class="page-note">{move || t(Key::VideoProxyNote)}</p>
             </section>
             <section class="settings-group" aria-labelledby="video-fetch-title">
                 <h3 class="group-title" id="video-fetch-title">{move || t(Key::VideoParts)}</h3>

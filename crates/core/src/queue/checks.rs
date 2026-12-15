@@ -105,8 +105,8 @@ impl Actor {
 async fn run_checks(items: Vec<(LinkId, u64, Url)>, tools: Tools) {
     let hosts: HashSet<String> = items.iter().filter_map(|(_, _, u)| u.host_str().map(str::to_string)).collect();
     let logins = logins_for(&tools, hosts).await;
-    let client = match tools.clients.pick().await {
-        Ok(client) => client,
+    let (client, proxy) = match tools.clients.pick_route().await {
+        Ok(picked) => picked,
         Err(reason) => {
             // No check goes out without the proxy the user switched on: the links stay
             // of unknown availability, and one warning says why.
@@ -123,6 +123,7 @@ async fn run_checks(items: Vec<(LinkId, u64, Url)>, tools: Tools) {
                 client: client.clone(),
                 basic_auth: url.host_str().and_then(|h| logins.get(h)).cloned(),
                 download: None,
+                proxy: proxy.clone(),
             };
             let (checker, registry) = (tools.checker.clone(), tools.registry.clone());
             async move {
@@ -193,8 +194,8 @@ async fn plugin_for(
     };
     let host = url.host_str().unwrap_or_default().to_string();
     let logins = logins_for(tools, HashSet::from([host.clone()])).await;
-    let client = tools.clients.pick().await.map_err(str::to_string)?;
-    let cx = PluginContext { client, basic_auth: logins.get(&host).cloned(), download: None };
+    let (client, proxy) = tools.clients.pick_route().await.map_err(str::to_string)?;
+    let cx = PluginContext { client, basic_auth: logins.get(&host).cloned(), download: None, proxy };
     Ok((plugin, cx))
 }
 

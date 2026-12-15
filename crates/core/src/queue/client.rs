@@ -12,6 +12,7 @@ use std::time::Duration;
 use ferrofetch_shared::{ConnectionSettings, ProxyEntry, ProxyKind};
 use tokio::net::TcpStream;
 
+use crate::plugins::ProxyRoute;
 use crate::storage::{proxy_key, SecretStore};
 
 /// Why there is no client when every enabled proxy entry is unusable.
@@ -22,6 +23,8 @@ struct ProxyClient {
     host: String,
     port: u16,
     client: reqwest::Client,
+    /// The same proxy, as told to a program a plugin runs.
+    route: ProxyRoute,
 }
 
 struct ClientSet {
@@ -61,31 +64,38 @@ impl Clients {
     /// The direct client only when no proxy is switched on; with one switched on and
     /// none usable, the error `PROXY_UNUSABLE`.
     pub async fn pick(&self) -> Result<reqwest::Client, &'static str> {
+        self.pick_route().await.map(|(client, _)| client)
+    }
+
+    /// `pick`, with the proxy the client goes through, so a program a plugin runs for
+    /// the same call (the video tool) is sent exactly the same way.
+    pub async fn pick_route(&self) -> Result<(reqwest::Client, ProxyRoute), &'static str> {
         let (candidates, active, timeout, generation) = {
             let set = self.lock();
             if set.proxies.is_empty() {
                 return match set.proxy_wanted {
                     true => Err(PROXY_UNUSABLE),
-                    false => Ok(set.direct.clone()),
+                    false => Ok((set.direct.clone(), ProxyRoute::Direct)),
                 };
             }
-            let candidates: Vec<(String, u16, reqwest::Client)> = set
+            let candidates: Vec<(String, u16, reqwest::Client, ProxyRoute)> = set
                 .proxies
                 .iter()
-                .map(|p| (p.host.clone(), p.port, p.client.clone()))
+                .map(|p| (p.host.clone(), p.port, p.client.clone(), p.route.clone()))
                 .collect();
             (candidates, set.active, set.connect_timeout, set.generation)
         };
-        for (index, (host, port, client)) in candidates.iter().enumerate().skip(active) {
+        for (index, (host, port, client, route)) in candidates.iter().enumerate().skip(active) {
             if reachable(host, *port, timeout).await {
                 let mut set = self.lock();
                 if set.generation == generation {
                     set.active = index;
                 }
-                return Ok(client.clone());
+                return Ok((client.clone(), route.clone()));
             }
         }
-        Ok(candidates[active].2.clone())
+        let (_, _, client, route) = &candidates[active];
+        Ok((client.clone(), route.clone()))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ClientSet> {
@@ -118,8 +128,8 @@ fn build_set(
         // An entry reqwest refuses (a malformed host) is left out rather than failing
         // every download; the next entry takes its place. When no entry is left, the
         // downloads do fail (`pick`): they never go out directly instead.
-        if let Some(client) = proxy_client(conn, entry, secrets) {
-            proxies.push(ProxyClient { host: entry.host.trim().to_string(), port: entry.port, client });
+        if let (Some(client), Some(route)) = (proxy_client(conn, entry, secrets), proxy_route(entry)) {
+            proxies.push(ProxyClient { host: entry.host.trim().to_string(), port: entry.port, client, route });
         }
     }
     Ok(ClientSet {
@@ -132,19 +142,38 @@ fn build_set(
     })
 }
 
-fn proxy_client(
-    conn: &ConnectionSettings,
-    entry: &ProxyEntry,
-    secrets: &dyn SecretStore,
-) -> Option<reqwest::Client> {
+/// The proxy's address without a login: `None` for an entry no URL can be built from.
+fn proxy_url(entry: &ProxyEntry) -> Option<url::Url> {
     let scheme = match entry.kind {
         ProxyKind::Http => "http",
         // `socks5h`: names are resolved by the proxy, as a user behind one expects.
         ProxyKind::Socks5 => "socks5h",
     };
+    url::Url::parse(&format!("{scheme}://{}:{}", entry.host.trim(), entry.port)).ok()
+}
+
+fn has_login(entry: &ProxyEntry) -> bool {
+    entry.username.as_deref().is_some_and(|u| !u.is_empty())
+}
+
+/// The entry as told to a program a plugin runs: `scheme://host:port` (the port always
+/// written out, an IPv6 host in brackets), or only that it needs a login.
+fn proxy_route(entry: &ProxyEntry) -> Option<ProxyRoute> {
+    let url = proxy_url(entry)?;
+    if has_login(entry) {
+        return Some(ProxyRoute::WithLogin);
+    }
+    Some(ProxyRoute::Open(format!("{}://{}:{}", url.scheme(), url.host_str()?, entry.port)))
+}
+
+fn proxy_client(
+    conn: &ConnectionSettings,
+    entry: &ProxyEntry,
+    secrets: &dyn SecretStore,
+) -> Option<reqwest::Client> {
     let host = entry.host.trim();
-    let mut url = url::Url::parse(&format!("{scheme}://{host}:{}", entry.port)).ok()?;
-    let login = entry.username.as_deref().filter(|u| !u.is_empty()).map(|user| {
+    let mut url = proxy_url(entry)?;
+    let login = entry.username.as_deref().filter(|_| has_login(entry)).map(|user| {
         // An unreachable store reads as no password here; the proxy then refuses the
         // login, and the store the engine reads through has told the user why.
         (user, secrets.read(&proxy_key(host, entry.port)).ok().flatten().unwrap_or_default())
@@ -204,6 +233,32 @@ mod tests {
         assert_eq!(picked(vec![entry("", true), entry("  ", true)]).await.err(), Some(PROXY_UNUSABLE));
         // A usable entry that is switched off does not stand in for it.
         assert_eq!(picked(vec![entry("not a host", true), entry("127.0.0.1", false)]).await.err(), Some(PROXY_UNUSABLE));
+    }
+
+    #[test]
+    fn a_proxy_is_told_to_programs_by_address_never_with_its_login() {
+        let route = |kind, host: &str, port, username: Option<&str>| {
+            proxy_route(&ProxyEntry { id: 0, enabled: true, kind, host: host.into(), port, username: username.map(Into::into) })
+        };
+        assert_eq!(route(ProxyKind::Http, " 127.0.0.1 ", 8080, None), Some(ProxyRoute::Open("http://127.0.0.1:8080".into())));
+        // The default port is written out too, and an empty user name is no login.
+        assert_eq!(route(ProxyKind::Http, "proxy.test", 80, Some("")), Some(ProxyRoute::Open("http://proxy.test:80".into())));
+        assert_eq!(route(ProxyKind::Socks5, "[::1]", 1080, None), Some(ProxyRoute::Open("socks5h://[::1]:1080".into())));
+        assert_eq!(route(ProxyKind::Socks5, "proxy.test", 1080, Some("me")), Some(ProxyRoute::WithLogin));
+        assert_eq!(route(ProxyKind::Http, "not a host", 1, None), None);
+    }
+
+    #[tokio::test]
+    async fn the_route_is_the_picked_proxys() {
+        let conn = |proxies| ConnectionSettings { proxies, ..ConnectionSettings::default() };
+        let direct = Clients::build(&conn(Vec::new()), &MemorySecrets::default()).unwrap();
+        assert_eq!(direct.pick_route().await.unwrap().1, ProxyRoute::Direct);
+        // A proxy that answers (nothing more is asked of it here).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let entries = vec![ProxyEntry { port, ..entry("127.0.0.1", true) }];
+        let clients = Clients::build(&conn(entries), &MemorySecrets::default()).unwrap();
+        assert_eq!(clients.pick_route().await.unwrap().1, ProxyRoute::Open(format!("http://127.0.0.1:{port}")));
     }
 
     #[tokio::test]

@@ -10,8 +10,8 @@ pub mod tool_media;
 
 pub use direct_http::{DirectHttp, FILE_EXTENSIONS, MAX_PAGE_BYTES, MAX_PAGE_SECS};
 pub use host_plugin::{
-    CheckResult, Crawled, DownloadTarget, HostPlugin, HostRules, PluginContext, PluginError, Resolved,
-    ToolJob, ToolSlot,
+    CheckResult, Crawled, DownloadTarget, HostPlugin, HostRules, PluginContext, PluginError, ProxyRoute,
+    Resolved, ToolJob, ToolSlot,
 };
 pub use registry::Registry;
 pub use tool_media::{ToolMedia, FEATURE_OFF};

@@ -12,15 +12,16 @@ use std::time::{Duration, Instant};
 
 use common::{all_finished, harness, until_on, wait_for, Harness};
 use ferrofetch_core::fault;
-use ferrofetch_core::plugins::tool_media::{download_args, LIVE_NOT_SUPPORTED};
+use ferrofetch_core::plugins::tool_media::{download_args, LIVE_NOT_SUPPORTED, PROXY_NEEDS_LOGIN};
 use ferrofetch_core::plugins::{
-    HostPlugin, PluginContext, PluginError, Resolved, ToolJob, ToolMedia, ToolSlot, FEATURE_OFF,
+    HostPlugin, PluginContext, PluginError, ProxyRoute, Resolved, ToolJob, ToolMedia, ToolSlot,
+    FEATURE_OFF,
 };
 use ferrofetch_core::storage::Store;
 use ferrofetch_shared::links::{with_media_part, MediaPart};
 use ferrofetch_shared::{
     AddLinksRequest, Availability, EngineEvent, LinkInfo, LinkState, ListKind, Notice,
-    PackageInfo, Priority, Selection, Settings, Snapshot, VideoParts,
+    PackageInfo, Priority, ProxyEntry, ProxyKind, Selection, Settings, Snapshot, VideoParts,
 };
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::Value;
@@ -77,8 +78,30 @@ fn cx(download: Option<ToolSlot>) -> PluginContext {
         client: reqwest::Client::new(),
         basic_auth: None,
         download,
+        proxy: ProxyRoute::Direct,
     }
 }
+
+/// `cx`, with the engine's client going through `proxy`.
+fn cx_via(download: Option<ToolSlot>, proxy: ProxyRoute) -> PluginContext {
+    PluginContext {
+        proxy,
+        ..cx(download)
+    }
+}
+
+/// The arguments of one recorded call.
+fn args_of(call: &Value) -> Vec<String> {
+    call["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap().to_string())
+        .collect()
+}
+
+/// Where the test proxy "is": the fake tool opens no connection, so nothing listens.
+const PROXY: &str = "http://127.0.0.1:3128";
 
 /// `SITE` + `path`, with `log=<log>` when given.
 fn page(path: &str, log: Option<&Path>) -> Url {
@@ -366,7 +389,7 @@ async fn resolve_builds_the_job_for_the_slot() {
         .unwrap();
     let expected = ToolJob {
         program: fake_tool(),
-        args: download_args(&s.video, &MediaPart::Audio, &link, &slot),
+        args: download_args(&s.video, &MediaPart::Audio, &link, &slot, None),
         dir: slot.dir.clone(),
     };
     assert_eq!(resolved, Resolved::Tool(expected));
@@ -415,6 +438,67 @@ async fn a_tool_path_that_is_not_full_is_never_started() {
         matches!(&err, PluginError::Failed(reason) if reason.contains("not a full path")),
         "{err:?}"
     );
+}
+
+#[tokio::test]
+async fn the_tool_goes_through_the_engines_proxy() {
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("calls.log");
+    let s = settings(video_only());
+    let via = || cx_via(None, ProxyRoute::Open(PROXY.into()));
+    let found = plugin(&s)
+        .crawl_named(&via(), &page("/watch/a", Some(&log)))
+        .await
+        .unwrap();
+    // A plugin that has not seen the crawl asks the tool again, through the proxy too.
+    let checked = plugin(&s).check(&via(), &found.links[0]).await.unwrap();
+    assert_eq!(checked.availability, Availability::Online);
+    let calls = log_lines(&log);
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        let args = args_of(call);
+        assert_eq!(args[..3], ["--ignore-config", "--proxy", PROXY], "{call}");
+        assert_eq!(args[args.len() - 2], "--", "{call}");
+    }
+    // The download's command line carries it as well.
+    let slot = ToolSlot {
+        dir: tmp.path().join(".ferrofetch-tool-7"),
+        rate_limit_bps: None,
+    };
+    let resolved = plugin(&s)
+        .resolve(&cx_via(Some(slot.clone()), ProxyRoute::Open(PROXY.into())), &found.links[0], None)
+        .await
+        .unwrap();
+    let Resolved::Tool(job) = resolved else {
+        panic!("{resolved:?}")
+    };
+    assert_eq!(job.args[..3], ["--ignore-config", "--proxy", PROXY]);
+    assert_eq!(job.args.last(), found.links[0].as_str().split('#').next().map(str::to_string).as_ref());
+}
+
+#[tokio::test]
+async fn a_proxy_with_a_login_starts_no_tool() {
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("calls.log");
+    let p = plugin(&settings(three_parts()));
+    let login = || cx_via(None, ProxyRoute::WithLogin);
+    let page_url = page("/watch/a", Some(&log));
+    let refused = |r: Result<_, PluginError>| {
+        matches!(r, Err(PluginError::Failed(reason)) if reason == PROXY_NEEDS_LOGIN)
+    };
+    assert!(refused(p.crawl_named(&login(), &page_url).await.map(|_| ())));
+    let part = with_media_part(&page_url, &MediaPart::Video);
+    let checked = p.check(&login(), &part).await.unwrap();
+    assert_eq!(checked.availability, Availability::Unknown);
+    let slot = ToolSlot {
+        dir: tmp.path().join(".ferrofetch-tool-7"),
+        rate_limit_bps: None,
+    };
+    let resolved = p
+        .resolve(&cx_via(Some(slot), ProxyRoute::WithLogin), &part, None)
+        .await;
+    assert!(refused(resolved.map(|_| ())));
+    assert!(!log.exists(), "the tool ran with a proxy that needs a login");
 }
 
 // ---------------------------------------------------------------- in the Link Grabber
@@ -872,4 +956,88 @@ async fn settings_that_drop_a_running_video_stop_its_tool_now() {
         assert!(reason.contains("Video sites are switched off"), "{reason}");
         h.engine.shutdown().await;
     }
+}
+
+/// A proxy entry at `port` on this machine, switched on, with `username` if given.
+fn proxy_entry(port: u16, username: Option<&str>) -> ProxyEntry {
+    ProxyEntry {
+        id: 0,
+        enabled: true,
+        kind: ProxyKind::Http,
+        host: "127.0.0.1".into(),
+        port,
+        username: username.map(Into::into),
+    }
+}
+
+#[tokio::test]
+async fn the_engine_hands_its_proxy_to_the_tool() {
+    // Only answers the engine's reachability probe; the fake tool never connects.
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    let mut h = harness().await;
+    video_on(&h, video_only()).await;
+    h.settings(|s| s.connection.proxies = vec![proxy_entry(port, None)]).await;
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("calls.log");
+    h.engine.add_links(paste(page("/watch/a", Some(&log)).as_str())).await.unwrap();
+    h.until("the part in place of the page", |s| {
+        s.links.len() == 1 && s.links[0].url.contains('#') && s.links[0].state != LinkState::Checking
+    })
+    .await;
+    h.engine.confirm(Selection::default()).await.unwrap();
+    h.engine.start().await;
+    h.until("the part finished", all_finished).await;
+    let calls = log_lines(&log);
+    let expected = format!("http://127.0.0.1:{port}");
+    // The crawl's question and the download, both through the proxy.
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    for call in &calls {
+        let args = args_of(call);
+        assert_eq!(args[..3], ["--ignore-config", "--proxy", expected.as_str()], "{call}");
+        assert_eq!(args[args.len() - 2], "--", "{call}");
+    }
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_engine_runs_no_tool_through_a_proxy_with_a_login() {
+    let proxy = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = proxy.local_addr().unwrap().port();
+    let mut h = harness().await;
+    video_on(&h, video_only()).await;
+    // A part found while no proxy was on, then a proxy with a login switched on.
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("calls.log");
+    h.engine.add_links(paste(page("/watch/a", Some(&log)).as_str())).await.unwrap();
+    h.until("the part in place of the page", |s| {
+        s.links.len() == 1 && s.links[0].url.contains('#') && s.links[0].state != LinkState::Checking
+    })
+    .await;
+    assert_eq!(log_lines(&log).len(), 1);
+    h.settings(|s| s.connection.proxies = vec![proxy_entry(port, Some("me"))]).await;
+    // A new page is not read: the warning says why.
+    let mut rx = h.engine.subscribe();
+    let other = tmp.path().join("other.log");
+    let url = page("/watch/b", Some(&other)).to_string();
+    h.engine.add_links(paste(&url)).await.unwrap();
+    let warning = wait_for(&mut rx, |e| {
+        matches!(e, EngineEvent::Notice(Notice::Warning { text }) if text.contains(PROXY_NEEDS_LOGIN))
+    })
+    .await;
+    assert!(matches!(warning, EngineEvent::Notice(_)));
+    // The part fails with the same reason instead of starting the tool.
+    let part = h.engine.snapshot().await.links.iter().find(|l| l.url.contains('#')).unwrap().id;
+    h.engine.confirm(Selection { packages: vec![], links: vec![part] }).await.unwrap();
+    h.engine.start().await;
+    let snap = h
+        .until("the part failed", |s| {
+            s.links.iter().any(|l| l.id == part && matches!(l.state, LinkState::Failed { .. }))
+        })
+        .await;
+    let l = snap.links.iter().find(|l| l.id == part).unwrap();
+    assert_eq!(l.state, LinkState::Failed { reason: PROXY_NEEDS_LOGIN.into() });
+    assert_eq!(log_lines(&log).len(), 1, "the tool ran with a proxy that needs a login");
+    assert!(!other.exists(), "the tool ran with a proxy that needs a login");
+    h.engine.shutdown().await;
 }

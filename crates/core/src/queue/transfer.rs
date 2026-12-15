@@ -25,7 +25,7 @@ use crate::constants::{
 use crate::error::TransferError;
 use crate::links::has_media_part;
 use crate::plugins::{
-    DownloadTarget, PluginContext, PluginError, Registry, Resolved, ToolJob, ToolSlot,
+    DownloadTarget, PluginContext, PluginError, ProxyRoute, Registry, Resolved, ToolJob, ToolSlot,
 };
 use crate::storage::{lookup_login, SecretStore};
 use crate::throttle::Limiter;
@@ -141,14 +141,14 @@ async fn attempt(job: &Job) -> Outcome {
         return Outcome::Cancelled;
     }
     // Probing a proxy can take up to the connect timeout; a stop must not wait for it.
-    let client = tokio::select! {
-        client = job.clients.pick() => client,
+    let picked = tokio::select! {
+        picked = job.clients.pick_route() => picked,
         _ = job.cancel.cancelled() => return Outcome::Cancelled,
     };
     // A proxy is switched on and none can be used: the download fails, it does not go
-    // out without one.
-    let client = match client {
-        Ok(client) => client,
+    // out without one (nor does the tool).
+    let (client, proxy) = match picked {
+        Ok(picked) => picked,
         Err(reason) => return Outcome::Failed(TransferError::Proxy(reason.to_string())),
     };
     let mut pause = job.limiter.pause_watch();
@@ -167,7 +167,7 @@ async fn attempt(job: &Job) -> Outcome {
         // Seen before `plan` reads them, so a change from here on restarts the tool.
         rate.borrow_and_update();
         let paused = *pause.borrow_and_update();
-        let tool = match plan(job, target.clone(), &client).await {
+        let tool = match plan(job, target.clone(), &client, &proxy).await {
             Ok(Plan::Http(request)) => return download(job, &client, request).await,
             Ok(Plan::Tool(tool)) => tool,
             Err(outcome) => return outcome,
@@ -344,7 +344,7 @@ enum Plan {
 
 /// The one place a link becomes a download: its host plugin resolves it, which may also
 /// answer "wait" or "ask the user" (returned as the run's outcome).
-async fn plan(job: &Job, target: PathBuf, client: &reqwest::Client) -> Result<Plan, Outcome> {
+async fn plan(job: &Job, target: PathBuf, client: &reqwest::Client, proxy: &ProxyRoute) -> Result<Plan, Outcome> {
     let url = Url::parse(&job.url)
         .map_err(|e| Outcome::Failed(TransferError::Unsupported(format!("not a valid link ({e})"))))?;
     let Some(plugin) = job.registry.find(&url) else {
@@ -361,7 +361,12 @@ async fn plan(job: &Job, target: PathBuf, client: &reqwest::Client) -> Result<Pl
     let basic_auth = login_for(job, &host).await?;
     let work_dir = tool_work_dir(&target, job.link);
     let slot = ToolSlot { dir: work_dir.clone(), rate_limit_bps: *job.tool_rate.borrow() };
-    let cx = PluginContext { client: client.clone(), basic_auth: basic_auth.clone(), download: Some(slot) };
+    let cx = PluginContext {
+        client: client.clone(),
+        basic_auth: basic_auth.clone(),
+        download: Some(slot),
+        proxy: proxy.clone(),
+    };
     let resolved = tokio::select! {
         resolved = plugin.resolve(&cx, &url, job.answer.clone()) => resolved,
         _ = job.cancel.cancelled() => return Err(Outcome::Cancelled),

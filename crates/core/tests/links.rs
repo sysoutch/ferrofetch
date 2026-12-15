@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use ferrofetch_core::links::{find_urls, normalize_for_dedupe, Checker};
 use ferrofetch_core::plugins::{
-    CheckResult, DirectHttp, HostPlugin, HostRules, PluginContext, PluginError, Registry,
+    CheckResult, DirectHttp, HostPlugin, HostRules, PluginContext, PluginError, ProxyRoute, Registry,
     Resolved, MAX_PAGE_BYTES,
 };
 use ferrofetch_shared::{Availability, Checksum, ChecksumKind};
@@ -44,7 +44,7 @@ fn url(s: &str) -> Url {
 }
 
 fn cx() -> PluginContext {
-    PluginContext { client: reqwest::Client::new(), basic_auth: None, download: None }
+    PluginContext { client: reqwest::Client::new(), basic_auth: None, download: None, proxy: ProxyRoute::Direct }
 }
 
 // ---------------------------------------------------------------- finding links
@@ -290,7 +290,7 @@ async fn check_other_errors_are_unknown_not_failures() {
     assert_eq!(got.availability, Availability::Unknown);
     assert_eq!(got.name, "secret.zip");
     // With the login it is online.
-    let with_login = PluginContext { client: reqwest::Client::new(), basic_auth: Some(("u".into(), "p".into())), download: None };
+    let with_login = PluginContext { basic_auth: Some(("u".into(), "p".into())), ..cx() };
     let got = DirectHttp.check(&with_login, &url(&u)).await.unwrap();
     assert_eq!((got.availability, got.size), (Availability::Online, Some(100)));
     // Nothing listens on the port.

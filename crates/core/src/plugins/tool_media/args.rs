@@ -2,7 +2,9 @@
 //!
 //! Every list starts with `--ignore-config` (a config file the user keeps for their own
 //! use of the tool must not change what the engine gets) and ends with `--` and the
-//! link, so nothing taken from a link can be read as an option.
+//! link, so nothing taken from a link can be read as an option. `proxy` is the proxy the
+//! engine itself uses for the call (`scheme://host:port`, never a login), so the tool
+//! goes out the same way as every other request.
 
 use ferrofetch_shared::links::MediaPart;
 use ferrofetch_shared::{VideoQuality, VideoSettings};
@@ -18,6 +20,7 @@ const NO_WARNINGS: &str = "--no-warnings";
 const END_OF_OPTIONS: &str = "--";
 const FORMAT: &str = "-f";
 const SKIP_DOWNLOAD: &str = "--skip-download";
+const PROXY: &str = "--proxy";
 
 /// Audio only: the best audio stream, or the best file with sound when there is none.
 const AUDIO_FORMAT: &str = "ba/b";
@@ -29,20 +32,31 @@ fn tool_url(link: &Url) -> String {
     url.into()
 }
 
+/// `--ignore-config` first, then the proxy when there is one.
+fn start(proxy: Option<&str>) -> Vec<String> {
+    let mut args = vec![IGNORE_CONFIG.to_string()];
+    if let Some(proxy) = proxy {
+        args.extend([PROXY.to_string(), proxy.to_string()]);
+    }
+    args
+}
+
 /// Asks what is behind `url` as one JSON document: a video, or a playlist whose entries
 /// are listed without asking for each one (`--flat-playlist`).
-pub fn query_args(url: &Url) -> Vec<String> {
-    [
-        IGNORE_CONFIG,
-        "--dump-single-json",
-        "--flat-playlist",
-        NO_WARNINGS,
-        END_OF_OPTIONS,
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .chain([tool_url(url)])
-    .collect()
+pub fn query_args(url: &Url, proxy: Option<&str>) -> Vec<String> {
+    let mut args = start(proxy);
+    args.extend(
+        [
+            "--dump-single-json",
+            "--flat-playlist",
+            NO_WARNINGS,
+            END_OF_OPTIONS,
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
+    args.push(tool_url(url));
+    args
 }
 
 /// The tool's format choice for `quality`. Without ffmpeg separate video and audio
@@ -65,21 +79,23 @@ pub fn download_args(
     part: &MediaPart,
     url: &Url,
     slot: &ToolSlot,
+    proxy: Option<&str>,
 ) -> Vec<String> {
-    let mut args: Vec<String> = [
-        IGNORE_CONFIG,
-        // A link to a video inside a playlist fetches the video, not the whole list.
-        "--no-playlist",
-        // One progress line each, never redrawn in place.
-        "--newline",
-        NO_WARNINGS,
-        "--progress-template",
-        PROGRESS_TEMPLATE,
-        "-P",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
+    let mut args = start(proxy);
+    args.extend(
+        [
+            // A link to a video inside a playlist fetches the video, not the whole list.
+            "--no-playlist",
+            // One progress line each, never redrawn in place.
+            "--newline",
+            NO_WARNINGS,
+            "--progress-template",
+            PROGRESS_TEMPLATE,
+            "-P",
+        ]
+        .into_iter()
+        .map(str::to_string),
+    );
     args.push(slot.dir.to_string_lossy().into_owned());
     args.push("-o".into());
     args.push(format!("{TOOL_STEM}.%(ext)s"));
@@ -127,6 +143,7 @@ mod tests {
     use super::*;
 
     const DIR: &str = "C:\\dl\\p\\.ferrofetch-tool-7";
+    const PROXY_URL: &str = "socks5h://127.0.0.1:1080";
 
     fn url(raw: &str) -> Url {
         Url::parse(raw).unwrap()
@@ -154,7 +171,7 @@ mod tests {
     fn download_args_for_a_video() {
         let v = VideoSettings::default();
         assert_eq!(
-            download_args(&v, &MediaPart::Video, &u(), &slot()),
+            download_args(&v, &MediaPart::Video, &u(), &slot(), None),
             [
                 "--ignore-config",
                 "--no-playlist",
@@ -186,7 +203,7 @@ mod tests {
             ..slot()
         };
         assert_eq!(
-            download_args(&v, &MediaPart::Video, &u(), &slot),
+            download_args(&v, &MediaPart::Video, &u(), &slot, None),
             [
                 "--ignore-config",
                 "--no-playlist",
@@ -218,7 +235,7 @@ mod tests {
             ..VideoSettings::default()
         };
         let options = |v: &VideoSettings, part: MediaPart| {
-            part_options(&download_args(v, &part, &u(), &slot()))
+            part_options(&download_args(v, &part, &u(), &slot(), None))
         };
         assert_eq!(options(&plain, MediaPart::Audio), ["-f", "ba/b"]);
         assert_eq!(
@@ -254,9 +271,13 @@ mod tests {
         ] {
             let marked = url(&format!("{raw}#ferrofetch-part=video"));
             for link in [url(raw), marked] {
+                let v = VideoSettings::default();
+                let proxy = Some(PROXY_URL);
                 for args in [
-                    query_args(&link),
-                    download_args(&VideoSettings::default(), &MediaPart::Video, &link, &slot()),
+                    query_args(&link, None),
+                    query_args(&link, proxy),
+                    download_args(&v, &MediaPart::Video, &link, &slot(), None),
+                    download_args(&v, &MediaPart::Video, &link, &slot(), proxy),
                 ] {
                     let n = args.len();
                     assert_eq!(args[n - 2], "--");
@@ -269,7 +290,7 @@ mod tests {
             }
         }
         assert_eq!(
-            query_args(&u()),
+            query_args(&u(), None),
             [
                 "--ignore-config",
                 "--dump-single-json",
@@ -279,6 +300,22 @@ mod tests {
                 "https://video.example/watch?v=1"
             ]
         );
+    }
+
+    #[test]
+    fn the_proxy_comes_right_after_ignore_config() {
+        let proxied = query_args(&u(), Some(PROXY_URL));
+        assert_eq!(proxied[..3], ["--ignore-config", "--proxy", PROXY_URL]);
+        assert_eq!(proxied[3..], query_args(&u(), None)[1..]);
+        let v = VideoSettings::default();
+        let proxied = download_args(&v, &MediaPart::Video, &u(), &slot(), Some(PROXY_URL));
+        assert_eq!(proxied[..3], ["--ignore-config", "--proxy", PROXY_URL]);
+        assert_eq!(
+            proxied[3..],
+            download_args(&v, &MediaPart::Video, &u(), &slot(), None)[1..]
+        );
+        // Without a proxy the option is not there at all.
+        assert!(!query_args(&u(), None).iter().any(|a| a == "--proxy"));
     }
 
     #[test]

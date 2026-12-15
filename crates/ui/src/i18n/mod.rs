@@ -482,6 +482,7 @@ pub enum Key {
     PageVideo,
     VideoNotice,
     VideoSpeedNote,
+    VideoProxyNote,
     SettingVideoEnabled,
     VideoToolTitle,
     VideoProgramPath,

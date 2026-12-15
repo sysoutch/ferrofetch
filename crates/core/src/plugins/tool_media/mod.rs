@@ -31,7 +31,8 @@ use cache::MediaCache;
 use query::QueryError;
 
 use super::host_plugin::{
-    CheckResult, Crawled, HostPlugin, HostRules, PluginContext, PluginError, Resolved, ToolJob,
+    CheckResult, Crawled, HostPlugin, HostRules, PluginContext, PluginError, ProxyRoute, Resolved,
+    ToolJob,
 };
 use crate::constants::TOOL_QUERY_SECS;
 use crate::transfer::{file_name_from_response, sanitize_file_name};
@@ -42,6 +43,10 @@ pub const FEATURE_OFF: &str = "Video sites are switched off in the settings.";
 pub const NO_TOOL: &str = "The video tool is not set up yet (Settings, Video sites).";
 /// Why a video page itself cannot be downloaded: only its parts can.
 pub const SCAN_FIRST: &str = "Scan this page for its videos first.";
+/// Why the tool is not run while the proxy in use needs a login: its password would be
+/// on the tool's command line, which every program on the machine can read.
+pub const PROXY_NEEDS_LOGIN: &str = "yt-dlp cannot use a proxy that needs a login yet; \
+     switch the proxy off or remove its login to fetch videos.";
 /// The engine resolves a link with its work folder; without one no tool can run.
 const NO_WORK_FOLDER: &str = "No work folder was given for the video tool.";
 
@@ -115,12 +120,15 @@ impl ToolMedia {
 
     /// What the tool says about the video at `page` (no fragment), from the cache or
     /// from one run of the tool shared with every check of the same page meanwhile.
-    async fn look_up(&self, page: &Url) -> Lookup {
+    async fn look_up(&self, cx: &PluginContext, page: &Url) -> Lookup {
         let key = page.as_str();
         if let Some(info) = self.cached(key) {
             return Lookup::Found(info);
         }
         let Ok(program) = ToolMedia::tool(&self.video()) else {
+            return Lookup::Unknown;
+        };
+        let Ok(proxy) = tool_proxy(cx) else {
             return Lookup::Unknown;
         };
         let shared = SharedLookup::join(&self.lookups, key);
@@ -131,14 +139,14 @@ impl ToolMedia {
                 if let Some(info) = self.cached(key) {
                     return Lookup::Found(info);
                 }
-                self.ask_tool(&program, page).await
+                self.ask_tool(&program, page, proxy.as_deref()).await
             })
             .await
             .clone()
     }
 
-    async fn ask_tool(&self, program: &std::path::Path, page: &Url) -> Lookup {
-        let json = match query::ask(program, page, self.query_timeout).await {
+    async fn ask_tool(&self, program: &std::path::Path, page: &Url, proxy: Option<&str>) -> Lookup {
+        let json = match query::ask(program, page, proxy, self.query_timeout).await {
             Ok(json) => json,
             Err(QueryError::Refused(_)) => return Lookup::Gone,
             Err(_) => return Lookup::Unknown,
@@ -198,6 +206,17 @@ impl Drop for SharedLookup<'_> {
         if Arc::strong_count(&self.cell) == LAST_WAITER {
             map.remove(&self.key);
         }
+    }
+}
+
+/// The proxy the tool is told to use for a call: the one the engine's own client for
+/// that call goes through, so the tool never goes out where the engine would not. A
+/// proxy that needs a login is refused (see `PROXY_NEEDS_LOGIN`).
+fn tool_proxy(cx: &PluginContext) -> Result<Option<String>, PluginError> {
+    match &cx.proxy {
+        ProxyRoute::Direct => Ok(None),
+        ProxyRoute::Open(url) => Ok(Some(url.clone())),
+        ProxyRoute::WithLogin => Err(PluginError::Failed(PROXY_NEEDS_LOGIN.into())),
     }
 }
 
@@ -282,13 +301,14 @@ impl HostPlugin for ToolMedia {
         Ok(self.crawl_named(cx, url).await?.links)
     }
 
-    async fn crawl_named(&self, _cx: &PluginContext, url: &Url) -> Result<Crawled, PluginError> {
+    async fn crawl_named(&self, cx: &PluginContext, url: &Url) -> Result<Crawled, PluginError> {
         let program = ToolMedia::tool(&self.video())?;
+        let proxy = tool_proxy(cx)?;
         let page = without_fragment(url);
         // Lets a test hold the crawl, so a kill lands before the tool has answered.
         #[cfg(feature = "test-util")]
         crate::transfer::fault::crawl_gate(&page).await;
-        let json = tool_json(&program, &page, self.query_timeout).await?;
+        let json = tool_json(&program, &page, proxy.as_deref(), self.query_timeout).await?;
         let listing = parse_listing(&json, &page)?;
         self.remember(&listing.videos);
         let (parts, languages) = {
@@ -311,7 +331,7 @@ impl HostPlugin for ToolMedia {
         })
     }
 
-    async fn check(&self, _cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError> {
+    async fn check(&self, cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError> {
         let Some(part) = media_part(url) else {
             // The page itself: its parts are found by scanning it.
             return Ok(described(
@@ -321,7 +341,7 @@ impl HostPlugin for ToolMedia {
         };
         let unnamed =
             |availability| Ok(described(file_name_from_response(url, None), availability));
-        match self.look_up(&without_fragment(url)).await {
+        match self.look_up(cx, &without_fragment(url)).await {
             Lookup::Found(info) => Ok(CheckResult {
                 name: part_file_name(&info.title, &part),
                 // Only the video's size is told before the download.
@@ -356,7 +376,8 @@ impl HostPlugin for ToolMedia {
         let Some(slot) = &cx.download else {
             return Err(PluginError::Failed(NO_WORK_FOLDER.into()));
         };
-        let args = download_args(&video, &part, url, slot);
+        let proxy = tool_proxy(cx)?;
+        let args = download_args(&video, &part, url, slot, proxy.as_deref());
         Ok(Resolved::Tool(ToolJob {
             program,
             args,

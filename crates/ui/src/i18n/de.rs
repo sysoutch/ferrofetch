@@ -461,6 +461,7 @@ pub fn text(key: Key) -> &'static str {
         Key::PageVideo => "Videoseiten",
         Key::VideoNotice => "yt-dlp ist ein eigenständiges Programm mit eigener Lizenz; für das, was Sie damit herunterladen, sind Sie selbst verantwortlich.",
         Key::VideoSpeedNote => "Die Geschwindigkeitsbegrenzung gilt für Videodownloads getrennt von anderen Downloads; zusammen können sie darüber liegen.",
+        Key::VideoProxyNote => "Videodownloads nutzen den Proxy aus „Verbindungen“, aber keinen Proxy mit Anmeldung.",
         Key::SettingVideoEnabled => "yt-dlp für Videoseiten verwenden",
         Key::VideoToolTitle => "yt-dlp",
         Key::VideoProgramPath => "Programm",

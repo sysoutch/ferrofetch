@@ -90,6 +90,9 @@ const VALUED: &[&str] = &[
     "--ffmpeg-location",
     "-f",
     "--sub-langs",
+    // Taken and logged with the other arguments, never used: the fake tool opens no
+    // connection, so tests see the proxy only in the log.
+    "--proxy",
 ];
 
 /// The internal option that turns this program into the heartbeat child.

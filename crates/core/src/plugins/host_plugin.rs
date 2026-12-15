@@ -104,6 +104,23 @@ pub struct PluginContext {
     pub basic_auth: Option<(String, String)>,
     /// Set only in `resolve`: where a tool would run for this link, and how fast.
     pub download: Option<ToolSlot>,
+    /// The proxy `client` goes through, for a plugin that runs a program which must
+    /// connect the same way (the video tool).
+    pub proxy: ProxyRoute,
+}
+
+/// How the engine's client for a call goes out: the same choice of proxy, told so a
+/// program the plugin runs can be sent the same way.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub enum ProxyRoute {
+    /// No proxy is switched on.
+    #[default]
+    Direct,
+    /// Through the proxy at `scheme://host:port`, which needs no login.
+    Open(String),
+    /// Through a proxy that needs a login. Its password is kept for the engine's own
+    /// requests: a command line would show it to every program on the machine.
+    WithLogin,
 }
 
 /// Code that knows how one kind of link is checked, crawled and downloaded.

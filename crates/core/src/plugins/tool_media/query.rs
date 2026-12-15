@@ -54,19 +54,32 @@ impl From<QueryError> for PluginError {
     }
 }
 
-/// The tool's JSON answer about `url` (see `query_args`), within `timeout`.
-pub async fn tool_json(program: &Path, url: &Url, timeout: Duration) -> Result<Value, PluginError> {
-    ask(program, url, timeout).await.map_err(PluginError::from)
+/// The tool's JSON answer about `url` (see `query_args`), through `proxy` when given,
+/// within `timeout`.
+pub async fn tool_json(
+    program: &Path,
+    url: &Url,
+    proxy: Option<&str>,
+    timeout: Duration,
+) -> Result<Value, PluginError> {
+    ask(program, url, proxy, timeout)
+        .await
+        .map_err(PluginError::from)
 }
 
 /// `tool_json` with the reason it failed kept apart.
-pub(super) async fn ask(program: &Path, url: &Url, timeout: Duration) -> Result<Value, QueryError> {
+pub(super) async fn ask(
+    program: &Path,
+    url: &Url,
+    proxy: Option<&str>,
+    timeout: Duration,
+) -> Result<Value, QueryError> {
     // A bare name would be looked up on the search path, which could start another program.
     let folder = program
         .parent()
         .filter(|_| program.is_absolute())
         .ok_or_else(|| QueryError::NotStarted("the tool path is not a full path".into()))?;
-    let mut child = spawn_tree(program, &query_args(url), folder)
+    let mut child = spawn_tree(program, &query_args(url, proxy), folder)
         .map_err(|e| QueryError::NotStarted(strip_url_credentials(&e.to_string())))?;
     let (stdout, stderr) = child.take_output();
     let answer = async {
