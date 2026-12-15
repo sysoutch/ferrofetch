@@ -507,5 +507,7 @@ pub fn text(key: Key) -> &'static str {
         Key::AddLanguage => "Sprache hinzufügen",
         Key::RemoveLanguage => "Sprache entfernen",
         Key::LanguageAlreadyListed => "Diese Sprache ist bereits in der Liste.",
+        Key::VideoVersionFailed => "Version konnte nicht gelesen werden",
+        Key::VideoQualityLimit => "Höchste Qualität",
     }
 }

@@ -1,7 +1,8 @@
 //! The mock's answers for the video tool (the shell's `pick_file` and the
 //! `video_tool_*` commands). Nothing is found, started or downloaded: the answers are
-//! fixed, and `video_tool_get` reports a download the first time and "already up to
-//! date" after, or the engine's checksum failure once after `failNextToolGet()`.
+//! fixed: `video_tool_get` reports a download the first time and "already up to date"
+//! after, or the engine's checksum failure once after `failNextToolGet()`, and
+//! `video_tool_installed` knows the downloaded copy once a get succeeded.
 
 use ferrofetch_shared::{ToolInstall, ToolProgram};
 use serde_json::Value;
@@ -40,6 +41,8 @@ impl Model {
                 json(runs.then_some(MOCK_VERSION))
             }
             "video_tool_get" => self.get_tool(),
+            // The "downloaded copy" is there once a get succeeded.
+            "video_tool_installed" => json((self.tool_downloads > 0).then_some(INSTALLED_PATH)),
             _ => return None,
         };
         Some(answer.map(|value| (value, Vec::new())))

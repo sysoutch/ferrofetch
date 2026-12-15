@@ -187,6 +187,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "update_settings",
     "video_tool_detect",
     "video_tool_get",
+    "video_tool_installed",
     "video_tool_version",
 ];
 

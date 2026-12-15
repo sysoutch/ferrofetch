@@ -1,13 +1,14 @@
 //! The two programs the video downloads use: yt-dlp (find it, choose it, download it
-//! from its official release, check that copy for an update, and its version) and
+//! from its official release, check the app's own downloaded copy for an update, and
+//! its version) and
 //! ffmpeg (find it, choose it). Only one of these calls runs at a time: while one does,
 //! its button says so and every program button waits. The page never starts a program:
 //! it stores paths, and the engine asks the stored path for its version.
 
 use std::sync::Arc;
 
-use ferrofetch_shared::view::video_page::can_fetch_merged;
-use ferrofetch_shared::{ToolInstall, ToolProgram};
+use ferrofetch_shared::view::video_page::{can_fetch_merged, is_installed_copy};
+use ferrofetch_shared::{path_style, PathStyle, ToolInstall, ToolProgram};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
 use serde_json::Value;
@@ -59,8 +60,10 @@ impl Outcome {
 /// What the version line shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Version {
-    /// Not answered yet, or the question failed (its toast says why).
+    /// Not answered yet.
     Unknown,
+    /// The engine could not read it (the reason shows on hover).
+    Failed(String),
     /// The engine asks no program: the switch is off or no path is set.
     Off,
     Known(String),
@@ -74,6 +77,8 @@ struct Calls {
     ffmpeg_outcome: RwSignal<Option<Outcome>>,
     /// Counts installs, so the version is asked again after one (same path, new file).
     installs: RwSignal<u32>,
+    /// Where the app's own downloaded copy is, if there is one.
+    installed: RwSignal<Option<String>>,
 }
 
 impl Calls {
@@ -97,6 +102,24 @@ impl Calls {
     fn end(&self) {
         // The page may have been left meanwhile.
         self.busy.try_set(None);
+    }
+
+    /// Whether `path` is the app's own downloaded copy (the same file on Windows
+    /// whatever the letter case; Windows style until the shell has said).
+    fn is_copy(&self, path: &str) -> bool {
+        let style = path_style().unwrap_or(PathStyle::Windows);
+        self.installed
+            .with_untracked(|copy| is_installed_copy(path, copy.as_deref(), style))
+    }
+
+    /// Asks where the app's own copy is. Not asked for by the user, so a failure only
+    /// means no copy is known (and "Check for update" is not offered).
+    fn ask_installed(&self) {
+        let installed = self.installed;
+        spawn_local(async move {
+            let copy = backend::video_tool_installed().await.ok().flatten();
+            installed.try_set(copy);
+        });
     }
 }
 
@@ -144,8 +167,10 @@ fn choose(calls: Calls, program: ToolProgram) {
     });
 }
 
-/// Downloads the release (`Get`) or checks the copy there against it (`Update`); both
-/// are the same call, which keeps the file when it matches already.
+/// Downloads the release (`Get`) or checks the app's own copy against it (`Update`);
+/// both are the same call, which keeps the file when it matches already. `Get` stores
+/// the copy's path; `Update` is offered only while that path is set, and never stores
+/// another one.
 fn get(calls: Calls, call: Call) {
     if !calls.begin(call, ToolProgram::YtDlp) {
         return;
@@ -153,11 +178,12 @@ fn get(calls: Calls, call: Call) {
     spawn_local(async move {
         match backend::video_tool_get().await {
             Ok(ToolInstall { path, updated }) => {
-                let stored = stores()
+                calls.installed.try_set(Some(path.clone()));
+                let current = stores()
                     .settings
                     .current
-                    .with_untracked(|s| s.video.tool_path == path);
-                if !stored {
+                    .with_untracked(|s| s.video.tool_path.clone());
+                if call == Call::Get && !calls.is_copy(&current) {
                     store_path(ToolProgram::YtDlp, path);
                 }
                 let outcome = if updated {
@@ -182,7 +208,9 @@ pub fn ToolGroups() -> impl IntoView {
         tool_outcome: RwSignal::new(None),
         ffmpeg_outcome: RwSignal::new(None),
         installs: RwSignal::new(0),
+        installed: RwSignal::new(None),
     };
+    calls.ask_installed();
     view! {
         <ToolGroup calls=calls/>
         <FfmpegGroup calls=calls/>
@@ -227,7 +255,15 @@ fn OutcomeLine(outcome: RwSignal<Option<Outcome>>) -> impl IntoView {
 #[component]
 fn ToolGroup(calls: Calls) -> impl IntoView {
     let settings = stores().settings;
-    let has_path = Memo::new(move |_| settings.current.with(|s| !s.video.tool_path.is_empty()));
+    // "Check for update" only for the app's own downloaded copy: a program the user
+    // chose is never replaced; "Get yt-dlp" (with its dialog) is offered for it.
+    let updatable = Memo::new(move |_| {
+        let style = path_style().unwrap_or(PathStyle::Windows);
+        let copy = calls.installed.get();
+        settings
+            .current
+            .with(|s| is_installed_copy(&s.video.tool_path, copy.as_deref(), style))
+    });
     let confirm = RwSignal::new(None::<ConfirmRequest>);
     let ask_get = move |()| {
         confirm.set(Some(ConfirmRequest {
@@ -275,7 +311,7 @@ fn ToolGroup(calls: Calls) -> impl IntoView {
                             busy_label=Key::VideoDownloading
                             on_press=Callback::new(ask_get)
                         />
-                        <Show when=move || has_path.get()>
+                        <Show when=move || updatable.get()>
                             <CallButton
                                 calls=calls
                                 call=Call::Update
@@ -320,19 +356,25 @@ fn VersionLine(installs: RwSignal<u32>) -> impl IntoView {
             match answer {
                 Ok(Some(text)) => version.set(Version::Known(text)),
                 Ok(None) => version.set(Version::Off),
-                Err(error) => {
-                    version.set(Version::Unknown);
-                    notices::action_failed(error);
-                }
+                // Asked on every visit, so no toast: the line says it.
+                Err(error) => version.set(Version::Failed(error)),
             }
         });
     });
-    let text = move || match version.get() {
+    move || match version.get() {
         Version::Unknown => None,
-        Version::Off => Some(t(Key::VideoVersionOff).to_string()),
-        Version::Known(text) => Some(format!("{} {text}", t(Key::VideoVersionLabel))),
-    };
-    move || text().map(|text| view! { <p class="field-hint">{text}</p> })
+        Version::Off => {
+            Some(view! { <p class="field-hint">{t(Key::VideoVersionOff)}</p> }.into_any())
+        }
+        Version::Known(text) => Some(
+            view! { <p class="field-hint">{format!("{} {text}", t(Key::VideoVersionLabel))}</p> }
+                .into_any(),
+        ),
+        Version::Failed(reason) => Some(
+            view! { <p class="field-hint" title=reason>{t(Key::VideoVersionFailed)}</p> }
+                .into_any(),
+        ),
+    }
 }
 
 #[component]

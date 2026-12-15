@@ -64,6 +64,7 @@ command_table! {
     video::video_tool_detect,
     video::video_tool_version,
     video::video_tool_get,
+    video::video_tool_installed,
 }
 
 #[cfg(test)]
@@ -97,6 +98,7 @@ mod tests {
         "pick_folder",
         "video_tool_detect",
         "video_tool_get",
+        "video_tool_installed",
         "video_tool_version",
     ];
 

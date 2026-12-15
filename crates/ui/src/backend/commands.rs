@@ -211,6 +211,11 @@ pub async fn video_tool_get() -> Result<ToolInstall, String> {
     invoke("video_tool_get", Value::Null).await
 }
 
+/// Where the app's own downloaded copy of the tool is, if there is one.
+pub async fn video_tool_installed() -> Result<Option<String>, String> {
+    invoke("video_tool_installed", Value::Null).await
+}
+
 // When finished
 
 /// Cancels the when-finished countdown (and closes its dialog).

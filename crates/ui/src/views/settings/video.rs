@@ -61,17 +61,20 @@ pub fn VideoPage() -> impl IntoView {
                 write=|s| &mut s.video.hosts
                 parse=host_from_input
             />
-            <section class="settings-group" aria-labelledby="video-fetch-title">
-                <h3 class="group-title" id="video-fetch-title">{move || t(Key::VideoParts)}</h3>
+            <section class="settings-group" aria-labelledby="video-quality-title">
+                <h3 class="group-title" id="video-quality-title">{move || t(Key::VideoQuality)}</h3>
                 <Choice
                     name="video-quality"
-                    legend=Key::VideoQuality
+                    legend=Key::VideoQualityLimit
                     options=video_quality_options()
                     current=quality
                     choose=Callback::new(move |value| settings.change(move |s| s.video.quality = value))
                 />
-                <Parts/>
                 <p class="page-note">{move || t(Key::VideoSpeedNote)}</p>
+            </section>
+            <section class="settings-group" aria-labelledby="video-fetch-title">
+                <h3 class="group-title" id="video-fetch-title">{move || t(Key::VideoParts)}</h3>
+                <Parts/>
             </section>
             <ValueList
                 id="video-languages"

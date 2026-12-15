@@ -4,7 +4,7 @@
 
 use url::Url;
 
-use crate::{check_subtitle_language, check_video_host, SettingProblem, VideoSettings};
+use crate::{check_subtitle_language, check_video_host, PathStyle, SettingProblem, VideoSettings};
 
 /// What separates an address's scheme from the rest; text with it is read as an address.
 const SCHEME_SEPARATOR: &str = "://";
@@ -42,6 +42,21 @@ pub fn can_fetch_merged(v: &VideoSettings) -> bool {
     !v.ffmpeg_path.trim().is_empty()
 }
 
+/// Whether `tool_path` is the app's own downloaded copy at `installed`: only that copy
+/// can be checked for an update (a program the user chose is never replaced). Windows
+/// paths are the same file whatever their letter case.
+pub fn is_installed_copy(tool_path: &str, installed: Option<&str>, style: PathStyle) -> bool {
+    let tool_path = tool_path.trim();
+    match installed {
+        None => false,
+        Some(_) if tool_path.is_empty() => false,
+        Some(copy) => match style {
+            PathStyle::Windows => tool_path.eq_ignore_ascii_case(copy),
+            PathStyle::Unix => tool_path == copy,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,6 +82,34 @@ mod tests {
         assert_eq!(language_from_input(" pt-BR "), Ok("pt-BR".into()));
         assert!(language_from_input("en,de").is_err());
         assert!(language_from_input("").is_err());
+    }
+
+    #[test]
+    fn only_the_downloaded_copy_is_updated() {
+        let copy = "C:\\Data\\tools\\yt-dlp.exe";
+        assert!(is_installed_copy(copy, Some(copy), PathStyle::Windows));
+        assert!(is_installed_copy(
+            " c:\\data\\TOOLS\\yt-dlp.exe ",
+            Some(copy),
+            PathStyle::Windows
+        ));
+        assert!(!is_installed_copy(
+            "C:\\Tools\\yt-dlp.exe",
+            Some(copy),
+            PathStyle::Windows
+        ));
+        assert!(!is_installed_copy(copy, None, PathStyle::Windows));
+        assert!(!is_installed_copy("", Some(""), PathStyle::Windows));
+        assert!(is_installed_copy(
+            "/d/tools/yt-dlp",
+            Some("/d/tools/yt-dlp"),
+            PathStyle::Unix
+        ));
+        assert!(!is_installed_copy(
+            "/d/Tools/yt-dlp",
+            Some("/d/tools/yt-dlp"),
+            PathStyle::Unix
+        ));
     }
 
     #[test]

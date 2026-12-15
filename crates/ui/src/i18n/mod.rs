@@ -528,6 +528,8 @@ pub enum Key {
     AddLanguage,
     RemoveLanguage,
     LanguageAlreadyListed,
+    VideoVersionFailed,
+    VideoQualityLimit,
 }
 
 thread_local! {

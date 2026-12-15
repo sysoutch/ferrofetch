@@ -54,6 +54,20 @@ pub async fn video_tool_get(state: State<'_, AppState>) -> Result<ToolInstall, S
     install_tool(&fetch, &release_base(), release_file_name(), &data_dir.join(TOOLS_FOLDER)).await
 }
 
+/// Where the app's own downloaded copy of the tool is, if there is one: the page offers
+/// "Check for update" only for that copy, never for a program the user chose.
+#[tauri::command]
+pub async fn video_tool_installed(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let data_dir = state.data_dir();
+    // Unknown until the engine runs; a relative folder says nothing about the copy.
+    if !data_dir.is_absolute() {
+        return Ok(None);
+    }
+    let path = data_dir.join(TOOLS_FOLDER).join(release_file_name());
+    let is_file = tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file());
+    Ok(is_file.then(|| path.display().to_string()))
+}
+
 #[cfg(debug_assertions)]
 fn release_base() -> String {
     match std::env::var(RELEASE_BASE_ENV) {
