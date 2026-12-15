@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::{all_finished, harness, until_on, wait_for, Harness};
+use ferrofetch_core::fault;
 use ferrofetch_core::plugins::tool_media::{download_args, LIVE_NOT_SUPPORTED};
 use ferrofetch_core::plugins::{
     HostPlugin, PluginContext, PluginError, Resolved, ToolJob, ToolMedia, ToolSlot, FEATURE_OFF,
@@ -426,6 +427,9 @@ const THREE_FRAGMENTS: [&str; 3] = [
 ];
 /// The prefix of a tool download's work folder (`tool_work_dir`).
 const WORK_FOLDER_PREFIX: &str = ".ferrofetch-tool-";
+/// How long each crawl in the limits test keeps the tool busy: long enough that crawls
+/// started together would surely meet.
+const OVERLAP_WINDOW_MS: u64 = 150;
 /// How often the list database is looked at while waiting for a save.
 const STORE_POLL: Duration = Duration::from_millis(20);
 
@@ -688,17 +692,24 @@ async fn switching_off_fails_queued_parts_with_a_reason() {
 async fn a_cut_off_expansion_resumes_after_a_restart() {
     let h = harness().await;
     video_on(&h, three_parts()).await;
-    h.engine.add_links(paste(page("/watch/a", None).as_str())).await.unwrap();
+    let url = page("/watch/a", None);
+    // The crawl waits before it asks the tool until the gate goes, after the kill.
+    let gate = fault::hold_crawls(&url);
+    h.engine.add_links(paste(url.as_str())).await.unwrap();
     // The engine saves the page link right after the paste; once the database has it,
-    // the process is killed, most likely while the crawl still runs.
+    // the process is killed while the crawl is held.
     let deadline = Instant::now() + common::WAIT;
     while stored_links(&h) == 0 {
         assert!(Instant::now() < deadline, "the page link was never saved");
         tokio::time::sleep(STORE_POLL).await;
     }
     h.engine.abort_for_tests().await;
+    drop(gate);
     let engine = h.reopen().await;
     let mut rx = engine.subscribe();
+    let at_open = engine.snapshot().await;
+    assert_eq!(at_open.links.len(), 1, "{:?}", at_open.links);
+    assert_eq!(at_open.links[0].url, url.as_str());
     let snap = until_on(&engine, &mut rx, "the parts in their package", |s| {
         s.links.len() == 3
             && s.links.iter().all(|l| l.state != LinkState::Checking)
@@ -729,5 +740,74 @@ async fn auto_add_and_auto_start_reach_the_parts() {
         .packages
         .iter()
         .all(|p| p.list == ListKind::Downloads && p.name == "Clip a"));
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn crawls_keep_to_the_check_limits() {
+    // Once with one check in all, once with one per host: either way the tool is asked
+    // about one page at a time.
+    for (parallel, per_host) in [(1, 8), (8, 1)] {
+        let mut h = harness().await;
+        video_on(&h, video_only()).await;
+        h.settings(|s| {
+            s.grabber.check_parallel = parallel;
+            s.grabber.check_per_host = per_host;
+        })
+        .await;
+        let busy = TempDir::new().unwrap();
+        let encoded = utf8_percent_encode(&busy.path().to_string_lossy(), NON_ALPHANUMERIC).to_string();
+        let pages: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .map(|id| format!("{SITE}/watch/{id}?busy={encoded}&query_ms={OVERLAP_WINDOW_MS}"))
+            .collect();
+        h.engine.add_links(paste(&pages.join("\n"))).await.unwrap();
+        let snap = settled(&mut h, pages.len()).await;
+        assert!(
+            snap.links.iter().all(|l| l.availability == Availability::Online),
+            "{:?}",
+            snap.links
+        );
+        assert!(
+            !busy.path().join("overlap").exists(),
+            "two crawls ran at once with {parallel} in all, {per_host} per host"
+        );
+        h.engine.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn check_again_keeps_the_folder_of_the_pages_package() {
+    let mut h = harness().await;
+    video_on(&h, video_only()).await;
+    // A full path where no tool is: the first crawl cannot run it.
+    let missing = h.data.path().join("no-such-tool.exe");
+    h.settings(|s| s.video.tool_path = missing.display().to_string()).await;
+    let mine = h.data.path().join("mine");
+    let req = AddLinksRequest {
+        save_to: Some(mine.display().to_string()),
+        ..paste(page("/watch/a", None).as_str())
+    };
+    h.engine.add_links(req).await.unwrap();
+    let snap = h
+        .until("the page kept", |s| {
+            s.links.len() == 1 && s.links[0].availability == Availability::WebPage
+        })
+        .await;
+    let page_link = snap.links[0].id;
+    // The paste is long gone when the user fixes the tool and checks the page again.
+    let tool = fake_tool().to_string_lossy().into_owned();
+    h.settings(|s| s.video.tool_path = tool).await;
+    h.engine
+        .recheck(Selection { packages: vec![], links: vec![page_link] })
+        .await;
+    let snap = h
+        .until("the part in place of the page", |s| {
+            s.links.len() == 1 && s.links[0].id != page_link && s.links[0].state != LinkState::Checking
+        })
+        .await;
+    let p = grabber_package(&snap, "Clip a");
+    assert_eq!(p.save_to, mine.display().to_string());
+    assert_eq!(names_of(&snap, p), ["Clip a.mp4"]);
     h.engine.shutdown().await;
 }

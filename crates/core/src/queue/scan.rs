@@ -76,15 +76,20 @@ impl Actor {
         let Some(paste) = self.grabber.take_report(id, gen) else { return };
         // Read before the paste's count is closed: a paste with nothing left to check
         // is forgotten at the end of this change.
-        let overrides = self.grabber.intake(paste).map(|i| i.overrides.clone()).unwrap_or_default();
+        let pasted = self.grabber.intake(paste).map(|i| i.overrides.clone());
         if let Some(paste) = paste {
             self.grabber.finish_one(paste);
         }
         let Some(link) = self.model.link(id).cloned() else { return self.after_grabber_change(Vec::new()) };
-        let in_grabber = self.model.package(link.package_id).is_some_and(|p| p.list == ListKind::Grabber);
+        let home = self.model.package(link.package_id);
+        let in_grabber = home.is_some_and(|p| p.list == ListKind::Grabber);
+        // Crawled again by "check again", long after its paste: the folder of the page's
+        // package holds instead (the user may have set it), as for a scanned page. Its
+        // name does not: it was taken from the page's address, not given by the user.
+        let fallback = || Overrides { save_to: home.map(|p| p.save_to.clone()), ..Overrides::default() };
+        let mut overrides = pasted.unwrap_or_else(fallback);
         let warning = match found {
             Ok(crawled) if !crawled.links.is_empty() && in_grabber => {
-                let mut overrides = overrides;
                 if overrides.package_name.is_none() {
                     // A plugin is outside code: the name it gives is made safe like a
                     // file name before it names a package (and its folder).
@@ -97,6 +102,7 @@ impl Actor {
                 self.settle_leavers(&mut grouper);
                 return self.after_grabber_change(Vec::new());
             }
+            // Worded for videos: the video plugin is the only one that expands pages.
             Ok(crawled) if crawled.links.is_empty() => Some(format!("No videos were found on {}.", link.url)),
             // Moved out of the Grabber meanwhile: nothing replaces it there.
             Ok(_) => None,

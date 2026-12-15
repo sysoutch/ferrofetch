@@ -1,7 +1,10 @@
 //! Online checks of many links at once, polite to each host: a few checks in all, and
 //! only a few per host, since hosts throttle or ban clients that probe them in bursts.
+//! Crawling a page the Grabber replaces by its links (a video page) is such a probe
+//! too, and takes the same places (`limited`).
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use ferrofetch_shared::Availability;
@@ -38,15 +41,22 @@ impl Checker {
         let Some(plugin) = registry.find(url) else {
             return from_url(url, Availability::Unsupported);
         };
+        match self.limited(url, plugin.check(cx, url)).await {
+            Some(Ok(result)) => result,
+            Some(Err(_)) | None => from_url(url, Availability::Unknown),
+        }
+    }
+
+    /// Runs `work` for `url` once a place in all and one with `url`'s host are free.
+    /// `None` only if the places can no longer be had, which this type never causes.
+    pub async fn limited<F: Future>(&self, url: &Url, work: F) -> Option<F::Output> {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
         // The host's slot first: a check waiting for its host must not hold one of the
         // total slots, or one busy host would block checks of every other.
         let _host_slot = self.host_slot(host).await;
         // Only fails once the semaphore is closed, which this type never does.
-        let Ok(_total_slot) = self.total.acquire().await else {
-            return from_url(url, Availability::Unknown);
-        };
-        plugin.check(cx, url).await.unwrap_or_else(|_| from_url(url, Availability::Unknown))
+        let _total_slot = self.total.acquire().await.ok()?;
+        Some(work.await)
     }
 
     async fn host_slot(&self, host: String) -> HostSlot<'_> {

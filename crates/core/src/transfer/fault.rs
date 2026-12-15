@@ -1,5 +1,6 @@
 //! Test seams: make writes to one target's `.part` fail after a byte budget, slow a
-//! move down, or hold a tool run that has finished before it reports.
+//! move down, hold a tool run that has finished before it reports, or hold a page's
+//! crawl before the tool is asked.
 //!
 //! Why a registry keyed by target path rather than a field on `DownloadRequest`: the
 //! request is a public type every caller builds, and a production field only tests would
@@ -123,6 +124,47 @@ pub(crate) async fn tool_finish_gate(target: &Path) {
     let gate = FINISH_GATES.lock().unwrap().as_ref().and_then(|m| m.get(target).cloned());
     if let Some(gate) = gate {
         // Closed when the gate is dropped: then the run goes on as well.
+        let _ = gate.acquire().await;
+    }
+}
+
+/// page (no fragment) -> gate a crawl of that page waits at before it runs the tool
+static CRAWL_GATES: Mutex<Option<HashMap<String, Arc<Semaphore>>>> = Mutex::new(None);
+
+/// Holds every crawl of one page before the tool is asked, for as long as it lives, so
+/// a test can make a kill land while the crawl surely has not ended. Dropping it lets
+/// a crawl still waiting go on.
+pub struct CrawlGate {
+    page: String,
+    gate: Arc<Semaphore>,
+}
+
+/// Crawls of `page` (its address without a fragment) wait until the gate is dropped.
+pub fn hold_crawls(page: &url::Url) -> CrawlGate {
+    let gate = Arc::new(Semaphore::new(0));
+    let page = page.as_str().to_string();
+    CRAWL_GATES
+        .lock()
+        .unwrap()
+        .get_or_insert_with(HashMap::new)
+        .insert(page.clone(), gate.clone());
+    CrawlGate { page, gate }
+}
+
+impl Drop for CrawlGate {
+    fn drop(&mut self) {
+        if let Some(map) = CRAWL_GATES.lock().unwrap().as_mut() {
+            map.remove(&self.page);
+        }
+        self.gate.close();
+    }
+}
+
+/// Called by a crawl before it asks the tool: waits while a gate holds `page`.
+pub(crate) async fn crawl_gate(page: &url::Url) {
+    let gate = CRAWL_GATES.lock().unwrap().as_ref().and_then(|m| m.get(page.as_str()).cloned());
+    if let Some(gate) = gate {
+        // Closed when the gate is dropped: then the crawl goes on as well.
         let _ = gate.acquire().await;
     }
 }

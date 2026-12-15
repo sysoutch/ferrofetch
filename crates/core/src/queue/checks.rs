@@ -23,6 +23,11 @@ use crate::plugins::{CheckResult, Crawled, HostPlugin, PluginContext, Registry};
 use crate::storage::{lookup_login, SecretStore};
 use crate::transfer::{checksum_from_url, file_name_from_response};
 
+/// Why a page has no links when its plugin panicked while reading it.
+const CRAWL_PANICKED: &str = "Reading the page stopped unexpectedly";
+/// Why a page has no links when no place to read it could be had (never expected).
+const CRAWL_NOT_STARTED: &str = "Reading the page could not be started";
+
 /// One ended check.
 pub(crate) struct CheckReport {
     pub link: LinkId,
@@ -44,7 +49,8 @@ impl Actor {
     /// Starts what each `(link, generation, url)` needs: a page its plugin `expands` is
     /// crawled for the links that replace it, any other link is checked.
     pub(super) fn start_checks(&self, items: Vec<(LinkId, u64, Url)>) {
-        let (pages, files): (Vec<_>, Vec<_>) = items.into_iter().partition(|(_, _, url)| self.expands(url));
+        let (pages, files): (Vec<_>, Vec<_>) =
+            items.into_iter().partition(|(_, _, url)| self.expands(url));
         for (link, gen, url) in pages {
             self.spawn_expand(link, gen, url);
         }
@@ -157,7 +163,7 @@ async fn scan(tools: &Tools, url: &Url) -> Result<Vec<Url>, String> {
     match AssertUnwindSafe(plugin.crawl(&cx, url)).catch_unwind().await {
         Ok(Ok(found)) => Ok(found),
         Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("Reading the page stopped unexpectedly".into()),
+        Err(_) => Err(CRAWL_PANICKED.into()),
     }
 }
 
@@ -165,16 +171,23 @@ async fn scan(tools: &Tools, url: &Url) -> Result<Vec<Url>, String> {
 /// why they could not be read.
 async fn expand(tools: &Tools, url: &Url) -> Result<Crawled, String> {
     let (plugin, cx) = plugin_for(tools, url).await?;
-    match AssertUnwindSafe(plugin.crawl_named(&cx, url)).catch_unwind().await {
-        Ok(Ok(found)) => Ok(found),
-        Ok(Err(e)) => Err(e.to_string()),
-        Err(_) => Err("Reading the page stopped unexpectedly".into()),
+    // Within the checks' limits: pasting many video pages must not start the tool for
+    // all of them at once.
+    let crawl = AssertUnwindSafe(plugin.crawl_named(&cx, url)).catch_unwind();
+    match tools.checker.limited(url, crawl).await {
+        Some(Ok(Ok(found))) => Ok(found),
+        Some(Ok(Err(e))) => Err(e.to_string()),
+        Some(Err(_)) => Err(CRAWL_PANICKED.into()),
+        None => Err(CRAWL_NOT_STARTED.into()),
     }
 }
 
 /// The plugin for `url` and what it is lent for one call: the current client and the
 /// stored login for the link's host.
-async fn plugin_for(tools: &Tools, url: &Url) -> Result<(Arc<dyn HostPlugin>, PluginContext), String> {
+async fn plugin_for(
+    tools: &Tools,
+    url: &Url,
+) -> Result<(Arc<dyn HostPlugin>, PluginContext), String> {
     let Some(plugin) = tools.registry.find(url) else {
         return Err(format!("This type of link is not supported ({}://)", url.scheme()));
     };

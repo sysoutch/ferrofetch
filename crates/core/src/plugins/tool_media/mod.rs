@@ -272,6 +272,9 @@ impl HostPlugin for ToolMedia {
     async fn crawl_named(&self, _cx: &PluginContext, url: &Url) -> Result<Crawled, PluginError> {
         let program = ToolMedia::tool(&self.video())?;
         let page = without_fragment(url);
+        // Lets a test hold the crawl, so a kill lands before the tool has answered.
+        #[cfg(feature = "test-util")]
+        crate::transfer::fault::crawl_gate(&page).await;
         let json = tool_json(&program, &page, self.query_timeout).await?;
         let listing = parse_listing(&json, &page)?;
         self.remember(&listing.videos);

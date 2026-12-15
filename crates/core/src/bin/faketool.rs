@@ -9,6 +9,9 @@
 //! `hang=1`, `child=1` (with `beat_dir=<dir>` for where its heartbeat goes, the `-P`
 //! folder otherwise), and `log=<path>` (also for queries), which records every call
 //! (its arguments and the folder it was started in).
+//! Query parameters (query): `busy=<dir>` with `query_ms=<ms>` marks the query as running
+//! in `<dir>` for `query_ms` before it answers; a query that finds another one running
+//! there writes `<dir>/overlap`, so tests see whether queries ever ran at once.
 
 use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
@@ -44,6 +47,11 @@ const HEARTBEAT_MS: u64 = 50;
 const HEARTBEAT_FILE: &str = "heartbeat.txt";
 /// How long "for ever" sleeps at a time.
 const FOREVER_NAP: Duration = Duration::from_secs(3600);
+
+/// While a query runs with `busy=<dir>`: this file exists in `<dir>`.
+const BUSY_FILE: &str = "busy";
+/// Written into `<dir>` by a query that found another one running there.
+const OVERLAP_FILE: &str = "overlap";
 
 /// The progress template's prefix the tool removes before printing it.
 const TEMPLATE_PREFIX: &str = "download:";
@@ -124,7 +132,11 @@ fn main() {
         _ => {}
     }
     match download {
-        None => query(&url),
+        None => {
+            let busy = Busy::enter(&url);
+            query(&url);
+            drop(busy);
+        }
         Some(Err(message)) => fail(EXIT_USAGE, &message),
         Some(Ok(d)) => d.run(&call, &url),
     }
@@ -270,6 +282,33 @@ fn percent_decode(text: &str) -> String {
         }
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A query marked as running (`busy=<dir>`), held `query_ms` long; leaving unmarks it.
+struct Busy(Option<PathBuf>);
+
+impl Busy {
+    fn enter(url: &Url) -> Busy {
+        let Some(dir) = url.query.get("busy").map(PathBuf::from) else {
+            return Busy(None);
+        };
+        let marker = dir.join(BUSY_FILE);
+        // `create_new` fails when the file is there: another query is running.
+        if OpenOptions::new().write(true).create_new(true).open(&marker).is_err() {
+            fs::write(dir.join(OVERLAP_FILE), "overlap").expect("write the overlap file");
+            return Busy(None);
+        }
+        thread::sleep(Duration::from_millis(url.number("query_ms", 0)));
+        Busy(Some(marker))
+    }
+}
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        if let Some(marker) = &self.0 {
+            let _ = fs::remove_file(marker);
+        }
+    }
 }
 
 /// `--dump-single-json`: one JSON document by the URL's path.

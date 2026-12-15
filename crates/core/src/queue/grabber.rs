@@ -480,8 +480,8 @@ impl Actor {
     }
 
     /// A page whose expansion found nothing to replace it (or that left the Grabber
-    /// meanwhile) stays as what it is: a web page, waiting, placed for good (a restart does not crawl it again; "check again"
-    /// does).
+    /// meanwhile) stays as what it is: a web page, waiting, placed for good (a restart
+    /// does not crawl it again; "check again" does).
     pub(super) fn keep_page(&mut self, id: LinkId) {
         self.grabber.placed.remove(&id);
         self.placed_for_good(id);
