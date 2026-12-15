@@ -11,7 +11,7 @@
 
 ![The Downloads tab with one package opened, dark theme](docs/screenshots/downloads-dark.png)
 
-> **Status: early development (0.1.0).** A preview is published on the
+> **Status: early development (0.2.0).** A preview is published on the
 > [releases page](https://github.com/sysoutch/ferrofetch/releases). Windows is the tested
 > platform. The installers for Linux and macOS are built automatically and nobody has run
 > them yet. There are no plugins for specific hosting sites. Expect rough edges.
