@@ -312,6 +312,17 @@
     letter-spacing: var(--masked-tracking);
 }
 
+/* A plain text entry of a list (a video host, a subtitle language). */
+.list-value {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+/* A button whose call is under way: it waits like the others, but says it works. */
+.button[aria-busy="true"]:disabled {
+    cursor: progress;
+}
+
 .add-bar {
     display: flex;
     flex-wrap: wrap;

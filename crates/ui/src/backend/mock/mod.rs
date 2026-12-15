@@ -36,6 +36,9 @@
 //!   when-finished countdown (60 seconds unless given); `countdownRan()` lists the actions
 //!   that reached zero (nothing ever runs). A run that ends with every download finished
 //!   starts it too when the when-finished setting is Sleep or Shutdown.
+//! - `__ferrofetchMock.failNextToolGet()` makes the next `video_tool_get` ("Get yt-dlp",
+//!   "Check for update") fail once, with the engine's checksum sentence;
+//!   `__ferrofetchMock.settings().video` (or `dump().video`) shows the video settings.
 //!
 //! URL parameters: `?links=N` generates N links (`&packages=P` puts them in P
 //! packages); `?fail_snapshot=1` makes the first
@@ -46,6 +49,8 @@ mod countdown;
 mod fixtures;
 mod grabber;
 mod model;
+mod video_pages;
+mod video_tool;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -71,6 +76,8 @@ const PACKAGES_PARAM: &str = "packages";
 const FAIL_SNAPSHOT_PARAM: &str = "fail_snapshot";
 /// Why a failed snapshot failed, as the shell would word it.
 const SNAPSHOT_FAILURE: &str = "The download engine is not running (mock failure).";
+/// How long the mock's `video_tool_get` takes, so its busy state can be seen.
+const TOOL_GET_MS: u32 = 800;
 /// Name of the console object holding the debug triggers.
 const DEBUG_GLOBAL: &str = "__ferrofetchMock";
 
@@ -177,6 +184,9 @@ impl Backend for MockBackend {
         }
         if cmd == "snapshot" && self.inner.fail_snapshot.replace(false) {
             return Err(SNAPSHOT_FAILURE.into());
+        }
+        if cmd == "video_tool_get" {
+            sleep(TOOL_GET_MS).await;
         }
         if cmd == "update_settings" {
             let hold = self.inner.hold_next_save_ms.replace(0);
@@ -342,6 +352,12 @@ fn install_debug_triggers(inner: &Rc<Inner>) {
             i.model.borrow_mut().secret_store_available = available;
             i.emit(vec![EngineEvent::SecretStoreChanged { available }]);
         }),
+    );
+    let i = Rc::clone(inner);
+    add_trigger(
+        &triggers,
+        "failNextToolGet",
+        Closure::new(move |_: JsValue| i.model.borrow_mut().fail_next_tool_get = true),
     );
     let i = Rc::clone(inner);
     add_trigger(

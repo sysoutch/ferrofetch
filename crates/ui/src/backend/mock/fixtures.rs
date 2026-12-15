@@ -1,9 +1,10 @@
-//! The mock's starting lists: five packages and forty links that between them show
-//! every `LinkState`, every `Availability`, both lists, one package being extracted and
-//! a download about to finish. `generated` builds a large list for performance checks.
+//! The mock's starting lists: six packages and forty-three links that between them show
+//! every `LinkState`, every `Availability`, both lists, one package being extracted, a
+//! download about to finish and the parts of a video. `generated` builds a large list for performance checks.
 
 use std::collections::{HashMap, HashSet};
 
+use ferrofetch_shared::links::{find_urls, with_media_part, MediaPart};
 use ferrofetch_shared::{
     Availability, ExtractState, LinkId, LinkInfo, LinkState, ListKind, PackageId, PackageInfo,
     Priority, RunState, Settings,
@@ -24,6 +25,8 @@ const GENERATED_PACKAGE_SIZE: usize = 100;
 /// Every tenth generated package (the tenth, twentieth, …) goes to the Link Grabber, so
 /// a list of a few big packages stays in Downloads.
 const GENERATED_GRABBER_EVERY: usize = 10;
+/// The video page of the fixture's video parts.
+const SAMPLE_CLIP_PAGE: &str = "https://video.example/watch?v=clip";
 /// Seed for the mock's jitter.
 const RNG_SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -175,6 +178,8 @@ impl Builder {
             fail_next_save: false,
             refuse_saves: 0,
             events_after_error: Vec::new(),
+            tool_downloads: 0,
+            fail_next_tool_get: false,
         }
     }
 }
@@ -319,6 +324,47 @@ pub fn standard() -> Model {
     {
         if let Some(link) = b.links.get_mut(id) {
             link.enabled = false;
+        }
+    }
+
+    // Downloads: the parts of a video (its page on a video host), one on its way.
+    let clip = b.add(
+        ListKind::Downloads,
+        "Sample clip",
+        "video.example",
+        vec![
+            (
+                "Sample clip.mp4",
+                Some(250 * MIB),
+                S::Downloading,
+                A::Online,
+                100 * MIB,
+            ),
+            (
+                "Sample clip.en.vtt",
+                Some(38 * KIB),
+                S::Finished,
+                A::Online,
+                38 * KIB,
+            ),
+            ("Sample clip.jpg", Some(96 * KIB), S::Queued, A::Online, 0),
+        ],
+    );
+    let parts = [
+        MediaPart::Video,
+        MediaPart::Subtitles("en".into()),
+        MediaPart::Thumbnail,
+    ];
+    let page = find_urls(SAMPLE_CLIP_PAGE).into_iter().next();
+    let ids = b
+        .packages
+        .iter()
+        .find(|p| p.id == clip)
+        .map(|p| p.links.clone())
+        .unwrap_or_default();
+    for (id, part) in ids.iter().zip(&parts) {
+        if let (Some(link), Some(page)) = (b.links.get_mut(id), page.as_ref()) {
+            link.url = with_media_part(page, part).to_string();
         }
     }
 

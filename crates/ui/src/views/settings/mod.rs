@@ -15,6 +15,7 @@ mod logins;
 mod packagizer;
 mod rules;
 mod tray;
+mod video;
 
 use leptos::prelude::*;
 use wasm_bindgen::JsCast;
@@ -32,6 +33,7 @@ fn page_title(page: SettingsPage) -> Key {
         SettingsPage::Packagizer => Key::PagePackagizer,
         SettingsPage::Filters => Key::PageFilters,
         SettingsPage::Extraction => Key::PageExtraction,
+        SettingsPage::Video => Key::PageVideo,
         SettingsPage::Logins => Key::PageLogins,
         SettingsPage::Appearance => Key::SettingsAppearance,
         SettingsPage::Tray => Key::PageTray,
@@ -126,6 +128,7 @@ pub fn SettingsView() -> impl IntoView {
                     SettingsPage::Packagizer => view! { <packagizer::PackagizerPage/> }.into_any(),
                     SettingsPage::Filters => view! { <filters::FiltersPage/> }.into_any(),
                     SettingsPage::Extraction => view! { <extraction::ExtractionPage/> }.into_any(),
+                    SettingsPage::Video => view! { <video::VideoPage/> }.into_any(),
                     SettingsPage::Logins => view! { <logins::LoginsPage/> }.into_any(),
                     SettingsPage::Appearance => view! { <appearance::AppearancePage/> }.into_any(),
                     SettingsPage::Tray => view! { <tray::TrayPage/> }.into_any(),

@@ -23,4 +23,5 @@ pub mod snapshot_loads;
 pub mod sort;
 pub mod startup_warnings;
 pub mod typed_password;
+pub mod video_page;
 pub mod window;

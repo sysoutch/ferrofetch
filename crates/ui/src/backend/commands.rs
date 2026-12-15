@@ -7,7 +7,7 @@
 
 use ferrofetch_shared::{
     AddLinksRequest, AppInfo, LinkId, LinkPatch, ListKind, MoveTarget, PackagePatch, Priority,
-    PromptAnswer, RemoveMode, Selection, Settings, Snapshot,
+    PromptAnswer, RemoveMode, Selection, Settings, Snapshot, ToolInstall, ToolProgram,
 };
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -184,9 +184,31 @@ pub async fn pick_folder() -> Result<Option<String>, String> {
     invoke("pick_folder", Value::Null).await
 }
 
+pub async fn pick_file() -> Result<Option<String>, String> {
+    invoke("pick_file", Value::Null).await
+}
+
 /// Puts `text` on the clipboard as the app's own (the clipboard watcher skips it).
 pub async fn copy_text(text: String) -> Result<(), String> {
     invoke("copy_text", json!({ "text": text })).await
+}
+
+// The video tool
+
+/// Where `program` is on the PATH, if anywhere.
+pub async fn video_tool_detect(program: ToolProgram) -> Result<Option<String>, String> {
+    invoke("video_tool_detect", json!({ "program": program })).await
+}
+
+/// The version of the tool in the engine's settings; `None` while the switch is off or
+/// no tool is set.
+pub async fn video_tool_version() -> Result<Option<String>, String> {
+    invoke("video_tool_version", Value::Null).await
+}
+
+/// Downloads (or checks) the tool's latest release; the settings stay as they are.
+pub async fn video_tool_get() -> Result<ToolInstall, String> {
+    invoke("video_tool_get", Value::Null).await
 }
 
 // When finished

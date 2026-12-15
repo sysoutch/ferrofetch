@@ -6,11 +6,12 @@
 //! the files it links to, or says it found none.
 //!
 //! The mock has no network: what a check finds is decided by the URL (see
-//! `check_result`), and a scanned page always links to the same few files.
+//! `check_result`), a scanned page always links to the same few files, and a video page
+//! always holds the same video (`video_pages.rs`).
 
 use std::collections::HashSet;
 
-use ferrofetch_shared::links::{find_urls, normalize_for_dedupe};
+use ferrofetch_shared::links::{find_urls, has_media_part, normalize_for_dedupe};
 use ferrofetch_shared::view::confirm_outcome::movable;
 use ferrofetch_shared::{
     AddLinksRequest, Availability, EngineEvent, LinkId, LinkState, ListKind, Notice, PackageId,
@@ -49,12 +50,23 @@ const BIG_PASTE_EXTENSIONS: &[&str] = &["zip", "mkv", "pdf", "html", "iso"];
 /// The engine names a second file of the same name in a package `name (2).ext`.
 const FIRST_COPY_NUMBER: u32 = 2;
 
+/// What a pending check does when it is due.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckKind {
+    /// Finds whether the file is there and its size.
+    Check,
+    /// Reads a web page for the files it links to (asked for by the user).
+    Scan,
+    /// Expands a video page into the parts the video settings choose.
+    Video,
+}
+
 /// A check or page scan under way.
 #[derive(Clone, Debug)]
 pub struct PendingCheck {
     pub link: LinkId,
     pub ticks_left: u32,
-    pub scan: bool,
+    pub kind: CheckKind,
 }
 
 /// What the mock's check finds for `url`.
@@ -63,6 +75,8 @@ fn check_result(url: &str) -> (Availability, Option<u64>) {
     if OFFLINE_MARKERS.iter().any(|m| lower.contains(m)) {
         return (Availability::Offline, None);
     }
+    // A part of a video (its address is the video page's): a file, never a page.
+    let is_part = has_media_part(url);
     let last = lower
         .split(['?', '#'])
         .next()
@@ -71,10 +85,11 @@ fn check_result(url: &str) -> (Availability, Option<u64>) {
         .next()
         .unwrap_or_default()
         .to_string();
-    let is_page = match last.rsplit_once('.') {
-        Some((_, ext)) => PAGE_EXTENSIONS.contains(&ext),
-        None => true,
-    };
+    let is_page = !is_part
+        && match last.rsplit_once('.') {
+            Some((_, ext)) => PAGE_EXTENSIONS.contains(&ext),
+            None => true,
+        };
     if is_page {
         return (Availability::WebPage, None);
     }
@@ -90,7 +105,7 @@ fn check_result(url: &str) -> (Availability, Option<u64>) {
 
 /// The engine's automatic package name: the file name without its extension (and
 /// without the volume of a split archive), dots and underscores read as spaces.
-fn package_name_for(file: &str) -> String {
+pub(super) fn package_name_for(file: &str) -> String {
     let lower = file.to_ascii_lowercase();
     let mut stem = file;
     if let Some(at) = lower.find(".part").filter(|_| lower.ends_with(".rar")) {
@@ -131,7 +146,7 @@ fn name_from_url(url: &str, host: &str) -> String {
 }
 
 /// `name`, or `name (2).ext`, `name (3).ext`… whichever `taken` does not report.
-fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+pub(super) fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     if !taken(name) {
         return name.to_string();
     }
@@ -172,7 +187,7 @@ impl Model {
     }
 
     /// The Grabber package of this name (letter case ignored) and folder, if any.
-    fn grabber_package(&self, name: &str, save_to: &str) -> Option<PackageId> {
+    pub(super) fn grabber_package(&self, name: &str, save_to: &str) -> Option<PackageId> {
         self.packages
             .iter()
             .find(|p| {
@@ -184,13 +199,23 @@ impl Model {
     }
 
     /// Starts (or restarts) a check or scan of `link`.
-    fn begin_check(&mut self, link: LinkId, ticks: u32, scan: bool) {
+    fn begin_check(&mut self, link: LinkId, ticks: u32, kind: CheckKind) {
         self.checks.retain(|c| c.link != link);
         self.checks.push(PendingCheck {
             link,
             ticks_left: ticks,
-            scan,
+            kind,
         });
+    }
+
+    /// How a check of `url` goes: like the engine, a video page is expanded wherever a
+    /// check starts (a paste, the start, "check again").
+    fn check_kind(&self, url: &str) -> CheckKind {
+        if self.is_video_page(url) {
+            CheckKind::Video
+        } else {
+            CheckKind::Check
+        }
     }
 
     /// At start, like the engine's `recheck_unknown`: a Grabber link shown as checking
@@ -206,7 +231,11 @@ impl Model {
             })
             .collect();
         for (i, id) in checking.into_iter().enumerate() {
-            self.begin_check(id, CHECK_TICKS_MIN + i as u32 % CHECK_TICKS_SPREAD, false);
+            let kind = self
+                .links
+                .get(&id)
+                .map_or(CheckKind::Check, |l| self.check_kind(&l.url));
+            self.begin_check(id, CHECK_TICKS_MIN + i as u32 % CHECK_TICKS_SPREAD, kind);
         }
     }
 
@@ -294,7 +323,8 @@ impl Model {
                 touched.push(package);
             }
             if supported {
-                self.begin_check(id, CHECK_TICKS_MIN + i as u32 % CHECK_TICKS_SPREAD, false);
+                let kind = self.check_kind(url.as_str());
+                self.begin_check(id, CHECK_TICKS_MIN + i as u32 % CHECK_TICKS_SPREAD, kind);
             }
             ids.push(id);
         }
@@ -479,7 +509,11 @@ impl Model {
                         l.state = LinkState::Checking;
                     }
                 }
-                self.begin_check(*id, CHECK_TICKS_MIN + i as u32 % CHECK_TICKS_SPREAD, false);
+                let kind = self
+                    .links
+                    .get(id)
+                    .map_or(CheckKind::Check, |l| self.check_kind(&l.url));
+                self.begin_check(*id, CHECK_TICKS_MIN + i as u32 % CHECK_TICKS_SPREAD, kind);
             } else {
                 self.checks.retain(|c| c.link != *id);
                 if let Some(l) = self.links.get_mut(id) {
@@ -507,7 +541,7 @@ impl Model {
         if !self.grabber_page(id) {
             return done(Vec::new());
         }
-        self.begin_check(id, SCAN_TICKS, true);
+        self.begin_check(id, SCAN_TICKS, CheckKind::Scan);
         if let Some(l) = self.links.get_mut(&id) {
             l.state = LinkState::Checking;
         }
@@ -547,10 +581,21 @@ impl Model {
         }
         let mut events = Vec::new();
         let mut checked = Vec::new();
+        // Parts of expanded video pages: they arrive checked, so auto add takes them too.
+        let mut parts = Vec::new();
         for check in due {
-            if check.scan {
-                events.extend(self.scanned(check.link));
-                continue;
+            match check.kind {
+                CheckKind::Scan => {
+                    events.extend(self.scanned(check.link));
+                    continue;
+                }
+                CheckKind::Video => {
+                    let (expanded, found) = self.expand_video_page(check.link);
+                    events.extend(expanded);
+                    parts.extend(found);
+                    continue;
+                }
+                CheckKind::Check => {}
             }
             let Some(link) = self.links.get_mut(&check.link) else {
                 continue;
@@ -567,6 +612,7 @@ impl Model {
             events.push(self.links_event(&checked));
         }
         if self.settings.grabber.auto_add {
+            checked.extend(parts);
             events.extend(self.move_to_downloads(&checked));
         }
         events.extend(self.settle_auto_start());
@@ -621,10 +667,11 @@ impl Model {
             if let Some(i) = self.package_index(link.package_id) {
                 self.packages[i].links.push(id);
             }
+            let kind = self.check_kind(url.as_str());
             self.begin_check(
                 id,
                 CHECK_TICKS_MIN + found.len() as u32 % CHECK_TICKS_SPREAD,
-                false,
+                kind,
             );
             found.push(id);
         }

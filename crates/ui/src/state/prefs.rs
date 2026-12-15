@@ -25,6 +25,7 @@ pub enum SettingsPage {
     Packagizer,
     Filters,
     Extraction,
+    Video,
     Logins,
     Appearance,
     Tray,
@@ -33,13 +34,14 @@ pub enum SettingsPage {
 }
 
 impl SettingsPage {
-    pub const ALL: [SettingsPage; 11] = [
+    pub const ALL: [SettingsPage; 12] = [
         SettingsPage::General,
         SettingsPage::Connections,
         SettingsPage::Grabber,
         SettingsPage::Packagizer,
         SettingsPage::Filters,
         SettingsPage::Extraction,
+        SettingsPage::Video,
         SettingsPage::Logins,
         SettingsPage::Appearance,
         SettingsPage::Tray,

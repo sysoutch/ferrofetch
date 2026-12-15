@@ -70,11 +70,16 @@ pub struct Model {
     pub refuse_saves: u32,
     /// Events to send even though the command failed (a refusal's newer settings).
     pub events_after_error: Vec<EngineEvent>,
+    /// How often `video_tool_get` succeeded: the first one "downloads", later ones find
+    /// the file up to date.
+    pub tool_downloads: u32,
+    /// The next `video_tool_get` fails as a checksum mismatch. For the debug trigger.
+    pub fail_next_tool_get: bool,
 }
 
 pub(super) type Outcome = Result<(Value, Vec<EngineEvent>), String>;
 
-fn arg<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
+pub(super) fn arg<T: DeserializeOwned>(args: &Value, name: &str) -> Result<T, String> {
     let value = args.get(name).cloned().unwrap_or(Value::Null);
     serde_json::from_value(value).map_err(|_| format!("The argument `{name}` could not be read."))
 }
@@ -89,6 +94,9 @@ pub(super) fn now_secs() -> i64 {
 
 impl Model {
     pub fn handle(&mut self, cmd: &str, args: &Value) -> Outcome {
+        if let Some(answer) = self.video_tool(cmd, args) {
+            return answer;
+        }
         match cmd {
             "snapshot" => Ok((
                 serde_json::to_value(self.snapshot()).map_err(|e| e.to_string())?,
@@ -446,6 +454,7 @@ impl Model {
             "lastOpened": self.last_opened,
             "lastRemoveMode": self.last_remove_mode.map(|m| format!("{m:?}")),
             "runState": format!("{:?}", self.run_state),
+            "video": self.settings.video,
         })
     }
 

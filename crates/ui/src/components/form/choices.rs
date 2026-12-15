@@ -1,7 +1,9 @@
 //! The words for every choice setting's values, for the pages that offer them and for
 //! the "All settings" page, which finds them by key and value.
 
-use ferrofetch_shared::{Density, ExtractTarget, FileExistsPolicy, Language, OnFinish, Theme};
+use ferrofetch_shared::{
+    Density, ExtractTarget, FileExistsPolicy, Language, OnFinish, Theme, VideoQuality,
+};
 use serde_json::Value;
 
 use crate::i18n::Key;
@@ -71,6 +73,20 @@ pub fn density_options() -> Vec<(Density, Key)> {
     ]
 }
 
+pub fn video_quality_options() -> Vec<(VideoQuality, Key)> {
+    VideoQuality::ALL
+        .into_iter()
+        .map(|quality| {
+            let key = match quality {
+                VideoQuality::Best => Key::QualityBest,
+                VideoQuality::UpTo1080 => Key::QualityUpTo1080,
+                VideoQuality::UpTo720 => Key::QualityUpTo720,
+            };
+            (quality, key)
+        })
+        .collect()
+}
+
 /// The words for `value` of the choice setting `key`, if it is one.
 pub fn choice_label(key: &str, value: &Value) -> Option<Key> {
     fn find<T: serde::Serialize>(options: Vec<(T, Key)>, value: &Value) -> Option<Key> {
@@ -86,6 +102,7 @@ pub fn choice_label(key: &str, value: &Value) -> Option<Key> {
         "appearance.theme" => find(theme_options(), value),
         "appearance.language" => find(language_options(), value),
         "appearance.density" => find(density_options(), value),
+        "video.quality" => find(video_quality_options(), value),
         _ => None,
     }
 }
