@@ -20,6 +20,15 @@ use crate::i18n::{t, Key};
 use crate::state::{stores, SettingsPage};
 
 const SEARCH_ID: &str = "all-settings-search";
+/// Settings without a default to compare with or go back to: the download folder's
+/// default is empty, but the engine fills in the user's downloads folder and keeps the
+/// current one when asked for an empty one. (An empty program path is a real default:
+/// "not set".)
+const NO_DEFAULT: &[&str] = &["general.download_dir"];
+
+fn has_default(key: &str) -> bool {
+    !NO_DEFAULT.contains(&key)
+}
 
 /// Every key once, with its default.
 fn keys() -> Vec<(String, Value)> {
@@ -53,11 +62,11 @@ pub fn AllPage() -> impl IntoView {
         })
     });
     let reset_shown = move |_| {
-        // Without the download folder, which has no default to go back to (see KeyRow).
+        // Without the settings that have no default to go back to (`NO_DEFAULT`).
         let rows: Vec<(String, Value)> = shown
             .get_untracked()
             .into_iter()
-            .filter(|(_, default)| *default != "")
+            .filter(|(key, _)| has_default(key))
             .collect();
         confirm.set(Some(ConfirmRequest {
             title: Key::ResetAllTitle,
@@ -138,10 +147,7 @@ fn KeyRow(key: String, default: Value) -> impl IntoView {
                 .with(|s| key_value(s, &key).unwrap_or(Value::Null))
         })
     };
-    // The download folder's default is empty: the engine fills in the user's downloads
-    // folder and keeps the current one when asked for an empty one, so there is no
-    // default to compare with or go back to.
-    let comparable = default != "";
+    let comparable = has_default(&key);
     let changed = {
         let default = default.clone();
         Memo::new(move |_| comparable && value.with(|v| *v != default))

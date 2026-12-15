@@ -343,7 +343,9 @@ fn VersionLine(installs: RwSignal<u32>) -> impl IntoView {
     let version = RwSignal::new(Version::Unknown);
     let asked = StoredValue::new(0_u64);
     Effect::new(move |_| {
-        watched.track();
+        // Read, not only `track()`ed: a memo is lazy, and one that never ran has not
+        // subscribed to the settings yet, so a change of them would not reach here.
+        watched.with(|_| ());
         installs.track();
         let question = asked.get_value().wrapping_add(1);
         asked.set_value(question);
