@@ -49,6 +49,9 @@ struct Shared {
     tasks: Arc<Mutex<JoinSet<()>>>,
     #[cfg_attr(not(feature = "test-util"), allow(dead_code))]
     persist: Arc<Persist>,
+    /// The same clients the engine task uses; rebuilt in place when the connection
+    /// settings change, so requests made outside the engine follow them too.
+    clients: Arc<Clients>,
 }
 
 impl Engine {
@@ -96,6 +99,7 @@ impl Engine {
             .map_err(|e| EngineError(format!("The connection settings cannot be used: {e}")))?;
 
         let autostart = settings.general.autostart_on_launch;
+        let clients = Arc::new(clients);
         let persist = Arc::new(Persist::start(store));
         let tasks = Arc::new(Mutex::new(JoinSet::new()));
         let bus = EventBus::new();
@@ -107,7 +111,7 @@ impl Engine {
             retry_base_ms: cfg.retry_scale_ms,
             registry: cfg.registry,
             limiter: Limiter::unlimited(),
-            clients: Arc::new(clients),
+            clients: clients.clone(),
             bus: bus.clone(),
             persist: persist.clone(),
             tasks: tasks.clone(),
@@ -118,7 +122,7 @@ impl Engine {
         let engine = Engine {
             tx,
             bus,
-            shared: Arc::new(Shared { actor: Mutex::new(Some(handle)), tasks, persist }),
+            shared: Arc::new(Shared { actor: Mutex::new(Some(handle)), tasks, persist, clients }),
         };
         if autostart {
             engine.start().await;
@@ -291,6 +295,14 @@ impl Engine {
 
     pub async fn answer_prompt(&self, id: u64, answer: PromptAnswer) {
         self.call(|r| Command::AnswerPrompt(id, answer, r)).await
+    }
+
+    /// An HTTP client for a request made on the engine's behalf outside a transfer (the
+    /// video tool's download): the user's proxy, timeouts and user agent, chosen exactly
+    /// as for a transfer. With a proxy switched on and none usable this fails; it never
+    /// hands out a client that would go out directly instead.
+    pub async fn http_client(&self) -> Result<reqwest::Client> {
+        self.shared.clients.pick().await.map_err(|reason| EngineError(reason.into()))
     }
 
     /// Stops transfers, waits for them, writes everything and closes the database; the

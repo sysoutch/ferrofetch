@@ -1,5 +1,5 @@
 //! Commands that touch the machine rather than the engine: open a folder or a finished
-//! file, pick a folder, copy a text, report version and data folder. The
+//! file, pick a folder or a file, copy a text, report version and data folder. The
 //! web view never gets a file or program permission of its own; every path it names is
 //! checked here first (`folders.rs` for folders).
 
@@ -88,6 +88,28 @@ pub async fn pick_folder(app: AppHandle, window: WebviewWindow) -> Result<Option
     };
     let folder = picked.into_path().map_err(|e| e.to_string())?;
     Ok(Some(folder.display().to_string()))
+}
+
+/// The system file picker (to choose a program, such as the video tool); `None` when
+/// the user cancels. Only the chosen path comes back: nothing is started here.
+#[tauri::command]
+pub async fn pick_file(app: AppHandle, window: WebviewWindow) -> Result<Option<String>, String> {
+    let (tx, rx) = oneshot::channel();
+    // The callback form keeps the async runtime free while the dialog is open.
+    app.dialog()
+        .file()
+        .set_parent(&window)
+        .pick_file(move |picked| {
+            let _ = tx.send(picked);
+        });
+    let Some(picked) = rx
+        .await
+        .map_err(|_| "The file picker was closed.".to_string())?
+    else {
+        return Ok(None);
+    };
+    let file = picked.into_path().map_err(|e| e.to_string())?;
+    Ok(Some(file.display().to_string()))
 }
 
 /// The default-program launch can take a moment on Windows, so it runs off the async

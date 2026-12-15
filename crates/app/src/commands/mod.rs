@@ -8,6 +8,7 @@ mod on_finish;
 mod prompts;
 mod settings;
 mod system;
+mod video;
 
 /// Lists the commands once and expands to both the names (`REGISTERED`) and the Tauri
 /// invoke handler, so a command cannot be in one and not the other.
@@ -59,6 +60,10 @@ command_table! {
     system::open_folder,
     system::open_file,
     system::pick_folder,
+    system::pick_file,
+    video::video_tool_detect,
+    video::video_tool_version,
+    video::video_tool_get,
 }
 
 #[cfg(test)]
@@ -77,6 +82,8 @@ mod tests {
         "shutdown",
         "abort_for_tests",
         "fail_list_saves_for_tests",
+        // The shell's own requests (the video tool's download) go out with it.
+        "http_client",
     ];
 
     /// What the shell offers beyond the engine.
@@ -86,7 +93,11 @@ mod tests {
         "copy_text",
         "open_file",
         "open_folder",
+        "pick_file",
         "pick_folder",
+        "video_tool_detect",
+        "video_tool_get",
+        "video_tool_version",
     ];
 
     fn engine_methods() -> Vec<String> {

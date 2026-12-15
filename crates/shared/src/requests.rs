@@ -129,6 +129,22 @@ pub struct AppInfo {
     pub path_style: PathStyle,
 }
 
+/// A program the video downloads use, for `video_tool_detect`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum ToolProgram {
+    YtDlp,
+    Ffmpeg,
+}
+
+/// What `video_tool_get` answers: where the tool is now. `updated == false`: the file
+/// there already matched the release, so nothing was downloaded.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ToolInstall {
+    pub path: String,
+    pub updated: bool,
+}
+
 /// Every command the front end may invoke: one per public `Engine` method (same name,
 /// same argument names) plus the shell's own. Sorted. The desktop shell checks that its
 /// handler registers exactly these, so both sides stay in step.
@@ -146,6 +162,7 @@ pub const COMMAND_NAMES: &[&str] = &[
     "move_items",
     "open_file",
     "open_folder",
+    "pick_file",
     "pick_folder",
     "recheck",
     "remove",
@@ -168,14 +185,27 @@ pub const COMMAND_NAMES: &[&str] = &[
     "update_link",
     "update_package",
     "update_settings",
+    "video_tool_detect",
+    "video_tool_get",
+    "video_tool_version",
 ];
 
 #[cfg(test)]
 mod command_name_tests {
-    use super::COMMAND_NAMES;
+    use super::{ToolInstall, ToolProgram, COMMAND_NAMES};
 
     #[test]
     fn command_names_are_sorted_and_unique() {
         assert!(COMMAND_NAMES.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn tool_requests_travel_as_json() {
+        let program = serde_json::to_value(ToolProgram::YtDlp).unwrap();
+        assert_eq!(program, serde_json::json!({ "type": "yt_dlp" }));
+        assert_eq!(serde_json::from_value::<ToolProgram>(serde_json::json!({ "type": "ffmpeg" })).unwrap(), ToolProgram::Ffmpeg);
+        let install = ToolInstall { path: "C:\\tools\\yt-dlp.exe".into(), updated: false };
+        let back: ToolInstall = serde_json::from_value(serde_json::to_value(&install).unwrap()).unwrap();
+        assert_eq!(back, install);
     }
 }

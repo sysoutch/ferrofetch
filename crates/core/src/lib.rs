@@ -12,6 +12,7 @@ pub mod packaging;
 mod queue;
 pub mod storage;
 pub mod throttle;
+pub mod tools;
 pub mod transfer;
 
 pub use engine::{Engine, EngineConfig};
