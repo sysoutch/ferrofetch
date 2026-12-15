@@ -22,6 +22,8 @@ const NETWORK_MARKS: &[&str] = &[
     "remote end closed connection",
     "incompleteread",
 ];
+/// The tool's words when no format it was offered matches the selection asked for.
+const FORMAT_UNAVAILABLE_MARK: &str = "Requested format is not available";
 /// Marks a reason that was cut to fit.
 const ELLIPSIS: char = '\u{2026}';
 
@@ -29,7 +31,15 @@ const ELLIPSIS: char = '\u{2026}';
 /// signal), from the last `ERROR:` line among the last lines of its error output: a
 /// server's HTTP status, a network failure, or the tool's own words. Without such a line
 /// only the exit says anything. Logins in URLs are removed and the text is kept short.
-pub fn classify_failure(exit_code: Option<i32>, stderr_tail: &[String]) -> TransferError {
+///
+/// When the tool says the format asked for is not offered, `unavailable_format` (the
+/// caller's explanation, if it has one) is the reason instead: the tool's words point to
+/// its own `--list-formats`, which a user of this program cannot act on.
+pub fn classify_failure(
+    exit_code: Option<i32>,
+    stderr_tail: &[String],
+    unavailable_format: Option<&str>,
+) -> TransferError {
     let last_error = stderr_tail
         .iter()
         .rev()
@@ -41,6 +51,9 @@ pub fn classify_failure(exit_code: Option<i32>, stderr_tail: &[String]) -> Trans
             None => TransferError::Host("the tool was ended".into()),
         };
     };
+    if let Some(reason) = unavailable_format.filter(|_| message.contains(FORMAT_UNAVAILABLE_MARK)) {
+        return TransferError::Host(reason.to_string());
+    }
     if let Some(status) = http_status(&message) {
         return TransferError::Http(status);
     }
@@ -85,7 +98,8 @@ mod tests {
         assert_eq!(
             classify_failure(
                 Some(1),
-                &tail(&["WARNING: x", "ERROR: [fake] gone: Video unavailable"])
+                &tail(&["WARNING: x", "ERROR: [fake] gone: Video unavailable"]),
+                None
             ),
             TransferError::Host("[fake] gone: Video unavailable".into())
         );
@@ -94,14 +108,16 @@ mod tests {
                 Some(1),
                 &tail(&[
                     "ERROR: unable to download video data: HTTP Error 503: Service Unavailable"
-                ])
+                ]),
+                None
             ),
             TransferError::Http(503)
         );
         assert_eq!(
             classify_failure(
                 Some(1),
-                &tail(&["ERROR: unable to download video data: HTTP Error 403: Forbidden"])
+                &tail(&["ERROR: unable to download video data: HTTP Error 403: Forbidden"]),
+                None
             ),
             TransferError::Http(403)
         );
@@ -113,23 +129,23 @@ mod tests {
         ] {
             assert!(
                 matches!(
-                    classify_failure(Some(1), &tail(&[net])),
+                    classify_failure(Some(1), &tail(&[net]), None),
                     TransferError::Network(_)
                 ),
                 "{net}"
             );
         }
         assert_eq!(
-            classify_failure(Some(3), &[]),
+            classify_failure(Some(3), &[], None),
             TransferError::Host("the tool ended with exit code 3".into())
         );
         assert_eq!(
-            classify_failure(None, &[]),
+            classify_failure(None, &[], None),
             TransferError::Host("the tool was ended".into())
         );
         let long = format!("ERROR: {}", "x".repeat(900));
         assert!(
-            classify_failure(Some(1), &tail(&[&long]))
+            classify_failure(Some(1), &tail(&[&long]), None)
                 .to_string()
                 .chars()
                 .count()
@@ -138,9 +154,36 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_format_is_explained_only_when_the_job_knows_why() {
+        const WHY: &str = "Only as separate picture and sound.";
+        let missing = vec![
+            "ERROR: [site] abc: Requested format is not available. Use --list-formats for a list of available formats"
+                .to_string(),
+        ];
+        assert_eq!(
+            classify_failure(Some(1), &missing, Some(WHY)),
+            TransferError::Host(WHY.into())
+        );
+        // Without a reason of the job's own, the tool's words stand.
+        assert_eq!(
+            classify_failure(Some(1), &missing, None),
+            TransferError::Host(
+                "[site] abc: Requested format is not available. Use --list-formats for a list of available formats"
+                    .into()
+            )
+        );
+        // Another failure keeps its own wording even when the job has a reason ready.
+        let gone = vec!["ERROR: [fake] gone: Video unavailable".to_string()];
+        assert_eq!(
+            classify_failure(Some(1), &gone, Some(WHY)),
+            TransferError::Host("[fake] gone: Video unavailable".into())
+        );
+    }
+
+    #[test]
     fn a_login_in_the_tools_words_is_not_shown() {
         let tail = vec!["ERROR: [generic] Unable to fetch https://me:secret@h.test/v".to_string()];
-        let TransferError::Host(reason) = classify_failure(Some(1), &tail) else {
+        let TransferError::Host(reason) = classify_failure(Some(1), &tail, None) else {
             panic!("not a host error")
         };
         assert!(!reason.contains("secret"), "{reason}");

@@ -34,11 +34,13 @@ const LINE_QUEUE: usize = 256;
 const TOOL_CONNECTIONS: u8 = 1;
 
 /// One run of the tool: the program (an absolute path), its arguments exactly as they are
-/// passed, and the work folder it runs in.
+/// passed, the work folder it runs in, and the reason shown when the tool says the format
+/// asked for is not offered (`None`: the tool's own words).
 pub struct ToolCommand {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub dir: PathBuf,
+    pub unavailable_format_reason: Option<String>,
 }
 
 /// Runs `cmd` and moves the file it produced next to `target`, named after it; returns
@@ -135,7 +137,11 @@ async fn run(
         }
     };
     if exit != Some(0) {
-        return Err(classify_failure(exit, &Vec::from(tail)));
+        return Err(classify_failure(
+            exit,
+            &Vec::from(tail),
+            cmd.unavailable_format_reason.as_deref(),
+        ));
     }
     let (path, len) = finish(cmd.dir.clone(), target.to_path_buf()).await?;
     sink.set_loaded(len);

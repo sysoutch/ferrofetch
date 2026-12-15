@@ -227,7 +227,7 @@ pub struct VideoSettings {
     pub enabled: bool,
     /// Full path of the tool; empty until set (or downloaded).
     pub tool_path: String,
-    /// Full path of ffmpeg, for merging streams; empty when not set.
+    /// Full path of ffmpeg, for merging streams; empty: the one on the PATH, if any.
     pub ffmpeg_path: String,
     /// Hosts whose pages go to the tool; a subdomain of an entry counts too.
     pub hosts: Vec<String>,

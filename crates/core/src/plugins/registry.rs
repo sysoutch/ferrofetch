@@ -1,5 +1,6 @@
 //! Which plugin is the one for a link.
 
+use std::ffi::OsString;
 use std::sync::Arc;
 
 use ferrofetch_shared::Settings;
@@ -26,6 +27,13 @@ impl Registry {
     /// `settings_changed` switches video sites on.
     pub fn with_builtin() -> Registry {
         Registry::with(vec![Arc::new(ToolMedia::new()), Arc::new(DirectHttp)])
+    }
+
+    /// The built-in plugins, with programs (ffmpeg) looked for in the folders of
+    /// `path_var` instead of the process's PATH: tests give folders of their own.
+    pub fn with_builtin_search_path(path_var: OsString) -> Registry {
+        let media = ToolMedia::new().with_search_path(path_var);
+        Registry::with(vec![Arc::new(media), Arc::new(DirectHttp)])
     }
 
     /// Hands the engine's settings to every plugin, at start and after every change.

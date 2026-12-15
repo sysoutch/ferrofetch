@@ -79,7 +79,8 @@ talking to video sites is done by yt-dlp, a separate program the user adds.
   count tool jobs like any other download. Connections per file and checksums do not
   apply.
 - Quality: a setting (best, up to 1080p, up to 720p) turned into yt-dlp's format
-  selection. Qualities that need merging are used only when ffmpeg is configured.
+  selection. Qualities that need merging are used only when ffmpeg is there: the path
+  set, or else the one found on the PATH (an empty path means "look for it").
 - Description and thumbnail are fetched with yt-dlp's own options for them, skipping
   the media.
 

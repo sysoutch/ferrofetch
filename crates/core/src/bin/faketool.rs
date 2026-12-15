@@ -5,7 +5,10 @@
 //!
 //! URL paths: `/watch/<id>`, `/list/<n>`, `/evil`, `/dash`, `/live` describe videos and
 //! playlists (a list's entries keep the list's query, so `log=` follows them);
-//! `/gone` fails, `/garbage` prints no JSON, `/hang` never ends.
+//! `/gone` fails, `/garbage` prints no JSON, `/hang` never ends. `/split` is a video
+//! offered only as separate picture and sound, as many sites do: downloading it with a
+//! selection of single files that hold both (`b…`) fails with the real tool's message,
+//! one that merges (`bv*…+ba…`) works.
 //! Query parameters (download): `size`, `steps`, `step_ms`, `fail=403`, `exit_at=<bytes>`,
 //! `hang=1`, `merge_ms=<ms>` (after the file, only error-output lines for that long, as
 //! a long merge), `child=1` (with `beat_dir=<dir>` for where its heartbeat goes, the `-P`
@@ -31,6 +34,13 @@ const VERSION: &str = "2026.01.01-fake";
 const EXIT_USAGE: i32 = 2;
 /// Exit code for a failed query or download.
 const EXIT_FAILED: i32 = 1;
+/// The page whose video is offered only as separate picture and sound.
+const SPLIT_PATH: &str = "/split";
+/// The real tool's error when nothing offered matches the selection, as `/split` gives it.
+const FORMAT_UNAVAILABLE: &str = "ERROR: [fake] split: Requested format is not available. \
+     Use --list-formats for a list of available formats";
+/// How a selection of the audio stream alone starts (`ba/b`).
+const AUDIO_SELECTION: &str = "ba";
 
 /// Defaults of the download query parameters.
 const DEFAULT_SIZE: u64 = 262_144;
@@ -344,6 +354,7 @@ fn query(url: &Url) {
         match path {
             "/evil" => video("evil", "..\\..\\evil", url),
             "/dash" => video("dash", "-rf", url),
+            SPLIT_PATH => video("split", "Clip split", url),
             "/live" => {
                 let mut doc = video("live", "Clip live", url);
                 doc["is_live"] = json!(true);
@@ -397,7 +408,7 @@ impl Download {
             .unwrap_or(output)
             .to_string();
         let format = call.value("-f").unwrap_or("");
-        let ext = if format.starts_with("ba") {
+        let ext = if format.starts_with(AUDIO_SELECTION) {
             "m4a"
         } else {
             "mp4"
@@ -430,6 +441,11 @@ impl Download {
         }
         let format = call.value("-f").unwrap_or("");
         let merge = format.contains('+');
+        // Separate picture and sound only: a whole video needs them merged; the sound
+        // alone is one of the streams.
+        if url.path == SPLIT_PATH && !merge && !format.starts_with(AUDIO_SELECTION) {
+            fail(EXIT_FAILED, FORMAT_UNAVAILABLE);
+        }
         if merge && call.value("--ffmpeg-location").is_none() {
             fail(
                 EXIT_FAILED,

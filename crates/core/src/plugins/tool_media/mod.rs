@@ -9,10 +9,12 @@
 
 mod args;
 mod cache;
+mod ffmpeg;
 mod meta;
 mod query;
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, RwLock, RwLockReadGuard};
 use std::time::Duration;
@@ -28,6 +30,7 @@ pub use meta::{parse_listing, part_file_name, part_links, Listing, MediaInfo, LI
 pub use query::tool_json;
 
 use cache::MediaCache;
+use ffmpeg::{Ffmpeg, SearchPath};
 use query::QueryError;
 
 use super::host_plugin::{
@@ -47,6 +50,10 @@ pub const SCAN_FIRST: &str = "Scan this page for its videos first.";
 /// on the tool's command line, which every program on the machine can read.
 pub const PROXY_NEEDS_LOGIN: &str = "yt-dlp cannot use a proxy that needs a login yet; \
      switch the proxy off or remove its login to fetch videos.";
+/// Why a video failed when the tool found no file that holds both picture and sound and
+/// no ffmpeg is there to join the separate ones (the tool's own words name no cause).
+pub const NEEDS_FFMPEG: &str = "This video is only offered as separate picture and sound. \
+     Install ffmpeg, or set its location under Settings, Video sites, to download it.";
 /// The engine resolves a link with its work folder; without one no tool can run.
 const NO_WORK_FOLDER: &str = "No work folder was given for the video tool.";
 
@@ -63,6 +70,9 @@ pub struct ToolMedia {
     /// together share one run of the tool and its answer.
     lookups: Mutex<HashMap<String, Arc<OnceCell<Lookup>>>>,
     query_timeout: Duration,
+    /// Where ffmpeg is: the path set, or the one found on the PATH (kept until the
+    /// settings change).
+    ffmpeg: Ffmpeg,
 }
 
 /// What a check learned about a video page.
@@ -88,7 +98,16 @@ impl ToolMedia {
             cache: Mutex::new(MediaCache::default()),
             lookups: Mutex::new(HashMap::new()),
             query_timeout: timeout,
+            ffmpeg: Ffmpeg::new(SearchPath::Process),
         }
+    }
+
+    /// With ffmpeg looked for in the folders of `path_var` (a PATH value) instead of the
+    /// process's PATH: tests give folders of their own, so what they see never depends
+    /// on what the machine has installed.
+    pub fn with_search_path(mut self, path_var: OsString) -> ToolMedia {
+        self.ffmpeg = Ffmpeg::new(SearchPath::Given(path_var));
+        self
     }
 
     fn video(&self) -> RwLockReadGuard<'_, VideoSettings> {
@@ -308,6 +327,9 @@ impl HostPlugin for ToolMedia {
         // Cloned before the lock is taken, so `handles` never waits on the copy.
         let video = settings.video.clone();
         *self.video.write().unwrap_or_else(PoisonError::into_inner) = video;
+        // The next link looks for ffmpeg again: its setting may be another now, or the
+        // user installed one and changed something to try again.
+        self.ffmpeg.forget();
     }
 
     async fn crawl(&self, cx: &PluginContext, url: &Url) -> Result<Vec<Url>, PluginError> {
@@ -381,7 +403,8 @@ impl HostPlugin for ToolMedia {
     ) -> Result<Resolved, PluginError> {
         // Only builds the command line: the engine resolves a link more than once (a
         // paused link, a retry), and the tool runs only as the transfer.
-        let video = self.video();
+        // A copy: the guard must not be held across the ffmpeg search below.
+        let video = self.video().clone();
         let program = ToolMedia::tool(&video)?;
         let Some(part) = media_part(url) else {
             return Err(PluginError::Failed(SCAN_FIRST.into()));
@@ -390,11 +413,24 @@ impl HostPlugin for ToolMedia {
             return Err(PluginError::Failed(NO_WORK_FOLDER.into()));
         };
         let proxy = tool_proxy(cx)?;
-        let args = download_args(&video, &part, url, slot, proxy.as_deref());
+        let ffmpeg = self.ffmpeg.locate(&video.ffmpeg_path).await;
+        let args = download_args(
+            &video,
+            ffmpeg.as_deref(),
+            &part,
+            url,
+            slot,
+            proxy.as_deref(),
+        );
+        // Without ffmpeg only files that hold both picture and sound are asked for; when
+        // the site offers none, that is the reason, not the tool's own words.
+        let unavailable_format_reason =
+            (ffmpeg.is_none() && part == MediaPart::Video).then(|| NEEDS_FFMPEG.to_string());
         Ok(Resolved::Tool(ToolJob {
             program,
             args,
             dir: slot.dir.clone(),
+            unavailable_format_reason,
         }))
     }
 }

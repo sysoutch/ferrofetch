@@ -3,6 +3,7 @@
 // Each test file uses its own part of this.
 #![allow(dead_code)]
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,8 +40,14 @@ pub fn config(data: &Path, downloads: &Path, secrets: Arc<dyn SecretStore>) -> E
         default_download_dir: downloads.to_path_buf(),
         secrets,
         retry_scale_ms: Some(TEST_RETRY_MS),
-        registry: Arc::new(Registry::with_builtin()),
+        registry: Arc::new(builtin_registry()),
     }
+}
+
+/// The built-in plugins, finding no program on the PATH: what a test sees never depends
+/// on what this machine has installed (ffmpeg, say).
+pub fn builtin_registry() -> Registry {
+    Registry::with_builtin_search_path(OsString::new())
 }
 
 /// A fresh engine with single-connection transfers and links that go straight to the
@@ -50,7 +57,7 @@ pub async fn harness() -> Harness {
 }
 
 pub async fn harness_with_secrets(secrets: Arc<dyn SecretStore>) -> Harness {
-    harness_full(secrets, Registry::with_builtin()).await
+    harness_full(secrets, builtin_registry()).await
 }
 
 /// Like `harness`, with `registry`'s plugins instead of the built-in ones.

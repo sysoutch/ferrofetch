@@ -50,6 +50,11 @@ pub struct ToolJob {
     pub args: Vec<String>,
     /// Must be the work folder the engine gave (`ToolSlot::dir`), or nothing is started.
     pub dir: PathBuf,
+    /// The link's failure reason when the tool answers that the format asked for is not
+    /// offered, from a plugin that knows why (the tool's words name no cause); `None`
+    /// keeps the tool's own words.
+    #[serde(default)]
+    pub unavailable_format_reason: Option<String>,
 }
 
 /// A plugin's answer to "how is this link downloaded now?".

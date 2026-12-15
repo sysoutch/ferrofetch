@@ -6,6 +6,8 @@
 //! engine itself uses for the call (`scheme://host:port`, never a login), so the tool
 //! goes out the same way as every other request.
 
+use std::path::Path;
+
 use ferrofetch_shared::links::MediaPart;
 use ferrofetch_shared::{VideoQuality, VideoSettings};
 use url::Url;
@@ -74,8 +76,11 @@ pub fn format_selection(quality: VideoQuality, ffmpeg: bool) -> &'static str {
 
 /// Downloads `part` of the video at `url` into the slot's work folder as
 /// `media.<ext>`, with progress lines the engine reads and the slot's speed limit.
+/// `ffmpeg` is the one the tool may use (the path set, or the one found on the PATH);
+/// the setting itself is not read, as an empty one does not mean there is none.
 pub fn download_args(
     v: &VideoSettings,
+    ffmpeg: Option<&Path>,
     part: &MediaPart,
     url: &Url,
     slot: &ToolSlot,
@@ -102,10 +107,13 @@ pub fn download_args(
     if let Some(rate) = slot.rate_limit_bps {
         args.extend(["--limit-rate".to_string(), rate.to_string()]);
     }
-    let ffmpeg = !v.ffmpeg_path.is_empty();
-    if ffmpeg {
-        args.extend(["--ffmpeg-location".to_string(), v.ffmpeg_path.clone()]);
+    if let Some(path) = ffmpeg {
+        args.extend([
+            "--ffmpeg-location".to_string(),
+            path.to_string_lossy().into_owned(),
+        ]);
     }
+    let ffmpeg = ffmpeg.is_some();
     let push =
         |args: &mut Vec<String>, items: &[&str]| args.extend(items.iter().map(|s| s.to_string()));
     match part {
@@ -143,6 +151,7 @@ mod tests {
     use super::*;
 
     const DIR: &str = "C:\\dl\\p\\.ferrofetch-tool-7";
+    const FFMPEG: &str = "C:\\tools\\ffmpeg.exe";
     const PROXY_URL: &str = "socks5h://127.0.0.1:1080";
 
     fn url(raw: &str) -> Url {
@@ -171,7 +180,7 @@ mod tests {
     fn download_args_for_a_video() {
         let v = VideoSettings::default();
         assert_eq!(
-            download_args(&v, &MediaPart::Video, &u(), &slot(), None),
+            download_args(&v, None, &MediaPart::Video, &u(), &slot(), None),
             [
                 "--ignore-config",
                 "--no-playlist",
@@ -193,8 +202,9 @@ mod tests {
 
     #[test]
     fn ffmpeg_and_the_limit_add_their_options() {
+        // The ffmpeg given decides, not the setting: an empty setting may have been
+        // resolved to one found on the PATH.
         let v = VideoSettings {
-            ffmpeg_path: "C:\\tools\\ffmpeg.exe".into(),
             quality: VideoQuality::UpTo720,
             ..VideoSettings::default()
         };
@@ -203,7 +213,14 @@ mod tests {
             ..slot()
         };
         assert_eq!(
-            download_args(&v, &MediaPart::Video, &u(), &slot, None),
+            download_args(
+                &v,
+                Some(Path::new(FFMPEG)),
+                &MediaPart::Video,
+                &u(),
+                &slot,
+                None
+            ),
             [
                 "--ignore-config",
                 "--no-playlist",
@@ -218,7 +235,7 @@ mod tests {
                 "--limit-rate",
                 "100000",
                 "--ffmpeg-location",
-                "C:\\tools\\ffmpeg.exe",
+                FFMPEG,
                 "-f",
                 "bv*[height<=720]+ba/b[height<=720]",
                 "--",
@@ -229,21 +246,23 @@ mod tests {
 
     #[test]
     fn each_part_has_its_options() {
-        let plain = VideoSettings::default();
-        let with_ffmpeg = VideoSettings {
-            ffmpeg_path: "C:\\f\\ffmpeg.exe".into(),
-            ..VideoSettings::default()
+        let v = VideoSettings::default();
+        let (plain, with_ffmpeg) = (None, Some(Path::new(FFMPEG)));
+        let options = |ffmpeg: Option<&Path>, part: MediaPart| {
+            part_options(&download_args(&v, ffmpeg, &part, &u(), &slot(), None))
         };
-        let options = |v: &VideoSettings, part: MediaPart| {
-            part_options(&download_args(v, &part, &u(), &slot(), None))
-        };
-        assert_eq!(options(&plain, MediaPart::Audio), ["-f", "ba/b"]);
+        assert_eq!(options(plain, MediaPart::Audio), ["-f", "ba/b"]);
         assert_eq!(
-            options(&with_ffmpeg, MediaPart::Audio),
-            ["--ffmpeg-location", "C:\\f\\ffmpeg.exe", "-f", "ba/b", "-x"]
+            options(with_ffmpeg, MediaPart::Audio),
+            ["--ffmpeg-location", FFMPEG, "-f", "ba/b", "-x"]
         );
         assert_eq!(
-            options(&plain, MediaPart::Subtitles("de".into())),
+            options(with_ffmpeg, MediaPart::Video),
+            ["--ffmpeg-location", FFMPEG, "-f", "bv*+ba/b"]
+        );
+        assert_eq!(options(plain, MediaPart::Video), ["-f", "b"]);
+        assert_eq!(
+            options(plain, MediaPart::Subtitles("de".into())),
             [
                 "--skip-download",
                 "--write-subs",
@@ -253,11 +272,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            options(&plain, MediaPart::Thumbnail),
+            options(plain, MediaPart::Thumbnail),
             ["--skip-download", "--write-thumbnail"]
         );
         assert_eq!(
-            options(&plain, MediaPart::Description),
+            options(plain, MediaPart::Description),
             ["--skip-download", "--write-description"]
         );
     }
@@ -276,8 +295,8 @@ mod tests {
                 for args in [
                     query_args(&link, None),
                     query_args(&link, proxy),
-                    download_args(&v, &MediaPart::Video, &link, &slot(), None),
-                    download_args(&v, &MediaPart::Video, &link, &slot(), proxy),
+                    download_args(&v, None, &MediaPart::Video, &link, &slot(), None),
+                    download_args(&v, None, &MediaPart::Video, &link, &slot(), proxy),
                 ] {
                     let n = args.len();
                     assert_eq!(args[n - 2], "--");
@@ -308,11 +327,11 @@ mod tests {
         assert_eq!(proxied[..3], ["--ignore-config", "--proxy", PROXY_URL]);
         assert_eq!(proxied[3..], query_args(&u(), None)[1..]);
         let v = VideoSettings::default();
-        let proxied = download_args(&v, &MediaPart::Video, &u(), &slot(), Some(PROXY_URL));
+        let proxied = download_args(&v, None, &MediaPart::Video, &u(), &slot(), Some(PROXY_URL));
         assert_eq!(proxied[..3], ["--ignore-config", "--proxy", PROXY_URL]);
         assert_eq!(
             proxied[3..],
-            download_args(&v, &MediaPart::Video, &u(), &slot(), None)[1..]
+            download_args(&v, None, &MediaPart::Video, &u(), &slot(), None)[1..]
         );
         // Without a proxy the option is not there at all.
         assert!(!query_args(&u(), None).iter().any(|a| a == "--proxy"));

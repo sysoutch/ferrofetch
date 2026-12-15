@@ -1,6 +1,6 @@
 //! What the "Video sites" settings page makes of typed text: a host for the video host
-//! list (a pasted address gives its host), a subtitle language, and whether streams
-//! that need merging can be fetched.
+//! list (a pasted address gives its host), a subtitle language, and whether ffmpeg is
+//! looked for on the computer.
 
 use url::Url;
 
@@ -36,10 +36,10 @@ pub fn language_from_input(raw: &str) -> Result<String, SettingProblem> {
     Ok(code.to_string())
 }
 
-/// Whether qualities whose video and audio come apart (and must be merged) can be
-/// fetched: only with ffmpeg set.
-pub fn can_fetch_merged(v: &VideoSettings) -> bool {
-    !v.ffmpeg_path.trim().is_empty()
+/// Whether ffmpeg is looked for on the computer (its PATH): no path of its own is set,
+/// as the engine reads the setting.
+pub fn ffmpeg_looked_for(v: &VideoSettings) -> bool {
+    v.ffmpeg_path.trim().is_empty()
 }
 
 /// Whether `tool_path` is the app's own downloaded copy at `installed`: only that copy
@@ -113,10 +113,12 @@ mod tests {
     }
 
     #[test]
-    fn merging_needs_ffmpeg() {
+    fn an_empty_ffmpeg_path_is_looked_for() {
         let mut v = VideoSettings::default();
-        assert!(!can_fetch_merged(&v));
+        assert!(ffmpeg_looked_for(&v));
+        v.ffmpeg_path = "  ".into();
+        assert!(ffmpeg_looked_for(&v));
         v.ffmpeg_path = "C:\\t\\ffmpeg.exe".into();
-        assert!(can_fetch_merged(&v));
+        assert!(!ffmpeg_looked_for(&v));
     }
 }

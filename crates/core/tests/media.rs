@@ -10,18 +10,24 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{all_finished, harness, until_on, wait_for, Harness};
+use std::ffi::OsString;
+
+use common::{all_finished, harness, harness_with_registry, until_on, wait_for, Harness};
 use ferrofetch_core::fault;
-use ferrofetch_core::plugins::tool_media::{download_args, LIVE_NOT_SUPPORTED, PROXY_NEEDS_LOGIN};
+use ferrofetch_core::plugins::tool_media::{
+    download_args, LIVE_NOT_SUPPORTED, NEEDS_FFMPEG, PROXY_NEEDS_LOGIN,
+};
 use ferrofetch_core::plugins::{
-    HostPlugin, PluginContext, PluginError, ProxyRoute, Resolved, ToolJob, ToolMedia, ToolSlot,
-    FEATURE_OFF,
+    HostPlugin, PluginContext, PluginError, ProxyRoute, Registry, Resolved, ToolJob, ToolMedia,
+    ToolSlot, FEATURE_OFF,
 };
 use ferrofetch_core::storage::Store;
+use ferrofetch_core::tools::program_names;
 use ferrofetch_shared::links::{with_media_part, MediaPart};
 use ferrofetch_shared::{
     AddLinksRequest, Availability, EngineEvent, LinkInfo, LinkState, ListKind, Notice,
-    PackageInfo, Priority, ProxyEntry, ProxyKind, Selection, Settings, Snapshot, VideoParts,
+    PackageInfo, Priority, ProxyEntry, ProxyKind, Selection, Settings, Snapshot, ToolProgram,
+    VideoParts,
 };
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde_json::Value;
@@ -67,10 +73,40 @@ fn three_parts() -> VideoParts {
     }
 }
 
+/// The plugin with `settings`, finding no ffmpeg on the PATH: what a test sees never
+/// depends on what this machine has installed.
 fn plugin(settings: &Settings) -> ToolMedia {
-    let plugin = ToolMedia::new();
+    plugin_searching(settings, OsString::new())
+}
+
+/// The plugin with `settings`, looking for ffmpeg in the folders of `path_var` only.
+fn plugin_searching(settings: &Settings, path_var: OsString) -> ToolMedia {
+    let plugin = ToolMedia::new().with_search_path(path_var);
     plugin.settings_changed(settings);
     plugin
+}
+
+/// A folder holding a dummy ffmpeg (never run: the fake tool only takes its path), and
+/// a PATH value of that folder alone.
+struct FfmpegFolder {
+    _dir: TempDir,
+    file: PathBuf,
+    path_var: OsString,
+}
+
+impl FfmpegFolder {
+    fn new() -> FfmpegFolder {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join(program_names(ToolProgram::Ffmpeg)[0]);
+        std::fs::write(&file, b"not really ffmpeg").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path_var = std::env::join_paths([dir.path()]).unwrap();
+        FfmpegFolder { _dir: dir, file, path_var }
+    }
 }
 
 fn cx(download: Option<ToolSlot>) -> PluginContext {
@@ -389,8 +425,9 @@ async fn resolve_builds_the_job_for_the_slot() {
         .unwrap();
     let expected = ToolJob {
         program: fake_tool(),
-        args: download_args(&s.video, &MediaPart::Audio, &link, &slot, None),
+        args: download_args(&s.video, None, &MediaPart::Audio, &link, &slot, None),
         dir: slot.dir.clone(),
+        unavailable_format_reason: None,
     };
     assert_eq!(resolved, Resolved::Tool(expected));
     // Resolving only builds the command line; the tool runs as the transfer.
@@ -521,6 +558,78 @@ async fn a_proxy_with_a_login_starts_no_tool() {
         .await;
     assert!(refused(resolved.map(|_| ())));
     assert!(!log.exists(), "the tool ran with a proxy that needs a login");
+}
+
+/// The value after `option` in `args`, if it is there.
+fn option_value<'a>(args: &'a [String], option: &str) -> Option<&'a str> {
+    let at = args.iter().position(|a| a == option)?;
+    args.get(at + 1).map(String::as_str)
+}
+
+/// The tool job `p` builds for the video part of `/watch/a`.
+async fn video_job(p: &ToolMedia, dir: &Path) -> ToolJob {
+    let slot = ToolSlot {
+        dir: dir.join(".ferrofetch-tool-7"),
+        rate_limit_bps: None,
+    };
+    let part = with_media_part(&page("/watch/a", None), &MediaPart::Video);
+    match p.resolve(&cx(Some(slot)), &part, None).await.unwrap() {
+        Resolved::Tool(job) => job,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn ffmpeg_on_the_path_is_handed_to_the_tool() {
+    let tmp = TempDir::new().unwrap();
+    let ffmpeg = FfmpegFolder::new();
+    let p = plugin_searching(&settings(video_only()), ffmpeg.path_var.clone());
+    let job = video_job(&p, tmp.path()).await;
+    let found = ffmpeg.file.to_string_lossy();
+    assert_eq!(option_value(&job.args, "--ffmpeg-location"), Some(found.as_ref()));
+    assert_eq!(option_value(&job.args, "-f"), Some("bv*+ba/b"));
+    // With ffmpeg there, a missing format is the tool's own words.
+    assert_eq!(job.unavailable_format_reason, None);
+    // Without one, only files holding both are asked for, and a missing one is explained.
+    let job = video_job(&plugin(&settings(video_only())), tmp.path()).await;
+    assert_eq!(option_value(&job.args, "--ffmpeg-location"), None);
+    assert_eq!(option_value(&job.args, "-f"), Some("b"));
+    assert_eq!(job.unavailable_format_reason.as_deref(), Some(NEEDS_FFMPEG));
+}
+
+#[tokio::test]
+async fn a_set_ffmpeg_path_wins_over_the_path() {
+    let tmp = TempDir::new().unwrap();
+    let on_path = FfmpegFolder::new();
+    let mine = FfmpegFolder::new();
+    let mut s = settings(video_only());
+    s.video.ffmpeg_path = mine.file.to_string_lossy().into_owned();
+    let p = plugin_searching(&s, on_path.path_var.clone());
+    let job = video_job(&p, tmp.path()).await;
+    assert_eq!(
+        option_value(&job.args, "--ffmpeg-location"),
+        Some(s.video.ffmpeg_path.as_str())
+    );
+    assert_eq!(option_value(&job.args, "-f"), Some("bv*+ba/b"));
+}
+
+#[tokio::test]
+async fn the_ffmpeg_search_is_reused_until_the_settings_change() {
+    let tmp = TempDir::new().unwrap();
+    let ffmpeg = FfmpegFolder::new();
+    let s = settings(video_only());
+    let p = plugin_searching(&s, ffmpeg.path_var.clone());
+    let found = ffmpeg.file.to_string_lossy().into_owned();
+    let location = |job: &ToolJob| option_value(&job.args, "--ffmpeg-location").map(str::to_string);
+    assert_eq!(location(&video_job(&p, tmp.path()).await), Some(found.clone()));
+    // Gone from the disk, but not looked for again: the answer is remembered.
+    std::fs::remove_file(&ffmpeg.file).unwrap();
+    assert_eq!(location(&video_job(&p, tmp.path()).await), Some(found));
+    // Any change of the settings makes the next link look again.
+    p.settings_changed(&s);
+    let job = video_job(&p, tmp.path()).await;
+    assert_eq!(location(&job), None);
+    assert_eq!(option_value(&job.args, "-f"), Some("b"));
 }
 
 // ---------------------------------------------------------------- in the Link Grabber
@@ -978,6 +1087,56 @@ async fn settings_that_drop_a_running_video_stop_its_tool_now() {
         assert!(reason.contains("Video sites are switched off"), "{reason}");
         h.engine.shutdown().await;
     }
+}
+
+/// Downloads the video part of `/split` (offered only as separate picture and sound) in
+/// `h`; the part's final state and the fake tool's download call.
+async fn download_split(h: &mut Harness, log: &Path) -> (LinkState, Vec<String>) {
+    video_on(h, video_only()).await;
+    h.engine.add_links(paste(page("/split", Some(log)).as_str())).await.unwrap();
+    h.until("the part in place of the page", |s| {
+        s.links.len() == 1 && s.links[0].url.contains('#') && s.links[0].state != LinkState::Checking
+    })
+    .await;
+    h.engine.confirm(Selection::default()).await.unwrap();
+    h.engine.start().await;
+    let snap = h
+        .until("the part ended", |s| {
+            matches!(s.links[0].state, LinkState::Finished | LinkState::Failed { .. })
+        })
+        .await;
+    let calls = log_lines(log);
+    // The crawl's question, then the download.
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    (snap.links[0].state.clone(), args_of(&calls[1]))
+}
+
+#[tokio::test]
+async fn a_split_video_downloads_with_ffmpeg_found_on_the_path() {
+    let ffmpeg = FfmpegFolder::new();
+    let mut h =
+        harness_with_registry(Registry::with_builtin_search_path(ffmpeg.path_var.clone())).await;
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("calls.log");
+    let (state, args) = download_split(&mut h, &log).await;
+    assert_eq!(state, LinkState::Finished);
+    assert!(h.downloads.join("Clip split.mp4").is_file());
+    let found = ffmpeg.file.to_string_lossy();
+    assert_eq!(option_value(&args, "--ffmpeg-location"), Some(found.as_ref()));
+    assert_eq!(option_value(&args, "-f"), Some("bv*+ba/b"));
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_split_video_without_ffmpeg_fails_with_why() {
+    let mut h = harness().await;
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("calls.log");
+    let (state, args) = download_split(&mut h, &log).await;
+    assert_eq!(state, LinkState::Failed { reason: NEEDS_FFMPEG.into() });
+    assert_eq!(option_value(&args, "--ffmpeg-location"), None);
+    assert_eq!(option_value(&args, "-f"), Some("b"));
+    h.engine.shutdown().await;
 }
 
 /// A proxy entry at `port` on this machine, switched on, with `username` if given.

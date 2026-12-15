@@ -63,6 +63,9 @@ yt-dlp until you switch it on, and only links to the hosts on the page's list go
   720p, and ffmpeg can be named for formats that need merging. yt-dlp goes through the
   proxy set in Connections, as every other download does. Switching video sites off
   ends video downloads that are running.
+- **ffmpeg:** when ffmpeg is installed, Ferrofetch finds it on your computer (or uses
+  the file you choose), and most video sites need it, since they offer picture and
+  sound only as separate streams that ffmpeg joins.
 - **What is not there:** signing in to a site, live streams, a proxy that needs a login
   (video downloads refuse to start with one, rather than put its password on yt-dlp's
   command line), fetching ffmpeg for you, and automatic updates of yt-dlp (there is a

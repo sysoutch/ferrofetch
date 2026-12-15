@@ -223,8 +223,8 @@ async fn run_tool_once(
     pause: &mut watch::Receiver<bool>,
     rate: &mut watch::Receiver<Option<u64>>,
 ) -> ToolRound {
-    let ToolJob { program, args, dir } = tool;
-    let cmd = ToolCommand { program, args, dir };
+    let ToolJob { program, args, dir, unavailable_format_reason } = tool;
+    let cmd = ToolCommand { program, args, dir, unavailable_format_reason };
     let child = job.cancel.child_token();
     job.progress.new_attempt();
     let sink: Arc<dyn ProgressSink> = job.progress.clone();
@@ -470,6 +470,7 @@ mod tests {
             program: program.to_path_buf(),
             args: Vec::new(),
             dir: dir.to_path_buf(),
+            unavailable_format_reason: None,
         };
         assert!(checked_tool(job(&program, &work), &work).is_ok());
         let outside = checked_tool(job(&program, &std::env::temp_dir()), &work);

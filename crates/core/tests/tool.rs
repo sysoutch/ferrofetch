@@ -72,6 +72,7 @@ fn cmd(dir: &Path, url: &str) -> ToolCommand {
         program: fake_tool(),
         args: args.iter().map(|a| a.to_string()).collect(),
         dir: dir.to_path_buf(),
+        unavailable_format_reason: None,
     }
 }
 
@@ -317,6 +318,28 @@ async fn the_tools_error_is_the_failure() {
 }
 
 #[tokio::test]
+async fn a_missing_format_reads_as_the_commands_own_reason() {
+    const WHY: &str = "Needs ffmpeg.";
+    let s = setup();
+    let sink = Arc::new(RecordingSink::default());
+    // `/split` offers no single file with picture and sound, which `-f b` asks for.
+    let split = "http://h.test/split";
+    let run = |reason: Option<&str>| {
+        let cmd = ToolCommand {
+            unavailable_format_reason: reason.map(str::to_string),
+            ..cmd(&s.work, split)
+        };
+        let (target, sink) = (s.target.clone(), sink.clone());
+        async move { run_tool(&cmd, &target, sink, CancellationToken::new(), STALL).await }
+    };
+    assert_eq!(run(Some(WHY)).await, Err(TransferError::Host(WHY.into())));
+    let Err(TransferError::Host(own)) = run(None).await else {
+        panic!("not the tool's own words")
+    };
+    assert!(own.contains("Requested format is not available"), "{own}");
+}
+
+#[tokio::test]
 async fn a_process_the_tool_leaves_behind_is_ended_when_it_finishes() {
     let s = setup();
     let sink = Arc::new(RecordingSink::default());
@@ -517,6 +540,7 @@ impl HostPlugin for FakeToolPlugin {
             program: fake_tool(),
             args,
             dir,
+            unavailable_format_reason: None,
         }))
     }
 }

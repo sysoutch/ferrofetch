@@ -1,13 +1,14 @@
 //! The two programs the video downloads use: yt-dlp (find it, choose it, download it
 //! from its official release, check the app's own downloaded copy for an update, and
 //! its version) and
-//! ffmpeg (find it, choose it). Only one of these calls runs at a time: while one does,
+//! ffmpeg (find it, choose it, and, while no path is set, which one the engine finds on
+//! this computer). Only one of these calls runs at a time: while one does,
 //! its button says so and every program button waits. The page never starts a program:
 //! it stores paths, and the engine asks the stored path for its version.
 
 use std::sync::Arc;
 
-use ferrofetch_shared::view::video_page::{can_fetch_merged, is_installed_copy};
+use ferrofetch_shared::view::video_page::{ffmpeg_looked_for, is_installed_copy};
 use ferrofetch_shared::{path_style, PathStyle, ToolInstall, ToolProgram};
 use leptos::prelude::*;
 use leptos::task::spawn_local;
@@ -379,10 +380,66 @@ fn VersionLine(installs: RwSignal<u32>) -> impl IntoView {
     }
 }
 
+/// What the search for ffmpeg on this computer found, while no path is set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Search {
+    /// A path is set (nothing is looked for), or no answer yet or none to be had.
+    NotShown,
+    Found(String),
+    NoneFound,
+}
+
+/// Under the ffmpeg field: that an empty field means ffmpeg is looked for on this
+/// computer, and, while it is empty in the engine's settings, what that search finds
+/// (the same search on the same PATH as the engine's). Asked again whenever the
+/// confirmed path changes; only the latest question's answer is shown.
+#[component]
+fn FfmpegSearchLine() -> impl IntoView {
+    let settings = stores().settings;
+    let looked_for = Memo::new(move |_| settings.confirmed.with(|s| ffmpeg_looked_for(&s.video)));
+    let search = RwSignal::new(Search::NotShown);
+    let asked = StoredValue::new(0_u64);
+    Effect::new(move |_| {
+        // Read, not only tracked: see `VersionLine`.
+        let empty = looked_for.get();
+        let question = asked.get_value().wrapping_add(1);
+        asked.set_value(question);
+        if !empty {
+            search.set(Search::NotShown);
+            return;
+        }
+        spawn_local(async move {
+            let answer = backend::video_tool_detect(ToolProgram::Ffmpeg).await;
+            // Left the page, or a newer question is under way.
+            if asked.try_get_value() != Some(question) {
+                return;
+            }
+            search.set(match answer {
+                Ok(Some(path)) => Search::Found(path),
+                Ok(None) => Search::NoneFound,
+                // Not asked for by the user, so no toast: nothing is claimed instead.
+                Err(_) => Search::NotShown,
+            });
+        });
+    });
+    view! {
+        <p class="field-hint">{move || t(Key::FfmpegSearchNote)}</p>
+        {move || match search.get() {
+            Search::NotShown => None,
+            Search::Found(path) => Some(
+                view! { <p class="row-status" role="status">{format!("{} {path}", t(Key::FfmpegFoundLabel))}</p> }
+                    .into_any(),
+            ),
+            Search::NoneFound => Some(
+                view! { <p class="field-hint" role="status">{t(Key::FfmpegNoneFound)}</p> }
+                    .into_any(),
+            ),
+        }}
+    }
+}
+
 #[component]
 fn FfmpegGroup(calls: Calls) -> impl IntoView {
-    let settings = stores().settings;
-    let merges = Memo::new(move |_| settings.current.with(|s| can_fetch_merged(&s.video)));
     let ffmpeg = ToolProgram::Ffmpeg;
     view! {
         <section class="settings-group" aria-labelledby="video-ffmpeg-title">
@@ -413,9 +470,7 @@ fn FfmpegGroup(calls: Calls) -> impl IntoView {
                         />
                     </div>
                     <OutcomeLine outcome=calls.ffmpeg_outcome/>
-                    <Show when=move || !merges.get()>
-                        <p class="field-hint">{move || t(Key::FfmpegMergeHint)}</p>
-                    </Show>
+                    <FfmpegSearchLine/>
                 </div>
             </div>
         </section>

@@ -119,7 +119,8 @@ fn exit_result(code: Option<i32>, tail: &[String]) -> Result<(), QueryError> {
     match code {
         Some(0) => Ok(()),
         Some(_) => Err(QueryError::Refused(
-            classify_failure(code, tail).to_string(),
+            // A question asks for no format, so none can be missing.
+            classify_failure(code, tail, None).to_string(),
         )),
         None => Err(QueryError::Killed),
     }
