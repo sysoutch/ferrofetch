@@ -156,8 +156,10 @@ pub const TOOL_STEM: &str = "media";
 /// Suffixes of the tool's unfinished files, which are never taken as its output.
 pub const TOOL_PARTIAL_SUFFIXES: &[&str] = &[".part", ".ytdl", ".temp"];
 
-/// No output line from the tool for this long and it is taken as hung and ended. Long
-/// enough for a slow site's extraction or a merge of large files.
+/// No output line from the tool for this long, on either of its streams, and it is
+/// taken as hung and ended. Lines on the error output count too (what yt-dlp and ffmpeg
+/// say while merging), so only true silence ends it; long enough for a slow site's
+/// extraction or a merge of large files that says nothing.
 pub const TOOL_STALL_SECS: u64 = 120;
 
 /// Last lines of the tool's error output kept to word a failure.

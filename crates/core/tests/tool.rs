@@ -370,6 +370,23 @@ async fn a_silent_tool_is_ended() {
 }
 
 #[tokio::test]
+async fn a_long_merge_that_only_talks_on_stderr_is_not_a_stall() {
+    let s = setup();
+    let stall = Duration::from_millis(300);
+    // Three times the stall without a progress line, only error-output lines.
+    let got = run_tool(
+        &cmd(&s.work, &url("size=1000&merge_ms=900", None)),
+        &s.target,
+        Arc::new(RecordingSink::default()),
+        CancellationToken::new(),
+        stall,
+    )
+    .await;
+    assert_eq!(got, Ok(s.target.clone()));
+    assert_eq!(file_len(&s.target), 1000);
+}
+
+#[tokio::test]
 async fn a_relative_program_is_refused_before_anything_starts() {
     let s = setup();
     let mut command = cmd(&s.work, &url("size=1000", None));

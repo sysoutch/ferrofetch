@@ -116,6 +116,10 @@ async fn run(
                     }
                 }
                 Some((Stream::Err, line)) => {
+                    // Any line is a sign of life, not only progress: a long merge or
+                    // conversion prints none, only what the tool or ffmpeg says on the
+                    // error output, and must not be cut off as hung. Only true silence
+                    // on both streams counts toward the stall.
                     deadline = Instant::now() + stall;
                     if tail.len() == TOOL_STDERR_LINES {
                         tail.pop_front();

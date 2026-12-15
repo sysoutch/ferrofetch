@@ -288,8 +288,12 @@ fn cleaned_list(
         if check(&item).is_ok() && !kept.contains(&item) {
             kept.push(item);
         }
+        // The first `max` good ones stay; a huge list is not looked through to the end
+        // (`contains` above makes each further item cost the whole kept list).
+        if kept.len() == max {
+            break;
+        }
     }
-    kept.truncate(max);
     *items = kept;
 }
 
@@ -348,6 +352,9 @@ pub fn normalize_settings(s: &mut Settings) {
 
     let video = &mut s.video;
     for path in [&mut video.tool_path, &mut video.ffmpeg_path] {
+        // Trimmed here, once: the version shown and every run of the program then use
+        // exactly the same path.
+        *path = path.trim().to_string();
         if check_program_path(path).is_err() {
             path.clear();
         }
@@ -394,7 +401,7 @@ mod tests {
 
     use super::super::keys::set_key;
     use super::super::DEFAULT_VIDEO_HOSTS;
-    use super::super::{all_keys, ProxyEntry, ProxyKind};
+    use super::super::{all_keys, ProxyEntry, ProxyKind, VideoQuality};
     use super::*;
 
     #[test]
@@ -706,9 +713,14 @@ mod tests {
     #[test]
     fn video_quality_is_a_choice() {
         assert_eq!(check_setting("video.quality", &json!({"type": "best"})), Ok(()));
+        for choice in ["up_to_1080", "up_to_720"] {
+            assert_eq!(check_setting("video.quality", &json!({"type": choice})), Ok(()));
+        }
+        // The spelling before the values were written out is not one.
+        assert!(check_setting("video.quality", &json!({"type": "up_to1080"})).is_err());
         assert_eq!(
-            check_setting("video.quality", &json!({"type": "up_to1080"})),
-            Ok(())
+            serde_json::to_value(VideoQuality::UpTo720).unwrap(),
+            json!({"type": "up_to_720"})
         );
         assert!(check_setting("video.quality", &json!({"type": "8k"})).is_err());
     }
@@ -717,7 +729,7 @@ mod tests {
     fn normalize_cleans_the_video_group() {
         let mut s = Settings::default();
         s.video.tool_path = "yt-dlp".into();
-        s.video.ffmpeg_path = "/opt/ffmpeg".into();
+        s.video.ffmpeg_path = " /opt/ffmpeg\t".into();
         s.video.hosts = vec![
             " Video.Example ".into(),
             "video.example".into(),
@@ -732,10 +744,16 @@ mod tests {
         assert_eq!(s.video.subtitle_languages, ["en"]);
 
         s.video.hosts = (0..300).map(|n| format!("h{n}.example")).collect();
-        s.video.subtitle_languages = (0..30).map(|n| format!("e{}", char::from(b'a' + n))).collect();
+        // Thirty valid two-letter codes: "aa", "ab", ... "bd".
+        let letter = |n: u8| char::from(b'a' + n);
+        let codes: Vec<String> = (0..30u8).map(|n| format!("{}{}", letter(n / 26), letter(n % 26))).collect();
+        assert!(codes.iter().all(|c| check_subtitle_language(c).is_ok()), "{codes:?}");
+        s.video.subtitle_languages = codes.clone();
         normalize_settings(&mut s);
         assert_eq!(s.video.hosts.len(), MAX_VIDEO_HOSTS);
-        assert_eq!(s.video.subtitle_languages.len(), MAX_SUBTITLE_LANGUAGES);
+        assert_eq!(s.video.hosts[0], "h0.example");
+        // The first ones are kept, in their order.
+        assert_eq!(s.video.subtitle_languages, codes[..MAX_SUBTITLE_LANGUAGES]);
     }
 
     #[test]

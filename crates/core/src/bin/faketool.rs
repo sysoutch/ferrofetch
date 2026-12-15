@@ -7,7 +7,8 @@
 //! playlists (a list's entries keep the list's query, so `log=` follows them);
 //! `/gone` fails, `/garbage` prints no JSON, `/hang` never ends.
 //! Query parameters (download): `size`, `steps`, `step_ms`, `fail=403`, `exit_at=<bytes>`,
-//! `hang=1`, `child=1` (with `beat_dir=<dir>` for where its heartbeat goes, the `-P`
+//! `hang=1`, `merge_ms=<ms>` (after the file, only error-output lines for that long, as
+//! a long merge), `child=1` (with `beat_dir=<dir>` for where its heartbeat goes, the `-P`
 //! folder otherwise), and `log=<path>` (also for queries), which records every call
 //! (its arguments and the folder it was started in).
 //! Query parameters (query): `busy=<dir>` with `query_ms=<ms>` marks the query as running
@@ -42,6 +43,9 @@ const APPROX_SIZE: u64 = 1_048_576;
 const SIDE_FILE_BYTES: usize = 64;
 /// Subtitle language written when `--sub-langs` names none.
 const DEFAULT_SUB_LANG: &str = "en";
+
+/// How often a long merge (`merge_ms`) prints a line to the error output.
+const MERGE_LINE_MS: u64 = 50;
 
 /// How often the `--fake-child` process appends to its heartbeat file.
 const HEARTBEAT_MS: u64 = 50;
@@ -454,6 +458,19 @@ impl Download {
             }
         } else {
             self.write_file(&self.target(), url);
+        }
+        Download::long_merge(url.number("merge_ms", 0));
+    }
+
+    /// A merge that keeps the standard output silent for `ms`, writing only to the
+    /// error output meanwhile.
+    fn long_merge(ms: u64) {
+        let mut left = ms;
+        while left > 0 {
+            eprintln!("[Merger] Merging formats into \"media.mp4\"");
+            let nap = left.min(MERGE_LINE_MS);
+            thread::sleep(Duration::from_millis(nap));
+            left -= nap;
         }
     }
 

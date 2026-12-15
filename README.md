@@ -60,10 +60,13 @@ yt-dlp until you switch it on, and only links to the hosts on the page's list go
 - **What can be fetched:** the video, the audio on its own, subtitles in the languages
   you list, the thumbnail and the description, each as its own entry in the Link
   Grabber, for single videos and for playlists. The quality can be capped at 1080p or
-  720p, and ffmpeg can be named for formats that need merging.
-- **What is not there:** signing in to a site, live streams, fetching ffmpeg for you,
-  and automatic updates of yt-dlp (there is a "Check for update" button for the copy
-  Ferrofetch downloaded).
+  720p, and ffmpeg can be named for formats that need merging. yt-dlp goes through the
+  proxy set in Connections, as every other download does. Switching video sites off
+  ends video downloads that are running.
+- **What is not there:** signing in to a site, live streams, a proxy that needs a login
+  (video downloads refuse to start with one, rather than put its password on yt-dlp's
+  command line), fetching ffmpeg for you, and automatic updates of yt-dlp (there is a
+  "Check for update" button for the copy Ferrofetch downloaded).
 
 yt-dlp has its own licence, and you are responsible for what you download with it.
 

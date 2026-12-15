@@ -133,7 +133,7 @@ impl ToolMedia {
         };
         let shared = SharedLookup::join(&self.lookups, key);
         shared
-            .cell
+            .cell()
             .get_or_init(|| async {
                 // A run that ended just before this one joined has filled the cache.
                 if let Some(info) = self.cached(key) {
@@ -182,7 +182,9 @@ impl Default for ToolMedia {
 struct SharedLookup<'a> {
     map: &'a Mutex<HashMap<String, Arc<OnceCell<Lookup>>>>,
     key: String,
-    cell: Arc<OnceCell<Lookup>>,
+    /// Always `Some` until dropped: taken out in `drop`, so the reference is let go of
+    /// under the map's lock.
+    cell: Option<Arc<OnceCell<Lookup>>>,
 }
 
 impl<'a> SharedLookup<'a> {
@@ -191,19 +193,30 @@ impl<'a> SharedLookup<'a> {
         SharedLookup {
             map,
             key: key.to_string(),
-            cell,
+            cell: Some(cell),
         }
+    }
+
+    fn cell(&self) -> &OnceCell<Lookup> {
+        self.cell.as_ref().expect("taken only in drop")
     }
 }
 
-/// References to a run's entry when only the map and one waiter hold it.
-const LAST_WAITER: usize = 2;
+/// References to a run's entry when only the map holds it.
+const MAP_ONLY: usize = 1;
 
 impl Drop for SharedLookup<'_> {
     fn drop(&mut self) {
         let mut map = lock(self.map);
-        // Counted under the lock, which every new waiter takes before cloning.
-        if Arc::strong_count(&self.cell) == LAST_WAITER {
+        // This waiter's reference goes under the lock, which every waiter takes to join
+        // and to leave: two leaving at once cannot each see the other's reference still
+        // there and both keep an entry nobody waits for (whose answer would then be
+        // served for good).
+        drop(self.cell.take());
+        if map
+            .get(&self.key)
+            .is_some_and(|cell| Arc::strong_count(cell) == MAP_ONLY)
+        {
             map.remove(&self.key);
         }
     }
@@ -438,6 +451,28 @@ mod tests {
         assert!(with(|v| v.hosts = vec!["other.example".into()]));
         assert!(with(|v| v.tool_path = "C:\\other\\yt-dlp.exe".into()));
         assert!(with(|v| v.tool_path.clear()));
+    }
+
+    #[test]
+    fn a_shared_lookup_leaves_the_map_with_its_last_waiter() {
+        let map = Mutex::new(HashMap::new());
+        let first = SharedLookup::join(&map, "p");
+        let second = SharedLookup::join(&map, "p");
+        assert!(std::ptr::eq(first.cell(), second.cell()));
+        drop(first);
+        assert_eq!(lock(&map).len(), 1, "the second still waits");
+        drop(second);
+        assert!(lock(&map).is_empty());
+        // Waiters leaving from several threads at once never leave an entry behind.
+        for _ in 0..200 {
+            std::thread::scope(|scope| {
+                let waiters: Vec<_> = (0..4).map(|_| SharedLookup::join(&map, "p")).collect();
+                for waiter in waiters {
+                    scope.spawn(move || drop(waiter));
+                }
+            });
+            assert!(lock(&map).is_empty());
+        }
     }
 
     #[test]

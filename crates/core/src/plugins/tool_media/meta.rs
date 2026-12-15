@@ -177,6 +177,10 @@ pub fn part_links(info: &MediaInfo, parts: &VideoParts, languages: &[String]) ->
         .collect()
 }
 
+/// What a file name never starts with here: a leading dot hides the file on Linux and
+/// macOS, and Windows trims spaces.
+const LEADING_JUNK: [char; 2] = ['.', ' '];
+
 /// The link name of `part` of the video titled `title`: one safe file name, at most
 /// `MAX_FILE_NAME_LEN` long with its extension, never hidden (no leading dot).
 pub fn part_file_name(title: &str, part: &MediaPart) -> String {
@@ -187,8 +191,16 @@ pub fn part_file_name(title: &str, part: &MediaPart) -> String {
         MediaPart::Thumbnail => ".jpg".to_string(),
         MediaPart::Description => ".description".to_string(),
     };
-    let safe = sanitize_file_name(title);
-    let mut stem = safe.trim_start_matches(['.', ' ']);
+    // Leading dots and spaces go before the name is made safe, not after: ".CON" made
+    // safe is still ".CON" (not a device name), and only then trimmed it would become
+    // "CON", which Windows takes for the console.
+    let mut safe = sanitize_file_name(title.trim_start_matches(LEADING_JUNK));
+    // Making a name safe can uncover a leading dot ("./.CON" loses its "./"): trimmed
+    // and made safe again until none is left. Each round is shorter, so this ends.
+    while safe.starts_with(LEADING_JUNK) {
+        safe = sanitize_file_name(safe.trim_start_matches(LEADING_JUNK));
+    }
+    let mut stem = safe.as_str();
     let room = MAX_FILE_NAME_LEN.saturating_sub(ext.len());
     if stem.len() > room {
         let mut cut = room;
@@ -407,6 +419,11 @@ mod tests {
         assert_eq!(part_file_name(".hidden", &MediaPart::Video), "hidden.mp4");
         assert_eq!(part_file_name("...", &MediaPart::Video), "download.mp4");
         assert_eq!(part_file_name("CON", &MediaPart::Video), "_CON.mp4");
+        // A device name behind leading dots is still one.
+        assert_eq!(part_file_name(".CON", &MediaPart::Video), "_CON.mp4");
+        assert_eq!(part_file_name("..NUL", &MediaPart::Video), "_NUL.mp4");
+        assert_eq!(part_file_name(" . aux", &MediaPart::Video), "_aux.mp4");
+        assert_eq!(part_file_name("./.CON", &MediaPart::Video), "_CON.mp4");
         assert_eq!(part_file_name("-rf", &MediaPart::Video), "-rf.mp4");
     }
 }

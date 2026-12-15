@@ -173,7 +173,10 @@ impl Density {
 pub enum VideoQuality {
     #[default]
     Best,
+    // Spelled out: snake_case alone would write "up_to1080".
+    #[serde(rename = "up_to_1080")]
     UpTo1080,
+    #[serde(rename = "up_to_720")]
     UpTo720,
 }
 

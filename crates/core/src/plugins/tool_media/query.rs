@@ -23,6 +23,7 @@ const READ_BLOCK: usize = 64 * 1024;
 
 const TIMED_OUT: &str = "yt-dlp did not answer in time";
 const NOT_JSON: &str = "yt-dlp answered with something that is not JSON";
+const KILLED: &str = "yt-dlp was ended before it answered";
 
 /// Why a question to the tool got no answer. Kept apart so a check can tell "the tool
 /// says the video is not there" from "the tool could not be asked".
@@ -34,6 +35,9 @@ pub(super) enum QueryError {
     TooLarge,
     /// The tool ended with a non-zero exit; its reason, as the link row shows it.
     Refused(String),
+    /// The tool was ended from outside (a signal, no exit code) before it answered: it
+    /// said nothing about the video, so this is no "not there".
+    Killed,
     NotJson,
 }
 
@@ -49,6 +53,8 @@ impl From<QueryError> for PluginError {
                 TOOL_JSON_MAX_BYTES / (1024 * 1024)
             )),
             QueryError::Refused(reason) => PluginError::Failed(reason),
+            // May pass: asked again, the tool may well answer.
+            QueryError::Killed => PluginError::Network(KILLED.into()),
             QueryError::NotJson => PluginError::Failed(NOT_JSON.into()),
         }
     }
@@ -92,11 +98,7 @@ pub(super) async fn ask(
                 .await
                 .map_err(|e| QueryError::NotStarted(format!("waiting for the tool failed: {e}")))
         })?;
-        if code != Some(0) {
-            return Err(QueryError::Refused(
-                classify_failure(code, &tail).to_string(),
-            ));
-        }
+        exit_result(code, &tail)?;
         Ok(out)
     };
     let result = tokio::time::timeout(timeout, answer).await;
@@ -109,6 +111,18 @@ pub(super) async fn ask(
     })
     .await
     .map_err(|_| QueryError::NotJson)?
+}
+
+/// How the tool's exit reads: an exit code of 0 is an answer, another code the tool's
+/// refusal, and none at all (ended by a signal) a run that was cut off.
+fn exit_result(code: Option<i32>, tail: &[String]) -> Result<(), QueryError> {
+    match code {
+        Some(0) => Ok(()),
+        Some(_) => Err(QueryError::Refused(
+            classify_failure(code, tail).to_string(),
+        )),
+        None => Err(QueryError::Killed),
+    }
 }
 
 /// The whole stream, or `TooLarge` once it passes `TOOL_JSON_MAX_BYTES`.
@@ -148,4 +162,25 @@ async fn read_tail(mut stream: impl AsyncRead + Unpin) -> Result<Vec<String>, Qu
         .map(|l| l.trim_end_matches('\r').to_string())
         .collect();
     Ok(lines[lines.len().saturating_sub(TOOL_STDERR_LINES)..].to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_exit_code_is_a_refusal() {
+        let tail = vec!["ERROR: [fake] gone: Video unavailable".to_string()];
+        assert_eq!(exit_result(Some(0), &tail), Ok(()));
+        assert!(matches!(
+            exit_result(Some(1), &tail),
+            Err(QueryError::Refused(_))
+        ));
+        // Killed by a signal: says nothing about the video, and may pass.
+        assert_eq!(exit_result(None, &tail), Err(QueryError::Killed));
+        assert!(matches!(
+            PluginError::from(QueryError::Killed),
+            PluginError::Network(_)
+        ));
+    }
 }
