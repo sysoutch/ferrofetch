@@ -440,6 +440,28 @@ async fn a_tool_path_that_is_not_full_is_never_started() {
     );
 }
 
+/// More videos than the plugin remembered before: every entry must still be known.
+const LONG_PLAYLIST: usize = 2100;
+
+#[tokio::test]
+async fn a_long_playlist_is_checked_from_what_its_crawl_learned() {
+    let tmp = TempDir::new().unwrap();
+    let log = tmp.path().join("calls.log");
+    let p = plugin(&settings(video_only()));
+    let list = page(&format!("/list/{LONG_PLAYLIST}"), Some(&log));
+    let found = p.crawl_named(&cx(None), &list).await.unwrap();
+    assert_eq!(found.links.len(), LONG_PLAYLIST);
+    // The first entry is the one a too small memory forgets first.
+    for (index, link) in [(1, &found.links[0]), (LONG_PLAYLIST, &found.links[LONG_PLAYLIST - 1])] {
+        let checked = p.check(&cx(None), link).await.unwrap();
+        assert_eq!(
+            (checked.name, checked.availability),
+            (format!("Clip v{index}.mp4"), Availability::Online)
+        );
+    }
+    assert_eq!(log_lines(&log).len(), 1, "a part's check asked the tool again");
+}
+
 #[tokio::test]
 async fn the_tool_goes_through_the_engines_proxy() {
     let tmp = TempDir::new().unwrap();

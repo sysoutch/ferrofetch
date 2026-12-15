@@ -4,7 +4,8 @@
 //! given after `--`. Built only with the `test-util` feature, so no release contains it.
 //!
 //! URL paths: `/watch/<id>`, `/list/<n>`, `/evil`, `/dash`, `/live` describe videos and
-//! playlists; `/gone` fails, `/garbage` prints no JSON, `/hang` never ends.
+//! playlists (a list's entries keep the list's query, so `log=` follows them);
+//! `/gone` fails, `/garbage` prints no JSON, `/hang` never ends.
 //! Query parameters (download): `size`, `steps`, `step_ms`, `fail=403`, `exit_at=<bytes>`,
 //! `hang=1`, `child=1` (with `beat_dir=<dir>` for where its heartbeat goes, the `-P`
 //! folder otherwise), and `log=<path>` (also for queries), which records every call
@@ -220,6 +221,8 @@ struct Url {
     /// The URL without its fragment: what a video reports as its own page, so a query
     /// such as `log=` stays on the links made from it.
     link: String,
+    /// `?` and the query, or nothing when there is none: what a list's entries keep.
+    query_suffix: String,
 }
 
 impl Url {
@@ -250,6 +253,11 @@ impl Url {
             query,
             page,
             link,
+            query_suffix: if query_text.is_empty() {
+                String::new()
+            } else {
+                format!("?{query_text}")
+            },
         }
     }
 
@@ -324,7 +332,7 @@ fn query(url: &Url) {
         let entries: Vec<Value> = (1..=n)
             .map(|i| {
                 let id = format!("v{i}");
-                json!({ "_type": "url", "id": id, "title": format!("Clip {id}"), "url": format!("{}/watch/{id}", url.origin) })
+                json!({ "_type": "url", "id": id, "title": format!("Clip {id}"), "url": format!("{}/watch/{id}{}", url.origin, url.query_suffix) })
             })
             .collect();
         json!({ "_type": "playlist", "title": format!("List {n}"), "entries": entries })

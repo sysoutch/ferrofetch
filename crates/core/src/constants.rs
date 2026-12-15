@@ -188,5 +188,9 @@ pub const TOOL_JSON_MAX_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PLAYLIST_ENTRIES: usize = 5000;
 
 /// Most videos whose title and size the video plugin remembers between a crawl and the
-/// checks of its parts. A forgotten video only costs one more question to the tool.
-pub const MEDIA_CACHE_ENTRIES: usize = 2000;
+/// checks of its parts. A forgotten video costs one more run of the tool, so the whole
+/// of the longest playlist taken in must fit, with room for a second one crawled while
+/// the first one's parts are still being checked.
+pub const MEDIA_CACHE_ENTRIES: usize = 2 * MAX_PLAYLIST_ENTRIES;
+// A smaller memory would start the tool once per video for the end of a long playlist.
+const _: () = assert!(MEDIA_CACHE_ENTRIES >= MAX_PLAYLIST_ENTRIES);
