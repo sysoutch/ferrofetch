@@ -645,3 +645,33 @@ async fn a_login_typed_in_the_start_link_follows_it_on_the_same_host_only() {
     assert_eq!(other.hits("/open.html"), 1);
     assert_eq!(other.authorized_requests("/open.html"), 0);
 }
+
+
+#[tokio::test]
+async fn a_guarded_start_page_and_its_guarded_pages_are_read_with_the_typed_login_once() {
+    let h = grabber_harness().await;
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    let inner = guarded_page(&site, "/inner.html", &[site.file("/b.zip")]);
+    let start = guarded_page(&site, "/guarded.html", &[site.file("/a.zip"), inner]);
+    let id = page_link(&h, &with_login(&start)).await;
+    let (text, complete, snap) = deep_scan(&h, id, 1, false).await;
+    assert_eq!(complete, Some(true), "{text}");
+    assert_eq!(grabbed(&snap), ["a.zip", "b.zip"]);
+    assert_eq!((h.server.hits("/guarded.html"), h.server.hits("/inner.html")), (1, 1));
+}
+
+#[tokio::test]
+async fn a_typed_login_is_not_sent_to_another_port_of_the_same_host() {
+    let h = grabber_harness().await;
+    let other = TestServer::start().await;
+    // The same host name, another port: the same site, another origin.
+    let there = Site { server: &other, host: "127.0.0.1" };
+    let elsewhere = there.page("/other.html", &[there.file("/o.zip")]);
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    let start = guarded_page(&site, "/guarded.html", &[elsewhere]);
+    let id = page_link(&h, &with_login(&start)).await;
+    let (text, complete, _) = deep_scan(&h, id, 1, false).await;
+    assert_eq!(complete, Some(true), "{text}");
+    assert_eq!(other.hits("/other.html"), 1);
+    assert_eq!(other.authorized_requests("/other.html"), 0);
+}

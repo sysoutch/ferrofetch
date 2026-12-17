@@ -22,6 +22,12 @@ fn auth_ok(headers: &HeaderMap, creds: &(String, String)) -> bool {
     headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) == Some(expected.as_str())
 }
 
+/// More than one `Authorization` header, or one holding several merged values.
+fn sent_twice(headers: &HeaderMap) -> bool {
+    let values: Vec<_> = headers.get_all(header::AUTHORIZATION).iter().collect();
+    values.len() > 1 || values.iter().any(|v| v.as_bytes().contains(&b','))
+}
+
 pub async fn handle(State(shared): State<Shared>, req: Request) -> Response<Body> {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
@@ -65,6 +71,11 @@ pub async fn handle(State(shared): State<Shared>, req: Request) -> Response<Body
                     return plain(StatusCode::METHOD_NOT_ALLOWED);
                 }
                 if let Some(creds) = &behaviour.basic_auth {
+                    // As strict servers answer a login sent twice (nginx: 400; Apache
+                    // merges the headers into one that never matches).
+                    if sent_twice(req.headers()) {
+                        return plain(StatusCode::BAD_REQUEST);
+                    }
                     if !auth_ok(req.headers(), creds) {
                         return Response::builder()
                             .status(StatusCode::UNAUTHORIZED)

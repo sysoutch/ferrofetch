@@ -145,3 +145,52 @@ async fn a_login_typed_in_a_page_link_reaches_no_warning() {
     assert!(!warning.contains("alice") && !warning.contains("s3cret"), "{warning}");
     h.engine.shutdown().await;
 }
+
+
+/// A file or page at `path` that answers only to alice, as a strict server does: a login
+/// sent twice is refused.
+fn guarded(server: &TestServer, path: &str, body: Vec<u8>, content_type: &str) -> String {
+    let b = Behaviour {
+        basic_auth: Some(("alice".into(), "s3cret!".into())),
+        content_type: content_type.into(),
+        ..Behaviour::default()
+    };
+    server.add_file(path, body, b).replace("http://", "http://alice:s3cret%21@")
+}
+
+/// A login typed into a link wins over one stored for its host, and is sent once.
+async fn with_stored_login_for_the_host(h: &Harness) {
+    h.engine.set_login("127.0.0.1".into(), "bob".into(), "not-alices".into()).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_typed_login_beside_a_stored_one_is_sent_once_for_checks_and_downloads() {
+    let mut h = harness().await;
+    with_stored_login_for_the_host(&h).await;
+    let typed = guarded(&h.server, "/x.bin", pattern_bytes(3_000, 4), "application/octet-stream");
+    let (_, l) = h.add("p", std::slice::from_ref(&typed)).await;
+    assert_eq!((l[0].availability, l[0].size), (Availability::Online, Some(3_000)), "the check got in");
+    h.engine.start().await;
+    h.until("finished", all_finished).await;
+    assert_eq!(std::fs::read(h.target("x.bin")).unwrap(), pattern_bytes(3_000, 4));
+    h.engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_typed_login_beside_a_stored_one_is_sent_once_for_a_page_scan() {
+    let h = harness().await;
+    h.settings(|s| s.grabber.auto_add = false).await;
+    with_stored_login_for_the_host(&h).await;
+    let file = h.file("/a.zip", 100, 1, None);
+    let html = format!(r#"<a href="{file}">a</a>"#).into_bytes();
+    let page = guarded(&h.server, "/list.html", html, "text/html; charset=utf-8");
+    let mut rx = h.engine.subscribe();
+    h.engine.add_links(request("pages", std::slice::from_ref(&page))).await.unwrap();
+    let snap = until_on(&h.engine, &mut rx, "the page checked", |s| {
+        s.links.iter().any(|l| l.availability == Availability::WebPage)
+    })
+    .await;
+    h.engine.scan_page(snap.links[0].id).await;
+    until_on(&h.engine, &mut rx, "the file found", |s| s.links.iter().any(|l| l.name == "a.zip")).await;
+    h.engine.shutdown().await;
+}

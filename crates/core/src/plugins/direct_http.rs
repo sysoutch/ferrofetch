@@ -6,13 +6,14 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE};
-use reqwest::{RequestBuilder, Response, StatusCode};
+use reqwest::header::HeaderName;
+use reqwest::{Method, Response, StatusCode};
 use url::Url;
 
 use super::host_plugin::{
     CheckResult, DownloadTarget, HostPlugin, HostRules, PageLinks, PageRead, PluginContext, PluginError, Resolved,
 };
-use crate::links::{media_part, normalize_for_dedupe, strip_url_credentials};
+use crate::links::{media_part, normalize_for_dedupe, request_login, strip_url_credentials};
 use crate::transfer::{checksum_from_headers, checksum_from_url, file_name_from_response};
 use ferrofetch_shared::links::DEEP_SCAN_MAX_PAGE_LINKS;
 use ferrofetch_shared::Availability;
@@ -83,12 +84,12 @@ impl HostPlugin for DirectHttp {
     async fn crawl(&self, cx: &PluginContext, url: &Url) -> Result<Vec<Url>, PluginError> {
         // The user asked for this page to be read: its answer is taken as a page
         // whatever it says it is, and every link of it counts.
-        let response = send(cx, cx.client.get(url.clone())).await?;
+        let response = send(cx, Method::GET, url, None).await?;
         Ok(read_links(successful(response)?, None).await?.files)
     }
 
     async fn read_page(&self, cx: &PluginContext, url: &Url) -> Result<PageRead, PluginError> {
-        let response = send(cx, cx.client.get(url.clone())).await?;
+        let response = send(cx, Method::GET, url, None).await?;
         if response.status().is_redirection() {
             if let Some(target) = redirect_target(&response) {
                 return Ok(PageRead::Redirect(target));
@@ -104,11 +105,11 @@ impl HostPlugin for DirectHttp {
     }
 
     async fn check(&self, cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError> {
-        let head = send(cx, cx.client.head(url.clone())).await;
+        let head = send(cx, Method::HEAD, url, None).await;
         let (response, ranged) = match head {
             Ok(r) if !refused(r.status()) => (Ok(r), false),
             // HEAD refused or not reaching the server: the first byte by GET tells the same.
-            _ => (send(cx, cx.client.get(url.clone()).header(RANGE, FIRST_BYTE_RANGE)).await, true),
+            _ => (send(cx, Method::GET, url, Some((RANGE, FIRST_BYTE_RANGE))).await, true),
         };
         let Ok(response) = response else {
             return Ok(described(url, Availability::Unknown));
@@ -133,8 +134,20 @@ fn refused(status: StatusCode) -> bool {
     status == StatusCode::METHOD_NOT_ALLOWED || status == StatusCode::NOT_IMPLEMENTED
 }
 
-async fn send(cx: &PluginContext, mut request: RequestBuilder) -> Result<Response, PluginError> {
-    if let Some((user, password)) = &cx.basic_auth {
+/// Requests `url` (with one extra header, if any) from the link without its login, sent
+/// with the one login `request_login` chooses: never twice.
+async fn send(
+    cx: &PluginContext,
+    method: Method,
+    url: &Url,
+    header: Option<(HeaderName, &str)>,
+) -> Result<Response, PluginError> {
+    let (url, login) = request_login(url, cx.basic_auth.clone());
+    let mut request = cx.client.request(method, url);
+    if let Some((name, value)) = header {
+        request = request.header(name, value);
+    }
+    if let Some((user, password)) = login {
         request = request.basic_auth(user, Some(password));
     }
     request.send().await.map_err(|e| PluginError::Network(strip_url_credentials(&e.to_string())))

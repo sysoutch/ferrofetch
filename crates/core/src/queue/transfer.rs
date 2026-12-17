@@ -23,7 +23,7 @@ use crate::constants::{
     VIDEO_SITES_OFF_REASON,
 };
 use crate::error::TransferError;
-use crate::links::has_media_part;
+use crate::links::{has_media_part, request_login};
 use crate::plugins::{
     DownloadTarget, PluginContext, PluginError, ProxyRoute, Registry, Resolved, ToolJob, ToolSlot,
 };
@@ -403,6 +403,9 @@ async fn plan(job: &Job, target: PathBuf, client: &reqwest::Client, proxy: &Prox
         login_for(job, &target_host).await?
     };
     let DownloadTarget { url, mut headers, cookies } = ready;
+    // A login typed into the link travels as the one login sent, never also inside the
+    // URL (that would be a second `Authorization` header).
+    let (url, basic_auth) = request_login(&url, basic_auth);
     headers.extend(cookie_header(&cookies));
     Ok(Plan::Http(DownloadRequest { url, headers, target, max_chunks, basic_auth, expected: job.expected.clone() }))
 }

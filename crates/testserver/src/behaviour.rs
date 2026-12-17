@@ -13,7 +13,8 @@ pub struct Behaviour {
     pub drop_after: Option<u64>,
     /// Answer the first N GET requests with 503.
     pub fail_first: u32,
-    /// Demand HTTP basic auth with these credentials (401 otherwise).
+    /// Demand HTTP basic auth with these credentials (401 otherwise; 400 for a login sent
+    /// twice).
     pub basic_auth: Option<(String, String)>,
     /// Value for the `ETag` header (sent verbatim).
     pub etag: Option<String>,

@@ -12,18 +12,18 @@ use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 
 use ferrofetch_shared::links::{
-    same_host, walk_redirect, walk_start_redirect, walk_step, RedirectStep, WalkRules, WalkSeen,
+    login_may_follow, walk_redirect, walk_start_redirect, walk_step, RedirectStep, WalkRules, WalkSeen,
 };
 use ferrofetch_shared::{LinkId, ScanProgress};
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::FutureExt;
-use percent_encoding::percent_decode_str;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::actor::Actor;
 use super::checks::{logins_for, send, Tools, CRAWL_NOT_STARTED, CRAWL_PANICKED};
 use super::Internal;
+use crate::links::{split_login, Login};
 use crate::plugins::{PageRead, PluginContext};
 
 /// Why the given page itself gives the scan nothing to read.
@@ -100,7 +100,7 @@ impl Actor {
 async fn run_walk(tools: Tools, walk: Walk) {
     let Walk { link, gen, start, mut rules, stop } = walk;
     let fail = |reason: String| Internal::DeepScanned { link, gen, result: Err(reason) };
-    let logins = HostLogins::typed_in(&start);
+    let (logins, start) = HostLogins::typed_in(&start);
     let mut seen = WalkSeen::starting_at(&start);
     let mut summary = WalkSummary::default();
     let mut not_read = 0u32;
@@ -202,35 +202,35 @@ async fn read(tools: &Tools, logins: &HostLogins, page: Url, level: u8, hops: u8
     Read { page, level, hops, result }
 }
 
-/// The logins a scan's pages are read with: one typed in the start link, for pages on
-/// its host only (wherever a redirect leads, it never goes to another host), else the
-/// stored login of the page's host, looked up once per host per scan: the credential
-/// store may block.
+/// The logins a scan's pages are read with: one typed in the start link, only for pages
+/// it may follow to (`login_may_follow`: the same scheme, host and port, or the upgrade
+/// from http to https), else the stored login of the page's host, looked up once per
+/// host per scan: the credential store may block.
 struct HostLogins {
     typed: Option<TypedLogin>,
-    known: tokio::sync::Mutex<HashMap<String, Option<(String, String)>>>,
+    known: tokio::sync::Mutex<HashMap<String, Option<Login>>>,
 }
 
 struct TypedLogin {
-    host: String,
-    login: (String, String),
+    /// The start link without its login.
+    start: Url,
+    login: Login,
 }
 
 impl HostLogins {
-    fn typed_in(start: &Url) -> HostLogins {
-        let decode = |text: &str| percent_decode_str(text).decode_utf8_lossy().into_owned();
-        let typed = (!start.username().is_empty()).then(|| TypedLogin {
-            host: start.host_str().unwrap_or_default().to_string(),
-            login: (decode(start.username()), decode(start.password().unwrap_or_default())),
-        });
-        HostLogins { typed, known: tokio::sync::Mutex::default() }
+    /// For a scan of `start`; returns also `start` without its login, which is what is
+    /// requested: a login left in the address would be sent a second time.
+    fn typed_in(start: &Url) -> (HostLogins, Url) {
+        let (clean, login) = split_login(start);
+        let typed = login.map(|login| TypedLogin { start: clean.clone(), login });
+        (HostLogins { typed, known: tokio::sync::Mutex::default() }, clean)
     }
 
-    async fn get(&self, tools: &Tools, page: &Url) -> Option<(String, String)> {
-        let host = page.host_str().unwrap_or_default().to_string();
-        if let Some(typed) = self.typed.as_ref().filter(|t| same_host(&t.host, &host)) {
+    async fn get(&self, tools: &Tools, page: &Url) -> Option<Login> {
+        if let Some(typed) = self.typed.as_ref().filter(|t| login_may_follow(&t.start, page)) {
             return Some(typed.login.clone());
         }
+        let host = page.host_str().unwrap_or_default().to_string();
         // Held while looking up, so two pages of a new host ask the store once.
         let mut known = self.known.lock().await;
         if let Some(login) = known.get(&host) {

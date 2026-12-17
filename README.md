@@ -36,10 +36,11 @@
   file links per scan, takes at most 2,000 file links and 2,000 other links from one
   page, reads no address twice in a scan, and fetches its pages in the same places as
   the Link Grabber's checks ("checks at once" and "per host", for checks and pages
-  together). A login typed into the page's link is sent to that host only. It can be
-  stopped at any time, keeping what it found. It only follows `<a href>` links in a
-  page's HTML: it runs no scripts, reads no embedded players or streams, and has no code
-  for particular sites.
+  together). A login typed into the page's link is sent only with pages of the same
+  scheme, host and port (or the same host moved from http up to https), never anywhere
+  else. It can be stopped at any time, keeping what it found. It only follows `<a href>`
+  links in a page's HTML: it runs no scripts, reads no embedded players or streams, and
+  has no code for particular sites.
 - **Packages**: links are grouped into packages with their own folder, priority and
   archive password.
 - **Extraction**: ZIP, 7z, RAR and tar archives are unpacked when a package finishes,
