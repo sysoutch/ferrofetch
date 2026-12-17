@@ -23,6 +23,16 @@
 - **Link Grabber**: paste or drop links or text, see what is online before anything is
   downloaded, filter by host, file type and availability, then move what you want to
   the download list.
+- **Deep scan**: "Scan deeper…" on a web page in the Link Grabber reads that page and
+  the pages it links to, one to three levels down, and collects the file links found
+  on them (archives, documents, images, audio and video files, disk images and the
+  like) into the page's package, where they are checked as usual. It stays on the
+  page's own host unless "Also follow links to other sites" is ticked; file links are
+  collected wherever they point. It reads at most 200 pages per scan, each page once,
+  within the Link Grabber's "checks at once" and "per host" limits, and can be stopped
+  at any time, keeping what it found. It only follows `<a href>` links in a page's
+  HTML: it runs no scripts, reads no embedded players or streams, and has no code for
+  particular sites.
 - **Packages**: links are grouped into packages with their own folder, priority and
   archive password.
 - **Extraction**: ZIP, 7z, RAR and tar archives are unpacked when a package finishes,
