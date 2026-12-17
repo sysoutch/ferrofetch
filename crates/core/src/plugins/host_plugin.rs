@@ -100,6 +100,15 @@ pub struct Crawled {
     pub links: Vec<Url>,
 }
 
+/// The links of one web page, as a deep scan reads them: the file links the page scan
+/// collects, and the page's other `http(s)` links, which may be pages to read next.
+/// Each list in page order, each link once.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PageLinks {
+    pub files: Vec<Url>,
+    pub pages: Vec<Url>,
+}
+
 /// What the engine lends a plugin for one call.
 #[derive(Clone)]
 pub struct PluginContext {
@@ -152,6 +161,12 @@ pub trait HostPlugin: Send + Sync {
     async fn crawl_named(&self, cx: &PluginContext, url: &Url) -> Result<Crawled, PluginError> {
         let links = self.crawl(cx, url).await?;
         Ok(Crawled { package_name: None, links })
+    }
+    /// For a deep scan: the links of the web page `url`, or `None` when it is not a web
+    /// page this plugin reads that way (its answer is not HTML, or the plugin reads no
+    /// pages: the default). Only links present in the page are given.
+    async fn read_page(&self, _cx: &PluginContext, _url: &Url) -> Result<Option<PageLinks>, PluginError> {
+        Ok(None)
     }
     /// Name, size and availability, without downloading the file.
     async fn check(&self, cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError>;

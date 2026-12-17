@@ -19,14 +19,14 @@ use super::actor::Actor;
 use super::{Clients, Internal, Msg};
 use crate::constants::CHECK_REPORT_MS;
 use crate::links::Checker;
-use crate::plugins::{CheckResult, Crawled, HostPlugin, PluginContext, Registry};
+use crate::plugins::{CheckResult, Crawled, HostPlugin, PluginContext, ProxyRoute, Registry};
 use crate::storage::{lookup_login, SecretStore};
 use crate::transfer::{checksum_from_url, file_name_from_response};
 
 /// Why a page has no links when its plugin panicked while reading it.
-const CRAWL_PANICKED: &str = "Reading the page stopped unexpectedly";
+pub(super) const CRAWL_PANICKED: &str = "Reading the page stopped unexpectedly";
 /// Why a page has no links when no place to read it could be had (never expected).
-const CRAWL_NOT_STARTED: &str = "Reading the page could not be started";
+pub(super) const CRAWL_NOT_STARTED: &str = "Reading the page could not be started";
 
 /// One ended check.
 pub(crate) struct CheckReport {
@@ -36,13 +36,13 @@ pub(crate) struct CheckReport {
 }
 
 /// What a check task needs from the engine, taken when it is started.
-struct Tools {
-    checker: Arc<Checker>,
-    registry: Arc<Registry>,
-    clients: Arc<Clients>,
+pub(super) struct Tools {
+    pub checker: Arc<Checker>,
+    pub registry: Arc<Registry>,
+    pub clients: Arc<Clients>,
     settings: Arc<Settings>,
     secrets: Arc<dyn SecretStore>,
-    report: WeakUnboundedSender<Msg>,
+    pub report: WeakUnboundedSender<Msg>,
 }
 
 impl Actor {
@@ -90,7 +90,7 @@ impl Actor {
         });
     }
 
-    fn tools(&self) -> Tools {
+    pub(super) fn tools(&self) -> Tools {
         Tools {
             checker: self.grabber.checker.clone(),
             registry: self.registry.clone(),
@@ -192,11 +192,17 @@ async fn plugin_for(
     let Some(plugin) = tools.registry.find(url) else {
         return Err(format!("This type of link is not supported ({}://)", url.scheme()));
     };
+    let route = tools.clients.pick_route().await.map_err(str::to_string)?;
+    Ok((plugin, context_for(tools, url, route).await))
+}
+
+/// What a plugin is lent for one call about `url` going out by `route`: the route's
+/// client and the stored login for the link's host.
+pub(super) async fn context_for(tools: &Tools, url: &Url, route: (reqwest::Client, ProxyRoute)) -> PluginContext {
     let host = url.host_str().unwrap_or_default().to_string();
     let logins = logins_for(tools, HashSet::from([host.clone()])).await;
-    let (client, proxy) = tools.clients.pick_route().await.map_err(str::to_string)?;
-    let cx = PluginContext { client, basic_auth: logins.get(&host).cloned(), download: None, proxy };
-    Ok((plugin, cx))
+    let (client, proxy) = route;
+    PluginContext { client, basic_auth: logins.get(&host).cloned(), download: None, proxy }
 }
 
 /// Stored logins for the hosts that have one. The credential store may block, so it is
@@ -224,7 +230,7 @@ fn unknown(url: &Url) -> CheckResult {
     }
 }
 
-fn send(report: &WeakUnboundedSender<Msg>, msg: Internal) {
+pub(super) fn send(report: &WeakUnboundedSender<Msg>, msg: Internal) {
     if let Some(tx) = report.upgrade() {
         let _ = tx.send(Msg::Internal(msg));
     }

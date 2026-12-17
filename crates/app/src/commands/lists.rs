@@ -40,6 +40,25 @@ pub async fn scan_page(state: State<'_, AppState>, link: LinkId) -> Result<(), S
     Ok(())
 }
 
+// Snake case on the wire, as every other argument name of the page's calls: Tauri would
+// otherwise expect `otherSites`.
+#[tauri::command(rename_all = "snake_case")]
+pub async fn scan_deeper(
+    state: State<'_, AppState>,
+    link: LinkId,
+    depth: u8,
+    other_sites: bool,
+) -> Result<(), String> {
+    state.engine().await?.scan_deeper(link, depth, other_sites).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn cancel_scan(state: State<'_, AppState>, link: LinkId) -> Result<(), String> {
+    state.engine().await?.cancel_scan(link).await;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn download_anyway(state: State<'_, AppState>, link: LinkId) -> Result<(), String> {
     state.engine().await?.download_anyway(link).await;

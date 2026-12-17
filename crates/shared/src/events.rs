@@ -61,6 +61,9 @@ pub enum Notice {
     AllFinished,
     /// Something the user asked for could not be done; `text` says what and why.
     Warning { text: String },
+    /// A deep scan has ended; `text` says how many pages were read and files found.
+    /// `complete`: it read every page it took on, with no limit, stop or failure.
+    ScanFinished { text: String, complete: bool },
 }
 
 /// What the shell sends with `EVENT_COUNTDOWN`, once a second while the when-finished

@@ -173,6 +173,21 @@ impl Engine {
         self.call(|r| Command::ScanPage(link, r)).await
     }
 
+    /// For a Grabber link that is a web page: the page and the pages it links to are
+    /// read, `depth` levels below it (1 to 3), on its own host only unless
+    /// `other_sites`, at most 200 pages and within the checks' limits; only links in the
+    /// pages' HTML are followed. The file links found join its package as a page scan's
+    /// do, each with the page it was found on as its source. Returns at once; the link
+    /// shows the progress, and one notice tells how the scan went.
+    pub async fn scan_deeper(&self, link: LinkId, depth: u8, other_sites: bool) {
+        self.call(|r| Command::ScanDeeper(link, depth, other_sites, r)).await
+    }
+
+    /// Stops a deep scan of `link`; the files it found so far stay.
+    pub async fn cancel_scan(&self, link: LinkId) {
+        self.call(|r| Command::CancelScan(link, r)).await
+    }
+
     /// For a Grabber link that is a web page: the page itself is the download.
     pub async fn download_anyway(&self, link: LinkId) {
         self.call(|r| Command::DownloadAnyway(link, r)).await

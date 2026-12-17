@@ -302,6 +302,10 @@ impl Actor {
             Internal::SecretStore { problem } => self.on_secret_store(problem),
             Internal::Scanned { link, gen, found } => self.on_scanned(link, gen, found),
             Internal::Expanded { link, gen, found } => self.on_expanded(link, gen, found),
+            Internal::DeepPage { link, gen, page, files, progress } => {
+                self.on_deep_page(link, gen, page, files, progress)
+            }
+            Internal::DeepScanned { link, gen, result } => self.on_deep_scanned(link, gen, result),
             Internal::ChecksumFile { link, token, text } => self.on_checksum_file(link, token, text),
             Internal::Verified { link, token, outcome } => self.on_verified(link, token, outcome),
             Internal::ExtractProgress { run, percent } => self.on_extract_progress(run, percent),
@@ -411,6 +415,14 @@ impl Actor {
                 self.scan_page(link);
                 self.reply(reply);
             }
+            Command::ScanDeeper(link, depth, other_sites, reply) => {
+                self.scan_deeper(link, depth, other_sites);
+                self.reply(reply);
+            }
+            Command::CancelScan(link, reply) => {
+                self.cancel_scan(link);
+                self.reply(reply);
+            }
             Command::DownloadAnyway(link, reply) => {
                 self.download_anyway(link);
                 self.reply(reply);
@@ -440,6 +452,12 @@ impl Actor {
     pub(super) fn touch_link(&mut self, id: LinkId) {
         self.feed.link(id);
         self.dirty.link(id);
+    }
+
+    /// The link changed only in what is never stored (a deep scan's progress): it is
+    /// announced, not saved.
+    pub(super) fn show_link(&mut self, id: LinkId) {
+        self.feed.link(id);
     }
 
     pub(super) fn touch_package(&mut self, id: PackageId) {
@@ -1164,6 +1182,9 @@ fn without_logins(event: EngineEvent) -> EngineEvent {
         }
         EngineEvent::Notice(Notice::PackageFailed { name, reason }) => {
             EngineEvent::Notice(Notice::PackageFailed { name, reason: strip_url_credentials(&reason) })
+        }
+        EngineEvent::Notice(Notice::ScanFinished { text, complete }) => {
+            EngineEvent::Notice(Notice::ScanFinished { text: strip_url_credentials(&text), complete })
         }
         other => other,
     }

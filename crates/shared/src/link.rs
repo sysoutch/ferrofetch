@@ -102,4 +102,19 @@ pub struct LinkInfo {
     /// these are the choices of the paste it came from. `None` from then on.
     #[serde(default)]
     pub pending_intake: Option<IntakeChoices>,
+    /// While a deep scan of this web page link runs (the link is then `Checking`): how
+    /// far it is. `None` otherwise; never stored, as no scan outlives the engine.
+    #[serde(default)]
+    pub scan_progress: Option<ScanProgress>,
+}
+
+/// How far a deep scan of a page has come.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ScanProgress {
+    /// Pages whose links were read, the given page included.
+    pub pages_read: u32,
+    /// Pages taken on and not read yet.
+    pub pages_waiting: u32,
+    /// New file links found so far.
+    pub files_found: u32,
 }

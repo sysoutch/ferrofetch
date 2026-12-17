@@ -327,6 +327,7 @@ fn link_from_row(row: &Row<'_>) -> RowRes<LinkInfo> {
         finished_at: col(row, 14, "finished_at")?,
         comment: col(row, 15, "comment")?,
         pending_intake: pending_intake(row)?,
+        scan_progress: None,
     })
 }
 

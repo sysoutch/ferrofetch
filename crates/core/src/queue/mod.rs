@@ -10,6 +10,8 @@ mod client;
 mod config;
 mod confirm;
 mod control;
+mod deep_scan;
+mod deep_walk;
 mod dirty;
 mod extraction;
 mod grabber;
@@ -28,7 +30,7 @@ mod transfer;
 
 use ferrofetch_shared::{
     AddLinksRequest, LinkId, LinkPatch, ListKind, MoveTarget, PackagePatch, Priority,
-    PromptAnswer, RemoveMode, Selection, Settings, Snapshot,
+    PromptAnswer, RemoveMode, ScanProgress, Selection, Settings, Snapshot,
 };
 use tokio::sync::oneshot;
 
@@ -74,6 +76,9 @@ pub(crate) enum Command {
     SetProxyPassword { host: String, port: u16, password: Option<String>, reply: Reply<Result<(), EngineError>> },
     AnswerPrompt(u64, PromptAnswer, Reply),
     ScanPage(LinkId, Reply),
+    /// The link, the depth, and whether pages on other sites are read too.
+    ScanDeeper(LinkId, u8, bool, Reply),
+    CancelScan(LinkId, Reply),
     DownloadAnyway(LinkId, Reply),
     Recheck(Selection, Reply),
     ExtractNow(Selection, Reply),
@@ -103,6 +108,11 @@ pub(crate) enum Internal {
     Warned(String),
     /// A page was read for file links (or could not be).
     Scanned { link: LinkId, gen: u64, found: Result<Vec<url::Url>, String> },
+    /// A page of a deep scan was read: the new file links found on it, and how far the
+    /// scan is.
+    DeepPage { link: LinkId, gen: u64, page: url::Url, files: Vec<url::Url>, progress: ScanProgress },
+    /// A deep scan has ended (or its given page could not be read).
+    DeepScanned { link: LinkId, gen: u64, result: Result<deep_walk::WalkSummary, String> },
     /// A page added to the Grabber was crawled for the links that replace it (or could
     /// not be).
     Expanded { link: LinkId, gen: u64, found: Result<crate::plugins::Crawled, String> },

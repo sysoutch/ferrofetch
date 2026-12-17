@@ -44,6 +44,8 @@ fn link(id: u64, package: u64, state: LinkState) -> LinkInfo {
             archive_password: None,
             auto_start: true,
         }),
+        // Never stored: no scan outlives the engine.
+        scan_progress: None,
     }
 }
 

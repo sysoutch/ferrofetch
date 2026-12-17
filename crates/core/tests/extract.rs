@@ -2010,6 +2010,7 @@ mod engine {
             finished_at: Some(0),
             comment: String::new(),
             pending_intake: None,
+            scan_progress: None,
         };
         let p = PackageInfo {
             id: PackageId(1),

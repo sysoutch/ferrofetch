@@ -2,13 +2,15 @@
 //! URL serves. Checks never download the file, and crawling reads a bounded part of a
 //! page, so a hostile or huge link cannot make either expensive.
 
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use url::Url;
 
 use super::host_plugin::{
-    CheckResult, DownloadTarget, HostPlugin, HostRules, PluginContext, PluginError, Resolved,
+    CheckResult, DownloadTarget, HostPlugin, HostRules, PageLinks, PluginContext, PluginError, Resolved,
 };
 use crate::links::{media_part, normalize_for_dedupe, strip_url_credentials};
 use crate::transfer::{checksum_from_headers, checksum_from_url, file_name_from_response};
@@ -78,20 +80,20 @@ impl HostPlugin for DirectHttp {
     }
 
     async fn crawl(&self, cx: &PluginContext, url: &Url) -> Result<Vec<Url>, PluginError> {
-        let response = send(cx, cx.client.get(url.clone())).await?;
-        if !response.status().is_success() {
-            return Err(PluginError::Http(response.status().as_u16()));
+        // The user asked for this page to be read: its answer is taken as a page
+        // whatever it says it is.
+        let response = fetch_page(cx, url).await?;
+        Ok(read_links(response).await?.files)
+    }
+
+    async fn read_page(&self, cx: &PluginContext, url: &Url) -> Result<Option<PageLinks>, PluginError> {
+        let response = fetch_page(cx, url).await?;
+        // A link found on a page that answers with a file is neither read (its body is
+        // never fetched) nor followed.
+        if !is_page(&response) {
+            return Ok(None);
         }
-        // Relative links are relative to where the page really is, after redirects.
-        let page_url = response.url().clone();
-        let deadline = std::time::Duration::from_secs(MAX_PAGE_SECS);
-        let body = tokio::time::timeout(deadline, read_capped(response, MAX_PAGE_BYTES))
-            .await
-            .map_err(|_| PluginError::Network(format!("The page took longer than {MAX_PAGE_SECS} s to load")))??;
-        // Parsing a large page takes long enough to stall other tasks on this thread.
-        tokio::task::spawn_blocking(move || file_links(&String::from_utf8_lossy(&body), &page_url))
-            .await
-            .map_err(|e| PluginError::Failed(format!("Reading the page stopped unexpectedly: {e}")))
+        read_links(response).await.map(Some)
     }
 
     async fn check(&self, cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError> {
@@ -170,10 +172,7 @@ fn describe(url: &Url, response: &Response, ranged: bool) -> CheckResult {
     } else {
         None
     };
-    let is_page = header(CONTENT_TYPE).is_some_and(|v| {
-        let essence = v.split(';').next().unwrap_or_default().trim();
-        PAGE_TYPES.iter().any(|t| essence.eq_ignore_ascii_case(t))
-    });
+    let is_page = is_page(response);
     // Checksum headers describe the whole file, which a one-byte answer is not.
     let checksum = checksum_from_url(url).or_else(|| (!partial).then(|| checksum_from_headers(headers)).flatten());
     CheckResult {
@@ -184,6 +183,38 @@ fn describe(url: &Url, response: &Response, ranged: bool) -> CheckResult {
         resumable,
         checksum,
     }
+}
+
+/// Whether the answer's content type is a web page's.
+fn is_page(response: &Response) -> bool {
+    let header = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+    header.is_some_and(|v| {
+        let essence = v.split(';').next().unwrap_or_default().trim();
+        PAGE_TYPES.iter().any(|t| essence.eq_ignore_ascii_case(t))
+    })
+}
+
+/// The page at `url`, answered with success; its body is not read yet.
+async fn fetch_page(cx: &PluginContext, url: &Url) -> Result<Response, PluginError> {
+    let response = send(cx, cx.client.get(url.clone())).await?;
+    if !response.status().is_success() {
+        return Err(PluginError::Http(response.status().as_u16()));
+    }
+    Ok(response)
+}
+
+/// Reads a bounded part of the page `response` within the time limit and finds its links.
+async fn read_links(response: Response) -> Result<PageLinks, PluginError> {
+    // Relative links are relative to where the page really is, after redirects.
+    let page_url = response.url().clone();
+    let deadline = std::time::Duration::from_secs(MAX_PAGE_SECS);
+    let body = tokio::time::timeout(deadline, read_capped(response, MAX_PAGE_BYTES))
+        .await
+        .map_err(|_| PluginError::Network(format!("The page took longer than {MAX_PAGE_SECS} s to load")))??;
+    // Parsing a large page takes long enough to stall other tasks on this thread.
+    tokio::task::spawn_blocking(move || page_links(&String::from_utf8_lossy(&body), &page_url))
+        .await
+        .map_err(|e| PluginError::Failed(format!("Reading the page stopped unexpectedly: {e}")))
 }
 
 /// The total in `Content-Range: bytes 0-0/1234`; `None` for an unknown total (`*`).
@@ -207,9 +238,9 @@ async fn read_capped(mut response: Response, cap: usize) -> Result<Vec<u8>, Plug
     Ok(body)
 }
 
-/// Every `<a href>` of the page that points at a file, absolute, `http(s)` only, each
-/// once, in page order.
-fn file_links(html: &str, page_url: &Url) -> Vec<Url> {
+/// Every `<a href>` of the page, absolute, `http(s)` only, each once, in page order:
+/// those that point at a file (by extension, or marked `download`) and the others.
+fn page_links(html: &str, page_url: &Url) -> PageLinks {
     let document = scraper::Html::parse_document(html);
     let base = document
         .select(&selector("base[href]"))
@@ -217,19 +248,25 @@ fn file_links(html: &str, page_url: &Url) -> Vec<Url> {
         .and_then(|b| b.value().attr("href"))
         .and_then(|href| page_url.join(href.trim()).ok())
         .unwrap_or_else(|| page_url.clone());
-    let mut seen = std::collections::HashSet::new();
-    let mut found = Vec::new();
+    let (mut file_keys, mut page_keys) = (HashSet::new(), HashSet::new());
+    let mut found = PageLinks::default();
     for anchor in document.select(&selector("a[href]")) {
         let element = anchor.value();
         let Some(Ok(url)) = element.attr("href").map(|h| base.join(h.trim())) else { continue };
         if !matches!(url.scheme(), "http" | "https") {
             continue;
         }
-        let is_file = element.attr("download").is_some() || has_file_extension(&url);
-        if is_file && seen.insert(normalize_for_dedupe(&url)) {
-            found.push(url);
+        let key = normalize_for_dedupe(&url);
+        if element.attr("download").is_some() || has_file_extension(&url) {
+            if file_keys.insert(key) {
+                found.files.push(url);
+            }
+        } else if page_keys.insert(key) {
+            found.pages.push(url);
         }
     }
+    // A link the page also marks as a download elsewhere is a file, not a page.
+    found.pages.retain(|p| !file_keys.contains(&normalize_for_dedupe(p)));
     found
 }
 
@@ -277,6 +314,22 @@ mod tests {
         assert!(!DirectHttp.handles(&Url::parse("https://v.test/watch?v=1#ferrofetch-part=video").unwrap()));
         // Any other fragment is the page's own.
         assert!(DirectHttp.handles(&Url::parse("https://v.test/a.zip#top").unwrap()));
+    }
+
+    #[test]
+    fn page_links_tell_files_from_pages() {
+        let page = Url::parse("http://h.test/dir/index.html").unwrap();
+        let html = r#"<a href="a.zip">a</a> <a href="/next">next</a> <a href="get.php">get</a>
+            <a href="get.php" download>get</a> <a href="mailto:x@h.test">mail</a>
+            <a href="/next#top">again</a> <a href="http://other.test/b.ISO">b</a>"#;
+        let found = page_links(html, &page);
+        let text = |list: &[Url]| list.iter().map(Url::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            text(&found.files),
+            ["http://h.test/dir/a.zip", "http://h.test/dir/get.php", "http://other.test/b.ISO"]
+        );
+        // Marked as a download once, a link is a file only; a fragment is the same page.
+        assert_eq!(text(&found.pages), ["http://h.test/next"]);
     }
 
     #[test]

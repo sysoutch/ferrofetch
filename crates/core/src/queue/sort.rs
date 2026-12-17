@@ -185,6 +185,7 @@ mod tests {
             finished_at: None,
             comment: String::new(),
             pending_intake: None,
+            scan_progress: None,
         };
         let package = PackageInfo {
             id: ferrofetch_shared::PackageId(1),

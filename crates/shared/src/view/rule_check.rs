@@ -71,6 +71,7 @@ fn sample_link(sample: &Sample) -> Result<(LinkInfo, String), SampleProblem> {
         finished_at: None,
         comment: String::new(),
         pending_intake: None,
+        scan_progress: None,
     };
     let source = link.url.clone();
     Ok((link, source))

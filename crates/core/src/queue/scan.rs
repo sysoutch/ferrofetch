@@ -1,9 +1,9 @@
-//! Grabber actions on single links: reading a web page for the files it links to,
-//! replacing a page its plugin expands (a video page) by the links it holds, taking a
-//! page as a file after all, and checking links again (also at startup, for
-//! links whose check the last shutdown cut off).
+//! Grabber actions on single links: reading a web page for the files it links to (that
+//! page only; `deep_scan` follows its links further), replacing a page its plugin
+//! expands (a video page) by the links it holds, taking a page as a file after all, and
+//! checking links again (also at startup, for links whose check the last shutdown cut off).
 
-use ferrofetch_shared::{Availability, EngineEvent, LinkId, LinkState, ListKind, Notice, Selection};
+use ferrofetch_shared::{Availability, EngineEvent, LinkId, LinkInfo, LinkState, ListKind, Notice, Selection};
 use url::Url;
 
 use super::actor::Actor;
@@ -20,6 +20,8 @@ impl Actor {
     pub(super) fn scan_page(&mut self, id: LinkId) {
         let Some(url) = self.grabber_page(id) else { return };
         let gen = self.grabber.begin(id, None);
+        // A deep scan of it, if one ran, is replaced.
+        self.clear_scan_progress(id);
         self.set_state(id, LinkState::Checking);
         self.spawn_scan(id, gen, url);
     }
@@ -36,15 +38,7 @@ impl Actor {
         let in_grabber = self.model.package(link.package_id).is_some_and(|p| p.list == ListKind::Grabber);
         let warning = match found {
             Ok(urls) if !urls.is_empty() && in_grabber => {
-                // The page's package by name and folder too, so links whose checks a
-                // shutdown cuts off still go there at the next start.
-                let home = self.model.package(link.package_id);
-                let overrides = Overrides {
-                    package_name: home.map(|p| p.name.clone()),
-                    save_to: home.map(|p| p.save_to.clone()),
-                    ..Overrides::default()
-                };
-                let intake = Intake::new(overrides, Some(link.url.clone()), Some(link.package_id));
+                let intake = self.page_intake(&link, link.url.clone());
                 self.take_in(urls, intake);
                 let mut grouper = Grouper::new(&self.model, ListKind::Grabber);
                 self.drop_grabber_link(id, &mut grouper);
@@ -65,6 +59,20 @@ impl Actor {
             self.emit(EngineEvent::Notice(Notice::Warning { text }));
         }
         self.after_grabber_change(Vec::new());
+    }
+
+    /// How file links found on a page scanned for `link` are taken in: into the page
+    /// link's package, with `source` (the page they were found on) as their source. The
+    /// package by name and folder too, so links whose checks a shutdown cuts off still go
+    /// there at the next start.
+    pub(super) fn page_intake(&self, link: &LinkInfo, source: String) -> Intake {
+        let home = self.model.package(link.package_id);
+        let overrides = Overrides {
+            package_name: home.map(|p| p.name.clone()),
+            save_to: home.map(|p| p.save_to.clone()),
+            ..Overrides::default()
+        };
+        Intake::new(overrides, Some(source), Some(link.package_id))
     }
 
     /// A page added to the Grabber that its plugin expands (see `start_checks`) is
@@ -123,6 +131,7 @@ impl Actor {
         }
         // A scan of it still running has nothing left to replace.
         self.grabber.cancel(id);
+        self.clear_scan_progress(id);
         if let Some(link) = self.model.link_mut(id) {
             link.availability = Availability::Online;
             if link.state == LinkState::Checking {
@@ -169,6 +178,8 @@ impl Actor {
     fn check_again(&mut self, ids: Vec<LinkId>) {
         let mut checks = Vec::new();
         for id in ids {
+            // A deep scan of it, if one ran, is replaced by the check.
+            self.clear_scan_progress(id);
             let Some(link) = self.model.link_mut(id) else { continue };
             let url = Url::parse(&link.url).ok().filter(|u| self.registry.find(u).is_some());
             match url {
@@ -195,7 +206,7 @@ impl Actor {
         self.start_checks(checks);
     }
 
-    fn in_grabber(&self, id: LinkId) -> bool {
+    pub(super) fn in_grabber(&self, id: LinkId) -> bool {
         self.model
             .link(id)
             .and_then(|l| self.model.package(l.package_id))
@@ -203,7 +214,7 @@ impl Actor {
     }
 
     /// The URL of `id` if it is a Grabber link found to be a web page.
-    fn grabber_page(&self, id: LinkId) -> Option<Url> {
+    pub(super) fn grabber_page(&self, id: LinkId) -> Option<Url> {
         let link = self.model.link(id).filter(|l| l.availability == Availability::WebPage)?;
         if !self.in_grabber(id) {
             return None;

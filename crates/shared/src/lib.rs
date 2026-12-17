@@ -58,6 +58,11 @@ mod tests {
                 archive_password: Some("pw".into()),
                 auto_start: true,
             }),
+            scan_progress: Some(ScanProgress {
+                pages_read: 2,
+                pages_waiting: 5,
+                files_found: 9,
+            }),
         }
     }
 
@@ -170,6 +175,10 @@ mod tests {
             }),
             EngineEvent::Notice(Notice::AllFinished),
             EngineEvent::Notice(Notice::Warning { text: "w".into() }),
+            EngineEvent::Notice(Notice::ScanFinished {
+                text: "s".into(),
+                complete: false,
+            }),
             EngineEvent::SecretStoreChanged { available: false },
         ];
         for event in events {
@@ -177,6 +186,22 @@ mod tests {
             let back: EngineEvent = serde_json::from_str(&json).unwrap();
             assert_eq!(back, event, "round trip through {json}");
         }
+    }
+
+    /// A link as sent before deep scans existed (no `scan_progress`) still loads.
+    #[test]
+    fn a_link_without_scan_progress_loads() {
+        let mut json = serde_json::to_value(sample_link()).unwrap();
+        json.as_object_mut().unwrap().remove("scan_progress");
+        let link: LinkInfo = serde_json::from_value(json).unwrap();
+        assert_eq!(link.scan_progress, None);
+        assert_eq!(
+            LinkInfo {
+                scan_progress: None,
+                ..sample_link()
+            },
+            link
+        );
     }
 
     /// The page and the shell read `settings_changed` as the settings object itself under

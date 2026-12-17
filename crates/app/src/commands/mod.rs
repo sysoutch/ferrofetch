@@ -29,6 +29,8 @@ command_table! {
     lists::add_links,
     lists::confirm,
     lists::scan_page,
+    lists::scan_deeper,
+    lists::cancel_scan,
     lists::download_anyway,
     lists::recheck,
     lists::remove,

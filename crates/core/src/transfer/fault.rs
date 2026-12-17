@@ -1,6 +1,6 @@
 //! Test seams: make writes to one target's `.part` fail after a byte budget, slow a
-//! move down, hold a tool run that has finished before it reports, or hold a page's
-//! crawl before the tool is asked.
+//! move down, hold a tool run that has finished before it reports, hold a page's crawl
+//! before the tool is asked, or give a deep scan a smaller page budget.
 //!
 //! Why a registry keyed by target path rather than a field on `DownloadRequest`: the
 //! request is a public type every caller builds, and a production field only tests would
@@ -167,4 +167,31 @@ pub(crate) async fn crawl_gate(page: &url::Url) {
         // Closed when the gate is dropped: then the crawl goes on as well.
         let _ = gate.acquire().await;
     }
+}
+
+/// given page of a deep scan -> most pages that scan reads
+static PAGE_BUDGETS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+/// Removes an injected page budget when dropped.
+pub struct PageBudgetGuard(String);
+
+/// A deep scan started from `start` reads at most `pages` pages instead of the real
+/// budget, so a test can hit the limit without serving hundreds of pages.
+pub fn deep_scan_page_budget(start: &url::Url, pages: usize) -> PageBudgetGuard {
+    let start = start.as_str().to_string();
+    PAGE_BUDGETS.lock().unwrap().get_or_insert_with(HashMap::new).insert(start.clone(), pages);
+    PageBudgetGuard(start)
+}
+
+impl Drop for PageBudgetGuard {
+    fn drop(&mut self) {
+        if let Some(map) = PAGE_BUDGETS.lock().unwrap().as_mut() {
+            map.remove(&self.0);
+        }
+    }
+}
+
+/// The page budget injected for a deep scan of `start`, if any.
+pub(crate) fn page_budget(start: &url::Url) -> Option<usize> {
+    PAGE_BUDGETS.lock().unwrap().as_ref().and_then(|m| m.get(start.as_str()).copied())
 }

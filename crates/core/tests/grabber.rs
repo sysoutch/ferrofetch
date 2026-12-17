@@ -51,6 +51,7 @@ fn info(name: &str, host: &str, size: Option<u64>) -> LinkInfo {
         finished_at: None,
         comment: String::new(),
         pending_intake: None,
+        scan_progress: None,
     }
 }
 

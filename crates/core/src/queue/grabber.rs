@@ -9,6 +9,7 @@ use ferrofetch_shared::{
     AddLinksRequest, Availability, EngineEvent, ExtractState, LinkId, LinkInfo, LinkState, ListKind,
     Notice, PackageId, PackageInfo, Priority, Settings,
 };
+use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::actor::{unix_now, Actor};
@@ -50,6 +51,18 @@ struct OpenIntake {
 struct Pending {
     gen: u64,
     intake: Option<u64>,
+    /// Stops a deep scan's walk (`None` for any other work): cancelled whenever the
+    /// work ends or is replaced, so no walk outlives the scan it belongs to.
+    stop: Option<CancellationToken>,
+}
+
+impl Pending {
+    fn ended(self) -> Option<u64> {
+        if let Some(stop) = self.stop {
+            stop.cancel();
+        }
+        self.intake
+    }
 }
 
 /// The grabber's part of the engine task's state.
@@ -101,7 +114,7 @@ impl GrabberState {
     /// while another runs replaces it (the old report is then ignored) and keeps its paste.
     pub fn begin(&mut self, link: LinkId, intake: Option<u64>) -> u64 {
         self.next_gen += 1;
-        let carried = self.pending.remove(&link).and_then(|p| p.intake);
+        let carried = self.pending.remove(&link).and_then(Pending::ended);
         let intake = match (intake, carried) {
             (Some(new), _) => {
                 if let Some(open) = self.intakes.get_mut(&new) {
@@ -116,8 +129,31 @@ impl GrabberState {
             }
             (None, carried) => carried,
         };
-        self.pending.insert(link, Pending { gen: self.next_gen, intake });
+        self.pending.insert(link, Pending { gen: self.next_gen, intake, stop: None });
         self.next_gen
+    }
+
+    /// A new deep scan of `link` (see `begin`); the token stops its walk.
+    pub fn begin_walk(&mut self, link: LinkId) -> (u64, CancellationToken) {
+        let gen = self.begin(link, None);
+        let stop = CancellationToken::new();
+        if let Some(p) = self.pending.get_mut(&link) {
+            p.stop = Some(stop.clone());
+        }
+        (gen, stop)
+    }
+
+    /// Whether generation `gen` is what runs for `link` now; unlike `take_report`, the
+    /// work goes on.
+    pub fn is_current(&self, link: LinkId, gen: u64) -> bool {
+        self.pending.get(&link).is_some_and(|p| p.gen == gen)
+    }
+
+    /// Asks the deep scan of `link`, if one runs, to stop; it still reports what it found.
+    pub fn stop_walk(&self, link: LinkId) {
+        if let Some(stop) = self.pending.get(&link).and_then(|p| p.stop.as_ref()) {
+            stop.cancel();
+        }
     }
 
     /// The report of generation `gen` for `link` is the current one: it ends the check.
@@ -126,13 +162,13 @@ impl GrabberState {
         if self.pending.get(&link)?.gen != gen {
             return None;
         }
-        self.pending.remove(&link).map(|p| p.intake)
+        self.pending.remove(&link).map(Pending::ended)
     }
 
     /// Ends whatever runs for `link` without waiting for its report.
     pub fn cancel(&mut self, link: LinkId) {
         self.placed.remove(&link);
-        if let Some(Some(intake)) = self.pending.remove(&link).map(|p| p.intake) {
+        if let Some(Some(intake)) = self.pending.remove(&link).map(Pending::ended) {
             self.finish_one(intake);
         }
     }
@@ -639,5 +675,6 @@ fn grabber_link(id: LinkId, url: &Url, now: i64, supported: bool) -> LinkInfo {
         finished_at: None,
         comment: String::new(),
         pending_intake: None,
+        scan_progress: None,
     }
 }

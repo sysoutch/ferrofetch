@@ -62,6 +62,7 @@ pub fn link(
         finished_at: None,
         comment: String::new(),
         pending_intake: None,
+        scan_progress: None,
     }
 }
 

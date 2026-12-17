@@ -131,6 +131,15 @@ impl NoticeStore {
             Notice::Warning { text } => {
                 self.push(ToastKind::Warning, Key::NoticeWarning, vec![text], true)
             }
+            // A scan a limit, a stop or unreadable pages cut short stays until read.
+            Notice::ScanFinished { text, complete } => {
+                let kind = if complete {
+                    ToastKind::Success
+                } else {
+                    ToastKind::Warning
+                };
+                self.push(kind, Key::NoticeScanFinished, vec![text], !complete)
+            }
         }
     }
 }
