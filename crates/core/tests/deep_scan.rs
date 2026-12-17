@@ -556,3 +556,92 @@ async fn a_page_on_a_video_site_is_skipped_without_running_the_tool() {
     assert_eq!(other.requests("/watch"), 0);
     assert!(!log.exists(), "the tool was never run");
 }
+
+
+#[tokio::test]
+async fn a_start_page_that_redirects_to_its_folder_spelling_is_read() {
+    let h = grabber_harness().await;
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    // As web servers answer a folder asked for without its slash.
+    site.page("/dir/", &[site.file("/a.zip")]);
+    h.server.add_redirect("/dir", &site.url("/dir/"));
+    let id = page_link(&h, &site.url("/dir")).await;
+    let (text, complete, snap) = deep_scan(&h, id, 1, false).await;
+    assert_eq!(complete, Some(true), "{text}");
+    assert!(text.contains("1 page read, 1 file link found"), "{text}");
+    assert_eq!(grabbed(&snap), ["a.zip"]);
+    assert_eq!(h.server.hits("/dir/"), 1);
+}
+
+#[tokio::test]
+async fn a_linked_page_that_redirects_to_its_folder_spelling_is_read_once() {
+    let h = grabber_harness().await;
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    site.page("/sub/", &[site.file("/b.zip")]);
+    h.server.add_redirect("/sub", &site.url("/sub/"));
+    // Linked in both spellings: one page.
+    let start = site.page("/index.html", &[site.url("/sub"), site.url("/sub/")]);
+    let id = page_link(&h, &start).await;
+    let (text, complete, snap) = deep_scan(&h, id, 1, false).await;
+    assert_eq!(complete, Some(true), "{text}");
+    assert!(text.contains("2 pages read, 1 file link found"), "{text}");
+    assert_eq!(grabbed(&snap), ["b.zip"]);
+    assert_eq!((h.server.hits("/sub"), h.server.hits("/sub/")), (1, 1));
+}
+
+#[tokio::test]
+async fn where_the_start_page_lands_becomes_the_site() {
+    let h = grabber_harness().await;
+    let other = TestServer::start().await;
+    let there = Site { server: &other, host: "localhost" };
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    let back = site.page("/back.html", &[site.file("/back.zip")]);
+    let next = there.page("/next.html", &[there.file("/n.zip")]);
+    let land = there.page("/land.html", &[there.file("/l.zip"), next, back]);
+    h.server.add_redirect("/start", &land);
+    let id = page_link(&h, &site.url("/start")).await;
+    let (text, complete, snap) = deep_scan(&h, id, 1, false).await;
+    assert_eq!(complete, Some(true), "{text}");
+    assert_eq!((other.hits("/land.html"), other.hits("/next.html")), (1, 1), "{text}");
+    assert_eq!(h.server.hits("/back.html"), 0, "the first host is another site now");
+    assert!(text.contains("1 page skipped"), "{text}");
+    assert_eq!(grabbed(&snap), ["l.zip", "n.zip"]);
+}
+
+/// A page on the test server that answers only to alice.
+fn guarded_page(site: &Site, path: &str, hrefs: &[String]) -> String {
+    let b = Behaviour {
+        content_type: "text/html; charset=utf-8".into(),
+        basic_auth: Some(("alice".into(), "s3cret!".into())),
+        ..Behaviour::default()
+    };
+    site.server.add_file(path, anchors(hrefs).into_bytes(), b);
+    site.url(path)
+}
+
+fn with_login(url: &str) -> String {
+    url.replace("http://", "http://alice:s3cret%21@")
+}
+
+#[tokio::test]
+async fn a_login_typed_in_the_start_link_follows_it_on_the_same_host_only() {
+    let h = grabber_harness().await;
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    let secret = guarded_page(&site, "/secret.html", &[site.file("/a.zip")]);
+    h.server.add_redirect("/go", &secret);
+    let id = page_link(&h, &with_login(&site.url("/go"))).await;
+    let (text, complete, snap) = deep_scan(&h, id, 1, false).await;
+    assert_eq!(complete, Some(true), "{text}");
+    assert_eq!(grabbed(&snap), ["a.zip"]);
+
+    // Another host never sees it.
+    let other = TestServer::start().await;
+    let there = Site { server: &other, host: "localhost" };
+    let open = there.page("/open.html", &[there.file("/o.zip")]);
+    h.server.add_redirect("/away", &open);
+    let id = page_link(&h, &with_login(&site.url("/away"))).await;
+    let (text, complete, _) = deep_scan(&h, id, 1, false).await;
+    assert_eq!(complete, Some(true), "{text}");
+    assert_eq!(other.hits("/open.html"), 1);
+    assert_eq!(other.authorized_requests("/open.html"), 0);
+}

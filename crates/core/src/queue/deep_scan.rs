@@ -73,7 +73,7 @@ impl Actor {
         let notice = match result {
             Ok(summary) if summary.files_found == 0 => Notice::Warning { text: describe(&page, &summary) },
             Ok(summary) => {
-                let stopped = matches!(summary.stop, Some(WalkStop::Cancelled | WalkStop::NoRoute(_)));
+                let stopped = matches!(summary.stop, Some(WalkStop::Cancelled | WalkStop::NoRoute));
                 if !stopped && self.in_grabber(id) {
                     let mut grouper = Grouper::new(&self.model, ListKind::Grabber);
                     self.drop_grabber_link(id, &mut grouper);
@@ -132,12 +132,15 @@ fn describe(page: &str, s: &WalkSummary) -> String {
             text.push_str(&format!(" It stopped at the limit of {files} file links per scan."))
         }
         Some(WalkStop::Cancelled) => text.push_str(" It was stopped before the end."),
-        Some(WalkStop::NoRoute(reason)) => text.push_str(&format!(" It stopped: {reason}")),
+        Some(WalkStop::NoRoute) => text.push_str(
+            " It stopped there: none of the proxies that are switched on could be used, so no further page was \
+             sent.",
+        ),
         None => {}
     }
     if s.pages_cut > 0 {
         text.push_str(&format!(
-            " {} had more than {DEEP_SCAN_MAX_PAGE_LINKS} links of a kind; the rest of them was not read.",
+            " {} had more than {DEEP_SCAN_MAX_PAGE_LINKS} links of a kind; the rest of them were not read.",
             counted(s.pages_cut, "page", "pages")
         ));
     }
@@ -178,13 +181,15 @@ mod tests {
         let text = describe("http://h/", &cut);
         assert!(text.contains("200 pages read, 1 file link found"), "{text}");
         assert!(text.contains("limit of 200 pages"), "{text}");
-        assert!(text.contains("1 page had more than 2000 links"), "{text}");
+        assert!(text.contains("1 page had more than 2000 links of a kind; the rest of them were not read."), "{text}");
         assert!(text.contains("2 pages could not be read."), "{text}");
         assert!(text.contains("3 pages skipped"), "{text}");
         assert!(!complete(&cut));
         let files = WalkSummary { stop: Some(WalkStop::FileBudget(5_000)), ..done.clone() };
         assert!(describe("http://h/", &files).contains("limit of 5000 file links per scan"));
         assert!(!complete(&files));
+        let proxy = WalkSummary { stop: Some(WalkStop::NoRoute), ..done.clone() };
+        assert!(describe("http://h/", &proxy).ends_with("so no further page was sent."));
         let stopped = WalkSummary { stop: Some(WalkStop::Cancelled), ..done.clone() };
         assert!(describe("http://h/", &stopped).contains("stopped before the end"));
         let none = WalkSummary { pages_read: 2, skipped_pages: 1, ..WalkSummary::default() };

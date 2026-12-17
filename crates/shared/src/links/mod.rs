@@ -15,7 +15,7 @@ pub use dedupe::normalize_for_dedupe;
 pub use extract::find_urls;
 pub use local_address::is_local_host;
 pub use walk::{
-    page_key, same_host, walk_redirect, walk_step, RedirectStep, WalkRules, WalkSeen, WalkStep,
+    page_key, same_host, walk_redirect, walk_start_redirect, walk_step, RedirectStep, WalkRules, WalkSeen, WalkStep,
     DEEP_SCAN_DEFAULT_DEPTH, DEEP_SCAN_MAX_DEPTH, DEEP_SCAN_MAX_FILES, DEEP_SCAN_MAX_PAGES,
     DEEP_SCAN_MAX_PAGE_LINKS, DEEP_SCAN_MAX_REDIRECTS,
 };

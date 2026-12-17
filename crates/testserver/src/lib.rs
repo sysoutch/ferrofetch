@@ -64,6 +64,7 @@ impl TestServer {
             content: Content::File { bytes: Arc::new(bytes), behaviour: b },
             hits: 0,
             requests: 0,
+            authorized: 0,
             in_flight: 0,
             max_parallel: 0,
             served: 0,
@@ -79,6 +80,7 @@ impl TestServer {
             content: Content::Page(html.to_string()),
             hits: 0,
             requests: 0,
+            authorized: 0,
             in_flight: 0,
             max_parallel: 0,
             served: 0,
@@ -95,6 +97,7 @@ impl TestServer {
             content: Content::Redirect(location.to_string()),
             hits: 0,
             requests: 0,
+            authorized: 0,
             in_flight: 0,
             max_parallel: 0,
             served: 0,
@@ -140,6 +143,12 @@ impl TestServer {
     pub fn requests(&self, path: &str) -> u32 {
         let inner = self.shared.lock().unwrap();
         inner.entries.get(&normalise(path)).map_or(0, |e| e.requests)
+    }
+
+    /// Requests of any method for the path that carried an `Authorization` header.
+    pub fn authorized_requests(&self, path: &str) -> u32 {
+        let inner = self.shared.lock().unwrap();
+        inner.entries.get(&normalise(path)).map_or(0, |e| e.authorized)
     }
 
     /// Body bytes sent for GETs of the path, counted as each piece leaves for the client.

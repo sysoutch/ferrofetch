@@ -37,6 +37,9 @@ pub async fn handle(State(shared): State<Shared>, req: Request) -> Response<Body
             return plain(StatusCode::NOT_FOUND);
         };
         entry.requests += 1;
+        if req.headers().contains_key(header::AUTHORIZATION) {
+            entry.authorized += 1;
+        }
         if !is_head {
             entry.hits += 1;
         }

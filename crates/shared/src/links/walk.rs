@@ -195,29 +195,67 @@ pub fn walk_step(rules: &WalkRules, seen: &mut WalkSeen, level: u8, files: &[Url
 pub enum RedirectStep {
     /// Read `target` in its place.
     Follow,
-    /// `target` is a page this scan has taken on already: nothing more to do.
+    /// `target` is another page this scan has taken on already: nothing more to do.
     Known,
     /// The rules forbid `target` (another site, a local address): skipped, and counted.
     Skip,
-    /// Too many redirects, or not a web address: the page cannot be read.
+    /// More than `DEEP_SCAN_MAX_REDIRECTS` redirects for one page: it cannot be read.
     TooFar,
+    /// `target` is not an `http(s)` address: the page cannot be read.
+    NotWeb,
 }
 
-/// Judges a page's redirect to `target`, the `hops`-th for that page, as a link would be
+/// Judges the `hops`-th redirect of the page `from` to `target`, as a link would be
 /// judged: the same-site and local-address rules apply to where a page really is. A
-/// redirect does not use the page budget (the page it replaces did).
-pub fn walk_redirect(rules: &WalkRules, seen: &mut WalkSeen, target: &Url, hops: u8) -> RedirectStep {
+/// redirect to another spelling of `from` itself (a slash added or dropped, a fragment)
+/// is followed: it is how servers answer for folders. A redirect does not use the page
+/// budget (the page it replaces did).
+pub fn walk_redirect(rules: &WalkRules, seen: &mut WalkSeen, from: &Url, target: &Url, hops: u8) -> RedirectStep {
     if hops > DEEP_SCAN_MAX_REDIRECTS {
         return RedirectStep::TooFar;
     }
     match rules.judge(target) {
-        Judged::Ignore => RedirectStep::TooFar,
+        Judged::Ignore => RedirectStep::NotWeb,
         Judged::Skip => {
             seen.skip(target);
             RedirectStep::Skip
         }
-        Judged::Visit if seen.pages.insert(page_key(target)) => RedirectStep::Follow,
-        Judged::Visit => RedirectStep::Known,
+        Judged::Visit => taken_on(seen, from, target),
+    }
+}
+
+/// `walk_redirect` for the given page itself: where it lands becomes the site of the
+/// scan (a bare domain answering with its `www` host, say), unless the local-address
+/// rule forbids it. Back to a page already taken on is a loop (`Known`).
+pub fn walk_start_redirect(
+    rules: &mut WalkRules,
+    seen: &mut WalkSeen,
+    from: &Url,
+    target: &Url,
+    hops: u8,
+) -> RedirectStep {
+    if hops > DEEP_SCAN_MAX_REDIRECTS {
+        return RedirectStep::TooFar;
+    }
+    let Some(host) = target.host_str().filter(|_| matches!(target.scheme(), "http" | "https")) else {
+        return RedirectStep::NotWeb;
+    };
+    if !rules.local_allowed && is_local_host(host) {
+        seen.skip(target);
+        return RedirectStep::Skip;
+    }
+    rules.host = host.to_string();
+    taken_on(seen, from, target)
+}
+
+/// `Follow` for another spelling of `from` or a page not taken on yet (now taken on),
+/// `Known` for another page already taken on.
+fn taken_on(seen: &mut WalkSeen, from: &Url, target: &Url) -> RedirectStep {
+    let key = page_key(target);
+    if key == page_key(from) || seen.pages.insert(key) {
+        RedirectStep::Follow
+    } else {
+        RedirectStep::Known
     }
 }
 
@@ -447,7 +485,7 @@ mod tests {
             assert!(step.pages.is_empty(), "{:?}", step.pages);
             assert_eq!(step.skipped, local.len(), "each counted as skipped");
             for target in &local {
-                assert_eq!(walk_redirect(&r, &mut seen, target, 1), RedirectStep::Skip, "{target}");
+                assert_eq!(walk_redirect(&r, &mut seen, &u("http://site.test/from"), target, 1), RedirectStep::Skip, "{target}");
             }
         }
         // File links are only collected, never fetched by the walk: they stay.
@@ -482,21 +520,81 @@ mod tests {
     fn redirects_are_judged_like_links() {
         let mut seen = WalkSeen::starting_at(&u(START));
         let r = rules(1, false);
-        assert_eq!(walk_redirect(&r, &mut seen, &u("http://site.test/moved"), 1), RedirectStep::Follow);
+        let from = u("http://site.test/from");
+        assert_eq!(walk_redirect(&r, &mut seen, &from, &u("http://site.test/moved"), 1), RedirectStep::Follow);
         // The same target again (or the given page) is not read twice.
-        assert_eq!(walk_redirect(&r, &mut seen, &u("http://site.test/moved/"), 1), RedirectStep::Known);
-        assert_eq!(walk_redirect(&r, &mut seen, &u(START), 1), RedirectStep::Known);
+        assert_eq!(walk_redirect(&r, &mut seen, &from, &u("http://site.test/moved/"), 1), RedirectStep::Known);
+        assert_eq!(walk_redirect(&r, &mut seen, &from, &u(START), 1), RedirectStep::Known);
         // Another site with the switch off: skipped, and counted once.
-        assert_eq!(walk_redirect(&r, &mut seen, &u("http://other.test/x"), 1), RedirectStep::Skip);
+        assert_eq!(walk_redirect(&r, &mut seen, &from, &u("http://other.test/x"), 1), RedirectStep::Skip);
         assert_eq!(seen.skipped(), 1);
-        assert_eq!(walk_redirect(&rules(1, true), &mut seen, &u("http://other.test/x"), 1), RedirectStep::Follow);
-        assert_eq!(walk_redirect(&r, &mut seen, &u("ftp://site.test/f"), 1), RedirectStep::TooFar);
+        assert_eq!(walk_redirect(&rules(1, true), &mut seen, &from, &u("http://other.test/x"), 1), RedirectStep::Follow);
+        assert_eq!(walk_redirect(&r, &mut seen, &from, &u("ftp://site.test/f"), 1), RedirectStep::NotWeb);
         assert_eq!(
-            walk_redirect(&r, &mut seen, &u("http://site.test/far"), DEEP_SCAN_MAX_REDIRECTS + 1),
+            walk_redirect(&r, &mut seen, &from, &u("http://site.test/far"), DEEP_SCAN_MAX_REDIRECTS + 1),
             RedirectStep::TooFar
         );
         // A redirect does not use the page budget: the page it replaces did.
         assert_eq!(seen.pages(), 1);
+    }
+
+    #[test]
+    fn a_redirect_to_another_spelling_of_the_same_page_is_followed() {
+        let r = rules(1, false);
+        let mut seen = WalkSeen::starting_at(&u(START));
+        let step = walk_step(&r, &mut seen, 0, &[], &urls(&["http://site.test/dir", "http://site.test/other"]));
+        assert_eq!(step.pages.len(), 2);
+        for (from, to) in [
+            ("http://site.test/dir", "http://site.test/dir/"),
+            ("http://site.test/dir/", "http://site.test/dir"),
+            ("http://site.test/dir", "http://site.test/dir#top"),
+        ] {
+            assert_eq!(walk_redirect(&r, &mut seen, &u(from), &u(to), 1), RedirectStep::Follow, "{from} -> {to}");
+        }
+        // Another page already taken on is still known; the hop cap still bounds a loop.
+        assert_eq!(walk_redirect(&r, &mut seen, &u("http://site.test/dir"), &u("http://site.test/other"), 1), RedirectStep::Known);
+        let far = DEEP_SCAN_MAX_REDIRECTS + 1;
+        assert_eq!(walk_redirect(&r, &mut seen, &u("http://site.test/dir"), &u("http://site.test/dir/"), far), RedirectStep::TooFar);
+    }
+
+    #[test]
+    fn the_given_page_redirecting_makes_its_landing_host_the_site() {
+        let mut r = rules(1, false);
+        let mut seen = WalkSeen::starting_at(&u(START));
+        let landing = u("http://www.site.test/");
+        assert_eq!(walk_start_redirect(&mut r, &mut seen, &u(START), &landing, 1), RedirectStep::Follow);
+        let step = walk_step(&r, &mut seen, 0, &[], &urls(&["http://www.site.test/x", "http://site.test/y"]));
+        assert_eq!(strs(&step.pages), ["http://www.site.test/x"], "only the landing host is the site now");
+        assert_eq!(step.skipped, 1);
+        // The given page redirecting to itself under another spelling is read.
+        let mut r = rules(1, false);
+        let mut seen = WalkSeen::starting_at(&u("http://site.test/dir"));
+        assert_eq!(
+            walk_start_redirect(&mut r, &mut seen, &u("http://site.test/dir"), &u("http://site.test/dir/"), 1),
+            RedirectStep::Follow
+        );
+        // Back to a page already taken on: a loop.
+        assert_eq!(
+            walk_start_redirect(&mut r, &mut seen, &u("http://site.test/a"), &u("http://site.test/dir"), 2),
+            RedirectStep::Known
+        );
+    }
+
+    #[test]
+    fn the_given_page_may_not_land_on_a_local_address_from_a_public_one() {
+        let mut r = rules(1, true);
+        let mut seen = WalkSeen::starting_at(&u(START));
+        assert_eq!(walk_start_redirect(&mut r, &mut seen, &u(START), &u("http://127.0.0.1/"), 1), RedirectStep::Skip);
+        assert_eq!(walk_start_redirect(&mut r, &mut seen, &u(START), &u("mailto:x@site.test"), 1), RedirectStep::NotWeb);
+        let far = DEEP_SCAN_MAX_REDIRECTS + 1;
+        assert_eq!(walk_start_redirect(&mut r, &mut seen, &u(START), &u("http://www.site.test/"), far), RedirectStep::TooFar);
+        // A local start may land on another local address, and that becomes the site.
+        let start = u("http://127.0.0.1:1/");
+        let mut r = WalkRules::new(&start, 1, false, 10, 10);
+        let mut seen = WalkSeen::starting_at(&start);
+        assert_eq!(walk_start_redirect(&mut r, &mut seen, &start, &u("http://localhost:2/land"), 1), RedirectStep::Follow);
+        let step = walk_step(&r, &mut seen, 0, &[], &urls(&["http://localhost:2/next", "http://127.0.0.1:1/back"]));
+        assert_eq!(strs(&step.pages), ["http://localhost:2/next"]);
     }
 
 }

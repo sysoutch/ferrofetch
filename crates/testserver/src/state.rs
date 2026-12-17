@@ -17,6 +17,8 @@ pub struct Entry {
     pub hits: u32,
     /// Every request for the path, whatever its method (a check's HEAD included).
     pub requests: u32,
+    /// Requests for the path that carried an `Authorization` header.
+    pub authorized: u32,
     pub in_flight: u32,
     pub max_parallel: u32,
     /// Body bytes handed to the connection for GETs, so tests can tell a resume from a restart.

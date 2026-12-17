@@ -11,10 +11,13 @@
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 
-use ferrofetch_shared::links::{walk_redirect, walk_step, RedirectStep, WalkRules, WalkSeen};
+use ferrofetch_shared::links::{
+    same_host, walk_redirect, walk_start_redirect, walk_step, RedirectStep, WalkRules, WalkSeen,
+};
 use ferrofetch_shared::{LinkId, ScanProgress};
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::FutureExt;
+use percent_encoding::percent_decode_str;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -26,8 +29,10 @@ use crate::plugins::{PageRead, PluginContext};
 /// Why the given page itself gives the scan nothing to read.
 const START_NOT_HTML: &str = "it is not a web page";
 const START_NOT_READ: &str = "it is not a page a deep scan reads (a video site's page, say)";
-const START_MOVED_AWAY: &str = "it redirects to another site or to a local address";
+const START_MOVED_LOCAL: &str = "it redirects to an address on this computer or the local network";
+const START_LOOPS: &str = "it redirects in a loop";
 const TOO_MANY_REDIRECTS: &str = "it redirects too often";
+const NOT_WEB_REDIRECT: &str = "it redirects to an address that is not http or https";
 
 /// One deep scan to run.
 pub(super) struct Walk {
@@ -43,9 +48,9 @@ pub(super) struct Walk {
 pub(crate) enum WalkStop {
     /// The user stopped it.
     Cancelled,
-    /// No page could go out the way the connection settings ask (a proxy switched on
-    /// that cannot be used); the reason.
-    NoRoute(String),
+    /// The next page could not go out the way the connection settings ask (a proxy
+    /// switched on that cannot be used).
+    NoRoute,
     /// The file budget (this many file links) was used up.
     FileBudget(usize),
 }
@@ -70,7 +75,8 @@ pub(crate) struct WalkSummary {
 
 /// Why one page was not read.
 enum ReadError {
-    /// No way out (the proxy rule): ends the scan.
+    /// No way out (the proxy rule): ends the scan. The reason, for a scan that read
+    /// nothing yet.
     Route(String),
     /// The page itself could not be read.
     Page(String),
@@ -92,9 +98,9 @@ impl Actor {
 }
 
 async fn run_walk(tools: Tools, walk: Walk) {
-    let Walk { link, gen, start, rules, stop } = walk;
+    let Walk { link, gen, start, mut rules, stop } = walk;
     let fail = |reason: String| Internal::DeepScanned { link, gen, result: Err(reason) };
-    let logins = HostLogins::default();
+    let logins = HostLogins::typed_in(&start);
     let mut seen = WalkSeen::starting_at(&start);
     let mut summary = WalkSummary::default();
     let mut not_read = 0u32;
@@ -132,15 +138,25 @@ async fn run_walk(tools: Tools, walk: Walk) {
                 }
                 files = step.files;
             }
-            Ok(PageRead::Redirect(target)) => match walk_redirect(&rules, &mut seen, &target, hops + 1) {
-                RedirectStep::Follow => reading.push(read(&tools, &logins, target, level, hops + 1)),
-                RedirectStep::Known => {}
-                // The given page itself is the scan: if it may not be read, nothing can.
-                RedirectStep::Skip if level == 0 => return send(&tools.report, fail(START_MOVED_AWAY.into())),
-                RedirectStep::Skip => {}
-                RedirectStep::TooFar if level == 0 => return send(&tools.report, fail(TOO_MANY_REDIRECTS.into())),
-                RedirectStep::TooFar => summary.failed_pages += 1,
-            },
+            Ok(PageRead::Redirect(target)) => {
+                // Where the given page lands is the site; deeper pages keep the rule.
+                let step = match level {
+                    0 => walk_start_redirect(&mut rules, &mut seen, &page, &target, hops + 1),
+                    _ => walk_redirect(&rules, &mut seen, &page, &target, hops + 1),
+                };
+                // The given page itself is the scan: if it cannot be read, nothing can.
+                let failed = |reason: &str| fail(reason.into());
+                match step {
+                    RedirectStep::Follow => reading.push(read(&tools, &logins, target, level, hops + 1)),
+                    RedirectStep::Known if level == 0 => return send(&tools.report, failed(START_LOOPS)),
+                    RedirectStep::Known => {}
+                    RedirectStep::Skip if level == 0 => return send(&tools.report, failed(START_MOVED_LOCAL)),
+                    RedirectStep::Skip => {}
+                    RedirectStep::TooFar if level == 0 => return send(&tools.report, failed(TOO_MANY_REDIRECTS)),
+                    RedirectStep::NotWeb if level == 0 => return send(&tools.report, failed(NOT_WEB_REDIRECT)),
+                    RedirectStep::TooFar | RedirectStep::NotWeb => summary.failed_pages += 1,
+                }
+            }
             // A file, not a page: not followed, and not news.
             Ok(PageRead::NotHtml) if level == 0 => return send(&tools.report, fail(START_NOT_HTML.into())),
             Ok(PageRead::NotHtml) => {}
@@ -148,7 +164,7 @@ async fn run_walk(tools: Tools, walk: Walk) {
             Ok(PageRead::NotRead) => not_read += 1,
             // Nothing read yet: the scan fails as a page scan would.
             Err(ReadError::Route(reason)) if summary.pages_read == 0 => return send(&tools.report, fail(reason)),
-            Err(ReadError::Route(reason)) => summary.stop = Some(WalkStop::NoRoute(reason)),
+            Err(ReadError::Route(_)) => summary.stop = Some(WalkStop::NoRoute),
             Err(ReadError::Page(reason)) if level == 0 => return send(&tools.report, fail(reason)),
             Err(ReadError::Page(_)) => summary.failed_pages += 1,
         }
@@ -186,15 +202,35 @@ async fn read(tools: &Tools, logins: &HostLogins, page: Url, level: u8, hops: u8
     Read { page, level, hops, result }
 }
 
-/// Stored logins, looked up once per host per scan: the credential store may block.
-#[derive(Default)]
+/// The logins a scan's pages are read with: one typed in the start link, for pages on
+/// its host only (wherever a redirect leads, it never goes to another host), else the
+/// stored login of the page's host, looked up once per host per scan: the credential
+/// store may block.
 struct HostLogins {
+    typed: Option<TypedLogin>,
     known: tokio::sync::Mutex<HashMap<String, Option<(String, String)>>>,
 }
 
+struct TypedLogin {
+    host: String,
+    login: (String, String),
+}
+
 impl HostLogins {
+    fn typed_in(start: &Url) -> HostLogins {
+        let decode = |text: &str| percent_decode_str(text).decode_utf8_lossy().into_owned();
+        let typed = (!start.username().is_empty()).then(|| TypedLogin {
+            host: start.host_str().unwrap_or_default().to_string(),
+            login: (decode(start.username()), decode(start.password().unwrap_or_default())),
+        });
+        HostLogins { typed, known: tokio::sync::Mutex::default() }
+    }
+
     async fn get(&self, tools: &Tools, page: &Url) -> Option<(String, String)> {
         let host = page.host_str().unwrap_or_default().to_string();
+        if let Some(typed) = self.typed.as_ref().filter(|t| same_host(&t.host, &host)) {
+            return Some(typed.login.clone());
+        }
         // Held while looking up, so two pages of a new host ask the store once.
         let mut known = self.known.lock().await;
         if let Some(login) = known.get(&host) {
