@@ -11,7 +11,6 @@ use ferrofetch_shared::links::media_part;
 use url::Url;
 
 use super::actor::{Actor, Intent};
-use super::grabber::checker_for;
 use super::secrets_watch::PROBE_KEY;
 use crate::error::EngineError;
 use crate::plugins::tool_media::tool_run_outdated;
@@ -43,8 +42,11 @@ impl Actor {
         let stale = stale_proxy_passwords(&self.settings.connection.proxies, &new.connection.proxies);
         let check_limits = (new.grabber.check_parallel, new.grabber.check_per_host);
         if check_limits != (self.settings.grabber.check_parallel, self.settings.grabber.check_per_host) {
-            // Checks already running finish under the old limits; new ones use these.
-            self.grabber.checker = Arc::new(checker_for(&new));
+            // Resized in place: every check and deep scan page fetch, running or
+            // waiting, shares this one checker's places, so the new limits hold for all
+            // of them once the work already running when they changed has ended.
+            let (parallel, per_host) = check_limits;
+            self.grabber.checker.set_limits(parallel as usize, per_host as usize);
         }
         let old = std::mem::replace(&mut self.settings, Arc::new(new));
         // Plugins see the change before anything below schedules or checks a link.
