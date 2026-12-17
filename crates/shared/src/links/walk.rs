@@ -1,12 +1,13 @@
 //! The deep scan's walk: which links found on a page are files to collect and which are
-//! pages to read next. Pure, so the rules (depth, same site, each page once, the page
-//! budget) are tested without a network; the engine runs the fetching around it.
+//! pages to read next, and whether a page's redirect is followed. Pure, so the rules
+//! (depth, same site, no local addresses from a public page, each page once, the page
+//! and file budgets) are tested without a network; the engine runs the fetching around it.
 
 use std::collections::HashSet;
 
 use url::Url;
 
-use super::normalize_for_dedupe;
+use super::{is_local_host, normalize_for_dedupe};
 
 /// Most levels of pages below the given page a deep scan follows.
 pub const DEEP_SCAN_MAX_DEPTH: u8 = 3;
@@ -14,11 +15,19 @@ pub const DEEP_SCAN_MAX_DEPTH: u8 = 3;
 pub const DEEP_SCAN_DEFAULT_DEPTH: u8 = 1;
 /// Most pages one deep scan reads, the given page included.
 pub const DEEP_SCAN_MAX_PAGES: usize = 200;
+/// Most file links one deep scan collects; each is checked over the network afterwards.
+pub const DEEP_SCAN_MAX_FILES: usize = 5_000;
+/// Most file links, and most other links, a deep scan takes from one page, in page
+/// order; the rest of that page is ignored. A page of a few megabytes can hold a hundred
+/// thousand links.
+pub const DEEP_SCAN_MAX_PAGE_LINKS: usize = 2_000;
+/// Most redirects followed for one page.
+pub const DEEP_SCAN_MAX_REDIRECTS: u8 = 5;
 
 /// What one deep scan may follow.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WalkRules {
-    /// The given page's host, lower case: "the same site".
+    /// The given page's host: "the same site".
     host: String,
     /// Levels of pages below the given page that are read (the given page is level 0).
     depth: u8,
@@ -26,17 +35,25 @@ pub struct WalkRules {
     other_sites: bool,
     /// Most pages read, the given page included.
     max_pages: usize,
+    /// Most file links collected.
+    max_files: usize,
+    /// The given page is itself on a local address (`is_local_host`): then so may be the
+    /// pages it leads to. From a public page, no local address is ever read.
+    local_allowed: bool,
 }
 
 impl WalkRules {
     /// The rules for a scan of `start`; a depth beyond `DEEP_SCAN_MAX_DEPTH` is taken as
-    /// that, and a budget of zero as one (the given page is always read).
-    pub fn new(start: &Url, depth: u8, other_sites: bool, max_pages: usize) -> WalkRules {
+    /// that, and a budget of zero as one.
+    pub fn new(start: &Url, depth: u8, other_sites: bool, max_pages: usize, max_files: usize) -> WalkRules {
+        let host = start.host_str().unwrap_or_default().to_string();
         WalkRules {
-            host: start.host_str().unwrap_or_default().to_ascii_lowercase(),
+            local_allowed: is_local_host(&host),
+            host,
             depth: depth.min(DEEP_SCAN_MAX_DEPTH),
             other_sites,
             max_pages: max_pages.max(1),
+            max_files: max_files.max(1),
         }
     }
 
@@ -44,32 +61,68 @@ impl WalkRules {
         self.max_pages
     }
 
-    /// Whether a page on `url` may be read under these rules, whatever its level.
-    fn may_visit(&self, url: &Url) -> bool {
-        if !matches!(url.scheme(), "http" | "https") {
-            return false;
+    pub fn max_files(&self) -> usize {
+        self.max_files
+    }
+
+    /// What may be done with a page at `url`, whatever its level.
+    fn judge(&self, url: &Url) -> Judged {
+        let Some(host) = url.host_str().filter(|_| matches!(url.scheme(), "http" | "https")) else {
+            return Judged::Ignore;
+        };
+        if !self.local_allowed && is_local_host(host) {
+            return Judged::Skip;
         }
-        self.other_sites || url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(&self.host))
+        if !self.other_sites && !same_host(host, &self.host) {
+            return Judged::Skip;
+        }
+        Judged::Visit
     }
 }
 
-/// The pages a scan has taken on (read or waiting to be) and the files it has collected,
-/// each by a key that does not tell spellings of one address apart.
+enum Judged {
+    Visit,
+    /// Not read under these rules (another site, a local address): counted as skipped.
+    Skip,
+    /// Not a web address at all.
+    Ignore,
+}
+
+/// Whether two hosts, as written, are the same: letter case and a final dot aside.
+pub fn same_host(a: &str, b: &str) -> bool {
+    a.trim_end_matches('.').eq_ignore_ascii_case(b.trim_end_matches('.'))
+}
+
+/// The pages a scan has taken on (read or waiting to be) and skipped, and the files it
+/// has collected, each by a key that does not tell spellings of one address apart.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WalkSeen {
     pages: HashSet<String>,
+    /// Pages taken on from links, the given page included: what the page budget counts.
+    /// Redirect targets are in `pages` but not counted: the page they replace was.
+    taken: usize,
+    skipped: HashSet<String>,
     files: HashSet<String>,
 }
 
 impl WalkSeen {
     /// A scan that has taken on its given page and nothing else yet.
     pub fn starting_at(start: &Url) -> WalkSeen {
-        WalkSeen { pages: HashSet::from([page_key(start)]), files: HashSet::new() }
+        WalkSeen { pages: HashSet::from([page_key(start)]), taken: 1, ..WalkSeen::default() }
     }
 
     /// Pages taken on so far, the given page included.
     pub fn pages(&self) -> usize {
-        self.pages.len()
+        self.taken
+    }
+
+    /// Pages not read because the rules forbid them.
+    pub fn skipped(&self) -> usize {
+        self.skipped.len()
+    }
+
+    fn skip(&mut self, url: &Url) -> bool {
+        self.skipped.insert(page_key(url))
     }
 }
 
@@ -82,37 +135,90 @@ pub struct WalkStep {
     pub pages: Vec<Url>,
     /// A page that could have been followed was not: the page budget was used up.
     pub budget_hit: bool,
+    /// A new file link was not collected: the file budget was used up.
+    pub files_cut: bool,
+    /// New pages not followed because the rules forbid them (another site, a local
+    /// address), each counted once per scan.
+    pub skipped: usize,
 }
 
 /// Splits the links found on a page of `level` (the given page is 0) into the files to
 /// collect and the pages to read next. `files` and `pages` are the page's file links and
-/// its other links, as the page reader told them apart. A page is returned at most once
-/// per scan (by `seen`), only while it is above the depth, on the same host unless the
-/// rules allow others, and only while the budget lasts; links that are not `http(s)`
-/// are ignored. A file link is collected wherever it points, once per scan.
+/// its other links, as the page reader told them apart. A file link is collected
+/// wherever it points, once per scan, while the file budget lasts. A page is returned
+/// at most once per scan (by `seen`), only while it is above the depth, on the same host
+/// unless the rules allow others, never on a local address from a public start, and only
+/// while the page budget lasts; links that are not `http(s)` are ignored.
 pub fn walk_step(rules: &WalkRules, seen: &mut WalkSeen, level: u8, files: &[Url], pages: &[Url]) -> WalkStep {
     let mut step = WalkStep::default();
     for file in files.iter().filter(|u| matches!(u.scheme(), "http" | "https")) {
-        if seen.files.insert(normalize_for_dedupe(file)) {
-            step.files.push(file.clone());
+        let key = normalize_for_dedupe(file);
+        if seen.files.contains(&key) {
+            continue;
         }
+        if seen.files.len() >= rules.max_files {
+            step.files_cut = true;
+            break;
+        }
+        seen.files.insert(key);
+        step.files.push(file.clone());
     }
     if level >= rules.depth {
         return step;
     }
-    for page in pages.iter().filter(|u| rules.may_visit(u)) {
+    for page in pages {
+        match rules.judge(page) {
+            Judged::Ignore => continue,
+            Judged::Skip => {
+                step.skipped += usize::from(seen.skip(page));
+                continue;
+            }
+            Judged::Visit => {}
+        }
         let key = page_key(page);
         if seen.pages.contains(&key) {
             continue;
         }
-        if seen.pages.len() >= rules.max_pages {
+        if seen.taken >= rules.max_pages {
             step.budget_hit = true;
             break;
         }
         seen.pages.insert(key);
+        seen.taken += 1;
         step.pages.push(page.clone());
     }
     step
+}
+
+/// What to do when a page answers with a redirect to `target`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectStep {
+    /// Read `target` in its place.
+    Follow,
+    /// `target` is a page this scan has taken on already: nothing more to do.
+    Known,
+    /// The rules forbid `target` (another site, a local address): skipped, and counted.
+    Skip,
+    /// Too many redirects, or not a web address: the page cannot be read.
+    TooFar,
+}
+
+/// Judges a page's redirect to `target`, the `hops`-th for that page, as a link would be
+/// judged: the same-site and local-address rules apply to where a page really is. A
+/// redirect does not use the page budget (the page it replaces did).
+pub fn walk_redirect(rules: &WalkRules, seen: &mut WalkSeen, target: &Url, hops: u8) -> RedirectStep {
+    if hops > DEEP_SCAN_MAX_REDIRECTS {
+        return RedirectStep::TooFar;
+    }
+    match rules.judge(target) {
+        Judged::Ignore => RedirectStep::TooFar,
+        Judged::Skip => {
+            seen.skip(target);
+            RedirectStep::Skip
+        }
+        Judged::Visit if seen.pages.insert(page_key(target)) => RedirectStep::Follow,
+        Judged::Visit => RedirectStep::Known,
+    }
 }
 
 /// One key for the spellings of one page: as for duplicates (host case, default port),
@@ -149,7 +255,7 @@ mod tests {
     }
 
     fn rules(depth: u8, other_sites: bool) -> WalkRules {
-        WalkRules::new(&u(START), depth, other_sites, DEEP_SCAN_MAX_PAGES)
+        WalkRules::new(&u(START), depth, other_sites, DEEP_SCAN_MAX_PAGES, DEEP_SCAN_MAX_FILES)
     }
 
     #[test]
@@ -185,7 +291,7 @@ mod tests {
         assert_eq!(strs(&step.files), ["http://site.test/deep.zip"]);
         assert!(step.pages.is_empty());
         // More than the most is the most.
-        assert_eq!(WalkRules::new(&u(START), 9, false, 5), WalkRules::new(&u(START), 3, false, 5));
+        assert_eq!(WalkRules::new(&u(START), 9, false, 5, 5), WalkRules::new(&u(START), 3, false, 5, 5));
     }
 
     #[test]
@@ -203,7 +309,9 @@ mod tests {
 
     #[test]
     fn a_host_differing_only_in_case_is_the_same_site() {
-        let r = WalkRules::new(&u("http://Site.TEST/"), 1, false, 10);
+        // `Url` already lower-cases web hosts, so this shows the whole path only; the
+        // comparison itself is tested on raw text in `hosts_are_compared_as_written_without_case`.
+        let r = WalkRules::new(&u("http://Site.TEST/"), 1, false, 10, 10);
         let mut seen = WalkSeen::starting_at(&u("http://Site.TEST/"));
         let step = walk_step(&r, &mut seen, 0, &[], &urls(&["http://SITE.test/x", "http://site.test.evil/y"]));
         assert_eq!(strs(&step.pages), ["http://site.test/x"]);
@@ -265,7 +373,7 @@ mod tests {
 
     #[test]
     fn the_budget_stops_mid_page_and_says_so() {
-        let r = WalkRules::new(&u(START), 2, false, 3);
+        let r = WalkRules::new(&u(START), 2, false, 3, 10);
         let mut seen = WalkSeen::starting_at(&u(START));
         let pages = urls(&["http://site.test/1", "http://site.test/2", "http://site.test/3", "http://site.test/4"]);
         let step = walk_step(&r, &mut seen, 0, &urls(&["http://site.test/f.zip"]), &pages);
@@ -283,7 +391,7 @@ mod tests {
 
     #[test]
     fn a_budget_exactly_used_is_not_a_cut() {
-        let r = WalkRules::new(&u(START), 1, false, 2);
+        let r = WalkRules::new(&u(START), 1, false, 2, 10);
         let mut seen = WalkSeen::starting_at(&u(START));
         let step = walk_step(&r, &mut seen, 0, &[], &urls(&["http://site.test/1"]));
         assert_eq!(step.pages.len(), 1);
@@ -292,4 +400,103 @@ mod tests {
         let deeper = walk_step(&r, &mut seen, 1, &[], &urls(&["http://site.test/9"]));
         assert!(!deeper.budget_hit);
     }
+
+    fn capped(max_pages: usize, max_files: usize) -> WalkRules {
+        WalkRules::new(&u(START), 2, false, max_pages, max_files)
+    }
+
+    #[test]
+    fn the_file_cap_stops_collecting_mid_page_and_says_so() {
+        let mut seen = WalkSeen::starting_at(&u(START));
+        let files = urls(&["http://site.test/1.zip", "http://site.test/2.zip", "http://site.test/3.zip"]);
+        let step = walk_step(&capped(10, 2), &mut seen, 0, &files, &[]);
+        assert_eq!(strs(&step.files), ["http://site.test/1.zip", "http://site.test/2.zip"]);
+        assert!(step.files_cut);
+        // A file already collected is no news; any new one is cut again.
+        let again = walk_step(&capped(10, 2), &mut seen, 1, &urls(&["http://site.test/1.zip"]), &[]);
+        assert!(again.files.is_empty() && !again.files_cut);
+        let more = walk_step(&capped(10, 2), &mut seen, 1, &urls(&["http://site.test/4.zip"]), &[]);
+        assert!(more.files.is_empty() && more.files_cut);
+    }
+
+    #[test]
+    fn the_real_caps_are_the_named_ones() {
+        let r = WalkRules::new(&u(START), 1, false, DEEP_SCAN_MAX_PAGES, DEEP_SCAN_MAX_FILES);
+        assert_eq!((r.max_pages(), r.max_files()), (200, 5_000));
+        assert_eq!(DEEP_SCAN_MAX_PAGE_LINKS, 2_000);
+    }
+
+    #[test]
+    fn hosts_are_compared_as_written_without_case() {
+        assert!(same_host("Site.TEST", "site.test"));
+        assert!(same_host("site.test.", "SITE.test"));
+        assert!(!same_host("site.test", "site.test.evil"));
+        assert!(!same_host("site.test", "sub.site.test"));
+    }
+
+    #[test]
+    fn a_public_start_page_never_yields_a_local_page() {
+        let local = urls(&[
+            "http://127.0.0.1/admin", "http://localhost:8080/", "http://192.168.1.1/", "http://10.0.0.5/x",
+            "http://[::1]/", "http://169.254.169.254/latest", "http://[fd00::1]/", "http://LOCALHOST./",
+        ]);
+        for other_sites in [false, true] {
+            let r = WalkRules::new(&u(START), 3, other_sites, 100, 100);
+            let mut seen = WalkSeen::starting_at(&u(START));
+            let step = walk_step(&r, &mut seen, 0, &[], &local);
+            assert!(step.pages.is_empty(), "{:?}", step.pages);
+            assert_eq!(step.skipped, local.len(), "each counted as skipped");
+            for target in &local {
+                assert_eq!(walk_redirect(&r, &mut seen, target, 1), RedirectStep::Skip, "{target}");
+            }
+        }
+        // File links are only collected, never fetched by the walk: they stay.
+        let mut seen = WalkSeen::starting_at(&u(START));
+        let step = walk_step(&rules(1, true), &mut seen, 0, &urls(&["http://127.0.0.1/a.zip"]), &[]);
+        assert_eq!(step.files.len(), 1);
+    }
+
+    #[test]
+    fn a_local_start_page_may_read_local_pages() {
+        let start = u("http://127.0.0.1:8080/");
+        let r = WalkRules::new(&start, 1, true, 100, 100);
+        let mut seen = WalkSeen::starting_at(&start);
+        let step = walk_step(&r, &mut seen, 0, &[], &urls(&["http://localhost:9090/p", "http://127.0.0.1:8080/q"]));
+        assert_eq!(strs(&step.pages), ["http://localhost:9090/p", "http://127.0.0.1:8080/q"]);
+    }
+
+    #[test]
+    fn skipped_pages_are_counted_once_each() {
+        let mut seen = WalkSeen::starting_at(&u(START));
+        let r = rules(2, false);
+        let first = walk_step(&r, &mut seen, 0, &[], &urls(&["http://other.test/a", "http://other.test/a#x", "http://other.test/b"]));
+        assert_eq!(first.skipped, 2);
+        let again = walk_step(&r, &mut seen, 1, &[], &urls(&["http://other.test/b", "http://other.test/c"]));
+        assert_eq!(again.skipped, 1);
+        // Below the depth nothing is followed, so nothing is skipped either.
+        let deep = walk_step(&r, &mut seen, 2, &[], &urls(&["http://other.test/d"]));
+        assert_eq!(deep.skipped, 0);
+    }
+
+    #[test]
+    fn redirects_are_judged_like_links() {
+        let mut seen = WalkSeen::starting_at(&u(START));
+        let r = rules(1, false);
+        assert_eq!(walk_redirect(&r, &mut seen, &u("http://site.test/moved"), 1), RedirectStep::Follow);
+        // The same target again (or the given page) is not read twice.
+        assert_eq!(walk_redirect(&r, &mut seen, &u("http://site.test/moved/"), 1), RedirectStep::Known);
+        assert_eq!(walk_redirect(&r, &mut seen, &u(START), 1), RedirectStep::Known);
+        // Another site with the switch off: skipped, and counted once.
+        assert_eq!(walk_redirect(&r, &mut seen, &u("http://other.test/x"), 1), RedirectStep::Skip);
+        assert_eq!(seen.skipped(), 1);
+        assert_eq!(walk_redirect(&rules(1, true), &mut seen, &u("http://other.test/x"), 1), RedirectStep::Follow);
+        assert_eq!(walk_redirect(&r, &mut seen, &u("ftp://site.test/f"), 1), RedirectStep::TooFar);
+        assert_eq!(
+            walk_redirect(&r, &mut seen, &u("http://site.test/far"), DEEP_SCAN_MAX_REDIRECTS + 1),
+            RedirectStep::TooFar
+        );
+        // A redirect does not use the page budget: the page it replaces did.
+        assert_eq!(seen.pages(), 1);
+    }
+
 }
