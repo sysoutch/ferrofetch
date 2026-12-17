@@ -17,8 +17,8 @@ path = "src/main.rs"
 test = false
 
 [dependencies]
-ferrofetch-core = { version = "0.2.0", path = "../core" }
-ferrofetch-shared = { version = "0.2.0", path = "../shared" }
+ferrofetch-core = { version = "0.3.0", path = "../core" }
+ferrofetch-shared = { version = "0.3.0", path = "../shared" }
 serde = { version = "1.0.230", features = ["derive"] }
 tauri = { version = "2.13.1", features = ["tray-icon"] }
 tauri-plugin-clipboard-manager = "2.5.0"

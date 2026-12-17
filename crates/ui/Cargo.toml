@@ -13,7 +13,7 @@ demo = []
 [dependencies]
 async-trait = "0.1.92"
 console_error_panic_hook = "0.1.7"
-ferrofetch-shared = { version = "0.2.0", path = "../shared" }
+ferrofetch-shared = { version = "0.3.0", path = "../shared" }
 indexmap = "2.15.0"
 js-sys = "0.3.107"
 leptos = { version = "0.8.23", features = ["csr"] }
