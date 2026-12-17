@@ -26,13 +26,18 @@
 - **Deep scan**: "Scan deeper…" on a web page in the Link Grabber reads that page and
   the pages it links to, one to three levels down, and collects the file links found
   on them (archives, documents, images, audio and video files, disk images and the
-  like) into the page's package, where they are checked as usual. It stays on the
-  page's own host unless "Also follow links to other sites" is ticked; file links are
-  collected wherever they point. It reads at most 200 pages per scan, each page once,
-  within the Link Grabber's "checks at once" and "per host" limits, and can be stopped
-  at any time, keeping what it found. It only follows `<a href>` links in a page's
-  HTML: it runs no scripts, reads no embedded players or streams, and has no code for
-  particular sites.
+  like) into the page's package, where they are checked as usual. It reads pages only
+  on the page's own host, judged by where a page really ends up after redirects, unless
+  "Also follow links to other sites" is ticked; file links are collected wherever they
+  point. From a page on the internet it never reads pages on this computer or the local
+  network (judged by the address as written; a name that only resolves to such an
+  address is not caught). Pages on video-site hosts are skipped. It reads at most 200
+  pages and collects at most 5,000 file links per scan, takes at most 2,000 file links
+  and 2,000 other links from one page, reads no address twice in a scan, and fetches
+  its pages in the same places as the Link Grabber's checks ("checks at once" and "per
+  host", for checks and pages together). It can be stopped at any time, keeping what
+  it found. It only follows `<a href>` links in a page's HTML: it runs no scripts,
+  reads no embedded players or streams, and has no code for particular sites.
 - **Packages**: links are grouped into packages with their own folder, priority and
   archive password.
 - **Extraction**: ZIP, 7z, RAR and tar archives are unpacked when a package finishes,
