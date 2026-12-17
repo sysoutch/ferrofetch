@@ -96,11 +96,14 @@ impl Model {
         let progress = link.scan_progress.take().unwrap_or_default();
         link.state = LinkState::Queued;
         let url = link.url.clone();
-        let mut text = format!(
-            "Deep scan of {url}: {} read, {} found.",
-            counted(progress.pages_read, "page", "pages"),
-            counted(progress.files_found, "file link", "file links"),
-        );
+        let read = counted(progress.pages_read, "page", "pages");
+        let mut text = match progress.files_found {
+            0 => format!("No file links were found on {url}: {read} read."),
+            found => format!(
+                "Deep scan of {url}: {read} read, {} found.",
+                counted(found, "file link", "file links")
+            ),
+        };
         if stopped {
             text.push_str(" It was stopped before the end.");
         }
@@ -109,9 +112,13 @@ impl Model {
         } else {
             vec![self.links_event(&[id])]
         };
-        events.push(EngineEvent::Notice(Notice::ScanFinished {
-            text,
-            complete: !stopped,
+        // Like the engine: finding nothing is the page scan's warning.
+        events.push(EngineEvent::Notice(match progress.files_found {
+            0 => Notice::Warning { text },
+            _ => Notice::ScanFinished {
+                text,
+                complete: !stopped,
+            },
         }));
         events
     }

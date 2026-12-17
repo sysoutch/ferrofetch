@@ -261,6 +261,7 @@ pub enum Key {
     ScanDepthThree,
     ScanDeeperOtherSites,
     ScanDeeperLimit,
+    ScanDeeperFileLimit,
     ScanDeeperSubmit,
     LinkScanning,
     ScanPagesRead,

@@ -1,10 +1,12 @@
 //! "Scan deeper…" in the Link Grabber: how many levels of linked pages a deep scan of
 //! the chosen web page links reads (1 to 3), and whether it also reads pages on other
 //! sites. Scan sends `scan_deeper` for each page; Cancel and Escape close it unchanged.
-//! The engine keeps the limits (pages per scan, the checks' limits); the dialog says
-//! the page budget.
+//! The engine keeps the limits (pages and file links per scan, the checks' limits); the
+//! dialog says the two budgets.
 
-use ferrofetch_shared::links::{DEEP_SCAN_DEFAULT_DEPTH, DEEP_SCAN_MAX_DEPTH, DEEP_SCAN_MAX_PAGES};
+use ferrofetch_shared::links::{
+    DEEP_SCAN_DEFAULT_DEPTH, DEEP_SCAN_MAX_DEPTH, DEEP_SCAN_MAX_FILES, DEEP_SCAN_MAX_PAGES,
+};
 use ferrofetch_shared::LinkId;
 use leptos::html;
 use leptos::prelude::*;
@@ -114,6 +116,8 @@ fn Body(pages: Vec<LinkId>, close: Callback<()>) -> impl IntoView {
                 </div>
                 <span class="form-label">{move || t(Key::ScanDeeperLimit)}</span>
                 <div class="form-control">{DEEP_SCAN_MAX_PAGES}</div>
+                <span class="form-label">{move || t(Key::ScanDeeperFileLimit)}</span>
+                <div class="form-control">{DEEP_SCAN_MAX_FILES}</div>
             </div>
             <div class="modal-actions">
                 <span class="modal-actions-gap"></span>

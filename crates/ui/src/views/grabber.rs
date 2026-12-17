@@ -415,7 +415,7 @@ fn menu_items(table: TableState, dialogs: MenuDialogs) -> Vec<MenuItem> {
     };
     let scan = pages(A::ScanPage);
     let deep = scan.clone();
-    // Deep scans under way among the selected links: only then can one be stopped.
+    // Deep scans under way among the selected links: the ones "Stop scanning" stops.
     let scanning: Vec<LinkId> = links_in(&of(A::ScanPage))
         .into_iter()
         .filter(|l| l.scan_progress.is_some())
@@ -426,7 +426,7 @@ fn menu_items(table: TableState, dialogs: MenuDialogs) -> Vec<MenuItem> {
     let password_packages = packages_of(&of(A::SetPassword));
     let [top, up, down, bottom] = common.moves();
 
-    let mut items = vec![
+    vec![
         MenuItem::action(Key::MenuAddToDownloads, can_confirm, move || {
             confirm_links(to_confirm.clone(), false)
         }),
@@ -444,15 +444,11 @@ fn menu_items(table: TableState, dialogs: MenuDialogs) -> Vec<MenuItem> {
         MenuItem::action(Key::MenuScanDeeper, !deep.is_empty(), move || {
             scan_deeper.set(Some(deep.clone()))
         }),
-    ];
-    if !scanning.is_empty() {
-        items.push(MenuItem::action(Key::MenuStopScanning, true, move || {
+        MenuItem::action(Key::MenuStopScanning, !scanning.is_empty(), move || {
             for id in &scanning {
                 perform(backend::cancel_scan(*id));
             }
-        }));
-    }
-    items.extend([
+        }),
         MenuItem::action(Key::MenuDownloadAnyway, !anyway.is_empty(), move || {
             for id in &anyway {
                 perform(backend::download_anyway(*id));
@@ -488,8 +484,7 @@ fn menu_items(table: TableState, dialogs: MenuDialogs) -> Vec<MenuItem> {
         common.remove_where(Key::MenuRemoveOffline, FilesChoice::None, |l| {
             l.availability == Availability::Offline
         }),
-    ]);
-    items
+    ]
 }
 
 /// "Set save folder…": the folder picker, then the folder for each package. The picker

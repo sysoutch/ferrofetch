@@ -241,6 +241,7 @@ pub fn text(key: Key) -> &'static str {
         Key::ScanDepthThree => "3 levels: one level further",
         Key::ScanDeeperOtherSites => "Also follow links to other sites",
         Key::ScanDeeperLimit => "Most pages per scan",
+        Key::ScanDeeperFileLimit => "Most file links per scan",
         Key::ScanDeeperSubmit => "Scan",
         Key::LinkScanning => "Scanning",
         Key::ScanPagesRead => "pages read",
