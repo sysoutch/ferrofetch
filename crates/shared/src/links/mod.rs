@@ -1,15 +1,21 @@
 //! Finding links in pasted text and telling duplicates apart. Pure functions, here so
 //! the engine and the front end (the add-links dialog's live count) read text the same
-//! way; the engine re-exports them from `ferrofetch_core::links`.
+//! way; the engine re-exports them from `ferrofetch_core::links`. Also the deep scan's
+//! walk rules (`walk`), shared so the dialog offers the depths the engine takes.
 
 mod credentials;
 mod dedupe;
 mod extract;
 mod media_part;
+mod walk;
 
 pub use credentials::{strip_url_credentials, url_without_credentials};
 pub use dedupe::normalize_for_dedupe;
 pub use extract::find_urls;
+pub use walk::{
+    page_key, walk_step, WalkRules, WalkSeen, WalkStep, DEEP_SCAN_DEFAULT_DEPTH, DEEP_SCAN_MAX_DEPTH,
+    DEEP_SCAN_MAX_PAGES,
+};
 pub use media_part::{
     has_media_part, host_listed, media_part, with_media_part, MediaPart, PART_FRAGMENT_PREFIX,
 };
