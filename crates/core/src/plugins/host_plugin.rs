@@ -107,6 +107,24 @@ pub struct Crawled {
 pub struct PageLinks {
     pub files: Vec<Url>,
     pub pages: Vec<Url>,
+    /// The page held more links than a deep scan takes from one page; the rest of it
+    /// was not read.
+    pub cut: bool,
+}
+
+/// What reading one address for a deep scan gave.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "type", content = "value", rename_all = "snake_case")]
+pub enum PageRead {
+    /// A web page and its links.
+    Links(PageLinks),
+    /// The address answered with a redirect to this one, which was not fetched: the
+    /// scan decides whether it may be.
+    Redirect(Url),
+    /// The answer is not a web page (a file): not read.
+    NotHtml,
+    /// This plugin reads no pages for a deep scan: nothing was fetched.
+    NotRead,
 }
 
 /// What the engine lends a plugin for one call.
@@ -162,11 +180,12 @@ pub trait HostPlugin: Send + Sync {
         let links = self.crawl(cx, url).await?;
         Ok(Crawled { package_name: None, links })
     }
-    /// For a deep scan: the links of the web page `url`, or `None` when it is not a web
-    /// page this plugin reads that way (its answer is not HTML, or the plugin reads no
-    /// pages: the default). Only links present in the page are given.
-    async fn read_page(&self, _cx: &PluginContext, _url: &Url) -> Result<Option<PageLinks>, PluginError> {
-        Ok(None)
+    /// For a deep scan: the links of the web page `url`, read with a client that does
+    /// not follow redirects (a redirect is answered, not followed). Only links present
+    /// in the page are given. The default reads nothing: a plugin that knows its pages
+    /// otherwise (the video tool) is never run by a deep scan.
+    async fn read_page(&self, _cx: &PluginContext, _url: &Url) -> Result<PageRead, PluginError> {
+        Ok(PageRead::NotRead)
     }
     /// Name, size and availability, without downloading the file.
     async fn check(&self, cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError>;

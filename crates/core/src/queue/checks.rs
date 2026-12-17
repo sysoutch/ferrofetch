@@ -19,7 +19,7 @@ use super::actor::Actor;
 use super::{Clients, Internal, Msg};
 use crate::constants::CHECK_REPORT_MS;
 use crate::links::Checker;
-use crate::plugins::{CheckResult, Crawled, HostPlugin, PluginContext, ProxyRoute, Registry};
+use crate::plugins::{CheckResult, Crawled, HostPlugin, PluginContext, Registry};
 use crate::storage::{lookup_login, SecretStore};
 use crate::transfer::{checksum_from_url, file_name_from_response};
 
@@ -192,22 +192,16 @@ async fn plugin_for(
     let Some(plugin) = tools.registry.find(url) else {
         return Err(format!("This type of link is not supported ({}://)", url.scheme()));
     };
-    let route = tools.clients.pick_route().await.map_err(str::to_string)?;
-    Ok((plugin, context_for(tools, url, route).await))
-}
-
-/// What a plugin is lent for one call about `url` going out by `route`: the route's
-/// client and the stored login for the link's host.
-pub(super) async fn context_for(tools: &Tools, url: &Url, route: (reqwest::Client, ProxyRoute)) -> PluginContext {
     let host = url.host_str().unwrap_or_default().to_string();
     let logins = logins_for(tools, HashSet::from([host.clone()])).await;
-    let (client, proxy) = route;
-    PluginContext { client, basic_auth: logins.get(&host).cloned(), download: None, proxy }
+    let (client, proxy) = tools.clients.pick_route().await.map_err(str::to_string)?;
+    let cx = PluginContext { client, basic_auth: logins.get(&host).cloned(), download: None, proxy };
+    Ok((plugin, cx))
 }
 
 /// Stored logins for the hosts that have one. The credential store may block, so it is
 /// read off the runtime, once for all hosts of a paste.
-async fn logins_for(tools: &Tools, hosts: HashSet<String>) -> HashMap<String, (String, String)> {
+pub(super) async fn logins_for(tools: &Tools, hosts: HashSet<String>) -> HashMap<String, (String, String)> {
     let (settings, secrets) = (tools.settings.clone(), tools.secrets.clone());
     tokio::task::spawn_blocking(move || {
         hosts

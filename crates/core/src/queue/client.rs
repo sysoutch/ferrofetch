@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use ferrofetch_shared::{ConnectionSettings, ProxyEntry, ProxyKind};
+use reqwest::redirect::Policy;
 use tokio::net::TcpStream;
 
 use crate::plugins::ProxyRoute;
@@ -19,16 +20,39 @@ use crate::storage::{proxy_key, SecretStore};
 pub(crate) const PROXY_UNUSABLE: &str = "None of the proxies that are switched on can be used, so nothing was sent. \
      Check their addresses in the settings, or switch the proxies off to connect directly.";
 
+/// The same connection settings as two clients: one that follows redirects (everything
+/// else), one that does not (a deep scan's pages, whose redirects the scan judges first).
+#[derive(Clone)]
+struct Pair {
+    client: reqwest::Client,
+    pages: reqwest::Client,
+}
+
+impl Pair {
+    fn get(&self, kind: Kind) -> reqwest::Client {
+        match kind {
+            Kind::Follow => self.client.clone(),
+            Kind::Pages => self.pages.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Follow,
+    Pages,
+}
+
 struct ProxyClient {
     host: String,
     port: u16,
-    client: reqwest::Client,
+    client: Pair,
     /// The same proxy, as told to a program a plugin runs.
     route: ProxyRoute,
 }
 
 struct ClientSet {
-    direct: reqwest::Client,
+    direct: Pair,
     proxies: Vec<ProxyClient>,
     /// At least one entry of the settings is switched on, usable or not.
     proxy_wanted: bool,
@@ -70,18 +94,28 @@ impl Clients {
     /// `pick`, with the proxy the client goes through, so a program a plugin runs for
     /// the same call (the video tool) is sent exactly the same way.
     pub async fn pick_route(&self) -> Result<(reqwest::Client, ProxyRoute), &'static str> {
+        self.pick_kind(Kind::Follow).await
+    }
+
+    /// `pick_route` for a deep scan's page: the same choice of proxy, with a client that
+    /// answers a redirect instead of following it.
+    pub async fn pick_page_route(&self) -> Result<(reqwest::Client, ProxyRoute), &'static str> {
+        self.pick_kind(Kind::Pages).await
+    }
+
+    async fn pick_kind(&self, kind: Kind) -> Result<(reqwest::Client, ProxyRoute), &'static str> {
         let (candidates, active, timeout, generation) = {
             let set = self.lock();
             if set.proxies.is_empty() {
                 return match set.proxy_wanted {
                     true => Err(PROXY_UNUSABLE),
-                    false => Ok((set.direct.clone(), ProxyRoute::Direct)),
+                    false => Ok((set.direct.get(kind), ProxyRoute::Direct)),
                 };
             }
             let candidates: Vec<(String, u16, reqwest::Client, ProxyRoute)> = set
                 .proxies
                 .iter()
-                .map(|p| (p.host.clone(), p.port, p.client.clone(), p.route.clone()))
+                .map(|p| (p.host.clone(), p.port, p.client.get(kind), p.route.clone()))
                 .collect();
             (candidates, set.active, set.connect_timeout, set.generation)
         };
@@ -121,7 +155,11 @@ fn build_set(
 ) -> Result<ClientSet, String> {
     // The proxy list in the settings is the whole truth: system proxy variables would
     // silently route around it.
-    let direct = builder(conn).no_proxy().build().map_err(|e| e.to_string())?;
+    let build = |b: reqwest::ClientBuilder| b.build().map_err(|e| e.to_string());
+    let direct = Pair {
+        client: build(builder(conn).no_proxy())?,
+        pages: build(builder(conn).no_proxy().redirect(Policy::none()))?,
+    };
     let mut proxies = Vec::new();
     let proxy_wanted = conn.proxies.iter().any(|p| p.enabled);
     for entry in conn.proxies.iter().filter(|p| p.enabled && !p.host.trim().is_empty()) {
@@ -170,7 +208,7 @@ fn proxy_client(
     conn: &ConnectionSettings,
     entry: &ProxyEntry,
     secrets: &dyn SecretStore,
-) -> Option<reqwest::Client> {
+) -> Option<Pair> {
     let host = entry.host.trim();
     let mut url = proxy_url(entry)?;
     let login = entry.username.as_deref().filter(|_| has_login(entry)).map(|user| {
@@ -187,7 +225,10 @@ fn proxy_client(
     if let (ProxyKind::Http, Some((user, password))) = (entry.kind, &login) {
         proxy = proxy.basic_auth(user, password);
     }
-    builder(conn).proxy(proxy).build().ok()
+    Some(Pair {
+        client: builder(conn).proxy(proxy.clone()).build().ok()?,
+        pages: builder(conn).proxy(proxy).redirect(Policy::none()).build().ok()?,
+    })
 }
 
 #[cfg(test)]

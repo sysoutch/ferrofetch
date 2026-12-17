@@ -8,6 +8,8 @@ use crate::behaviour::Behaviour;
 pub enum Content {
     File { bytes: Arc<Vec<u8>>, behaviour: Behaviour },
     Page(String),
+    /// Answers `302 Found` with this `Location`.
+    Redirect(String),
 }
 
 pub struct Entry {

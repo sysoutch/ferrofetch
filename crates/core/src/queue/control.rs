@@ -229,6 +229,8 @@ impl Actor {
             self.drop_wait(id);
             self.exists_answer.remove(&id);
             self.host_answer.remove(&id);
+            // A check or deep scan of it ends here; its report would find no link.
+            self.grabber.cancel(id);
             if self.cancel_run(id, Intent::Discard) {
                 running.push(id);
             }

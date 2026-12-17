@@ -74,8 +74,11 @@ async fn page_link(h: &Harness, page: &str) -> LinkId {
 /// The notice that ends a deep scan: its text, and whether it says the scan was complete
 /// (`None`: a warning, the scan failed).
 async fn scan_end(rx: &mut tokio::sync::broadcast::Receiver<EngineEvent>) -> (String, Option<bool>) {
-    let event = wait_for(rx, |e| {
-        matches!(e, EngineEvent::Notice(Notice::ScanFinished { .. } | Notice::Warning { .. }))
+    let event = wait_for(rx, |e| match e {
+        EngineEvent::Notice(Notice::ScanFinished { .. }) => true,
+        // Checks of found files have warnings of their own.
+        EngineEvent::Notice(Notice::Warning { text }) => !text.starts_with(CHECK_WARNING),
+        _ => false,
     })
     .await;
     match event {
@@ -83,6 +86,22 @@ async fn scan_end(rx: &mut tokio::sync::broadcast::Receiver<EngineEvent>) -> (St
         EngineEvent::Notice(Notice::Warning { text }) => (text, None),
         _ => unreachable!(),
     }
+}
+
+/// How the warning of checks that could not run begins.
+const CHECK_WARNING: &str = "The links could not be checked";
+
+/// Every end-of-scan notice already received, without waiting.
+fn scan_ends_so_far(rx: &mut tokio::sync::broadcast::Receiver<EngineEvent>) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            EngineEvent::Notice(Notice::ScanFinished { text, .. }) => out.push(text),
+            EngineEvent::Notice(Notice::Warning { text }) if !text.starts_with(CHECK_WARNING) => out.push(text),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Deep-scans the page link `id` and waits for its notice and for every found file's check.
@@ -109,9 +128,10 @@ fn grabbed(snap: &Snapshot) -> Vec<String> {
         .collect()
 }
 
-/// A chain of pages, each with one file: index -> l1 -> l2 -> l3.
+/// A chain of pages, each with one file: index -> l1 -> l2 -> l3 -> l4.
 fn chain(site: &Site) -> String {
-    let l3 = site.page("/l3.html", &[site.file("/d.zip")]);
+    let l4 = site.page("/l4.html", &[site.file("/e.zip")]);
+    let l3 = site.page("/l3.html", &[site.file("/d.zip"), l4]);
     let l2 = site.page("/l2.html", &[site.file("/c.zip"), l3]);
     let l1 = site.page("/l1.html", &[site.file("/b.zip"), l2]);
     site.page("/index.html", &[site.file("/a.zip"), l1])
@@ -258,7 +278,8 @@ async fn page_fetches_keep_to_the_checks_limits() {
         let start = site.page("/index.html", &pages);
         let id = page_link(&h, &start).await;
         let (text, complete, _) = deep_scan(&h, id, 1, false).await;
-        assert_eq!(complete, Some(true), "{text}");
+        // No file on these pages: the page scan's warning.
+        assert_eq!(complete, None, "{text}");
         assert!(text.contains("7 pages read"), "{text}");
         assert_eq!(h.server.max_parallel_total(), 2, "at most two pages at once, and they do overlap");
     }
@@ -324,4 +345,214 @@ async fn a_linked_page_that_answers_with_a_file_is_neither_followed_nor_collecte
     assert!(text.contains("1 page read, 1 file link found"), "{text}");
     assert_eq!(grabbed(&snap), ["a.zip"]);
     assert_eq!(h.server.hits("/get"), 1, "asked once, then left");
+}
+
+
+/// Slow pages `/{prefix}{i}.html`, each linking to a file `/{prefix}{i}.zip`.
+fn slow_pages(site: &Site, prefix: &str, count: usize, bps: u64) -> Vec<String> {
+    (1..=count)
+        .map(|i| site.slow_page(&format!("/{prefix}{i}.html"), &[site.file(&format!("/{prefix}{i}.zip"))], bps))
+        .collect()
+}
+
+fn hits_of(server: &TestServer, prefix: &str, count: usize) -> u32 {
+    (1..=count).map(|i| server.hits(&format!("/{prefix}{i}.html"))).sum()
+}
+
+fn in_flight_of(server: &TestServer, prefix: &str, count: usize) -> u32 {
+    (1..=count).map(|i| server.in_flight(&format!("/{prefix}{i}.html"))).sum()
+}
+
+#[tokio::test]
+async fn a_proxy_switched_on_mid_scan_ends_it_before_another_page_goes_out() {
+    let h = grabber_harness().await;
+    h.settings(|s| {
+        s.grabber.check_parallel = 1;
+        s.grabber.check_per_host = 1;
+    })
+    .await;
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    let start = site.page("/index.html", &slow_pages(&site, "s", 4, 1_000));
+    let id = page_link(&h, &start).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.scan_deeper(id, 1, false).await;
+    until_polled(&h.engine, "a slow page being read", |_| in_flight_of(&h.server, "s", 4) == 1).await;
+    h.settings(|s| s.connection.proxies = vec![unusable_proxy()]).await;
+    let (text, complete) = scan_end(&mut rx).await;
+    assert_eq!(complete, Some(false), "{text}");
+    assert!(text.to_lowercase().contains("prox"), "{text}");
+    let snap = until_checked(&h).await;
+    assert_eq!(hits_of(&h.server, "s", 4), 1, "only the page already being read went out");
+    // What was found stays, and so does the page link, as after a stop.
+    assert!(grabbed(&snap).contains(&"index.html".to_string()));
+}
+
+#[tokio::test]
+async fn lowering_the_checks_limits_mid_scan_holds_for_page_fetches_and_checks() {
+    const PAGES: usize = 12;
+    let h = grabber_harness().await;
+    h.settings(|s| {
+        s.grabber.check_parallel = 4;
+        s.grabber.check_per_host = 4;
+    })
+    .await;
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    // Files whose checks are GETs (HEAD refused), so they count as in flight too.
+    let get_checked = Behaviour { head_allowed: false, throttle_bps: Some(2_000), ..Behaviour::default() };
+    let pages: Vec<String> = (1..=PAGES)
+        .map(|i| {
+            h.server.add_file(&format!("/g{i}.zip"), pattern_bytes(500, 3), get_checked.clone());
+            site.slow_page(&format!("/w{i}.html"), &[site.url(&format!("/g{i}.zip"))], 4_000)
+        })
+        .collect();
+    let start = site.page("/index.html", &pages);
+    let id = page_link(&h, &start).await;
+    let mut rx = h.engine.subscribe();
+    h.engine.scan_deeper(id, 1, false).await;
+    until_polled(&h.engine, "several pages being read", |_| h.server.in_flight_total() >= 3).await;
+    h.settings(|s| {
+        s.grabber.check_parallel = 1;
+        s.grabber.check_per_host = 1;
+    })
+    .await;
+    // Once what ran at the change has ended, one request at a time.
+    until_polled(&h.engine, "the earlier fetches ended", |_| h.server.in_flight_total() <= 1).await;
+    h.server.reset_max_parallel_total();
+    let (text, complete) = scan_end(&mut rx).await;
+    assert_eq!(complete, Some(true), "{text}");
+    until_checked(&h).await;
+    assert_eq!(h.server.max_parallel_total(), 1, "page fetches and checks together");
+    assert_eq!(hits_of(&h.server, "w", PAGES), PAGES as u32);
+}
+
+#[tokio::test]
+async fn a_same_site_link_that_redirects_to_another_site_is_read_only_when_asked() {
+    for other_sites in [false, true] {
+        let h = grabber_harness().await;
+        let other = TestServer::start().await;
+        let there = Site { server: &other, host: "localhost" };
+        let away = there.page("/away.html", &[there.file("/far.zip")]);
+        let site = Site { server: &h.server, host: "127.0.0.1" };
+        h.server.add_redirect("/hop", &away);
+        // The start page is on 127.0.0.1, so local addresses (`localhost`) may be read.
+        let start = site.page("/index.html", &[site.file("/a.zip"), site.url("/hop")]);
+        let id = page_link(&h, &start).await;
+        let (text, complete, snap) = deep_scan(&h, id, 1, other_sites).await;
+        assert_eq!(complete, Some(true), "{text}");
+        assert_eq!(h.server.hits("/hop"), 1);
+        assert_eq!(other.hits("/away.html"), u32::from(other_sites), "{text}");
+        if other_sites {
+            assert_eq!(grabbed(&snap), ["a.zip", "far.zip"]);
+        } else {
+            assert_eq!(grabbed(&snap), ["a.zip"]);
+            assert!(text.contains("1 page skipped"), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_scan_that_finds_no_file_warns_like_a_page_scan() {
+    let h = grabber_harness().await;
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    let start = site.page("/index.html", &[site.page("/empty.html", &[])]);
+    let id = page_link(&h, &start).await;
+    let (text, complete, snap) = deep_scan(&h, id, 1, false).await;
+    assert_eq!(complete, None, "a warning: {text}");
+    assert!(text.contains("No file links were found") && text.contains("2 pages read"), "{text}");
+    assert_eq!(grabbed(&snap), ["index.html"], "the page stays");
+}
+
+#[tokio::test]
+async fn a_start_page_that_is_no_longer_html_fails_the_scan() {
+    let h = grabber_harness().await;
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    let start = site.page("/index.html", &[site.file("/a.zip")]);
+    let id = page_link(&h, &start).await;
+    h.server.add_file("/index.html", pattern_bytes(100, 1), Behaviour::default());
+    let (text, complete, snap) = deep_scan(&h, id, 1, false).await;
+    assert_eq!(complete, None, "a failure: {text}");
+    assert!(text.contains("could not be read") && text.contains("not a web page"), "{text}");
+    assert_eq!(grabbed(&snap), ["index.html"]);
+}
+
+#[tokio::test]
+async fn a_second_deep_scan_of_the_same_page_replaces_the_first() {
+    let h = grabber_harness().await;
+    h.settings(|s| {
+        s.grabber.check_parallel = 1;
+        s.grabber.check_per_host = 1;
+    })
+    .await;
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    let start = site.page("/index.html", &slow_pages(&site, "s", 2, 2_000));
+    let id = page_link(&h, &start).await;
+    let mut all = h.engine.subscribe();
+    let mut rx = h.engine.subscribe();
+    h.engine.scan_deeper(id, 1, false).await;
+    until_polled(&h.engine, "a slow page being read", |_| in_flight_of(&h.server, "s", 2) == 1).await;
+    h.engine.scan_deeper(id, 1, false).await;
+    let (text, complete) = scan_end(&mut rx).await;
+    assert_eq!(complete, Some(true), "{text}");
+    until_checked(&h).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(scan_ends_so_far(&mut all).len(), 1, "one notice for the two scans");
+}
+
+#[tokio::test]
+async fn removing_the_page_link_mid_scan_ends_its_fetches_without_a_notice() {
+    let h = grabber_harness().await;
+    h.settings(|s| {
+        s.grabber.check_parallel = 1;
+        s.grabber.check_per_host = 1;
+    })
+    .await;
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    let start = site.page("/index.html", &slow_pages(&site, "s", 4, 100));
+    let id = page_link(&h, &start).await;
+    let mut all = h.engine.subscribe();
+    h.engine.scan_deeper(id, 1, false).await;
+    until_polled(&h.engine, "a slow page being read", |_| in_flight_of(&h.server, "s", 4) == 1).await;
+    let sel = ferrofetch_shared::Selection { packages: vec![], links: vec![id] };
+    h.engine.remove(sel, ferrofetch_shared::RemoveMode::ListOnly).await;
+    until_polled(&h.engine, "the cut request gone", |_| in_flight_of(&h.server, "s", 4) == 0).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(hits_of(&h.server, "s", 4), 1, "no page after the removal");
+    assert!(scan_ends_so_far(&mut all).is_empty(), "no notice for a link that is gone");
+}
+
+#[tokio::test]
+async fn the_depth_is_taken_as_one_to_three() {
+    for (asked, read_l1, read_l3, read_l4) in [(0u8, 1, 0, 0), (9, 1, 1, 0)] {
+        let h = grabber_harness().await;
+        let site = Site { server: &h.server, host: "127.0.0.1" };
+        let start = chain(&site);
+        let id = page_link(&h, &start).await;
+        let (text, _, _) = deep_scan(&h, id, asked, false).await;
+        let read = (h.server.hits("/l1.html"), h.server.hits("/l3.html"), h.server.hits("/l4.html"));
+        assert_eq!(read, (read_l1, read_l3, read_l4), "depth {asked}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_on_a_video_site_is_skipped_without_running_the_tool() {
+    let h = grabber_harness().await;
+    let other = TestServer::start().await;
+    let log = h.data.path().join("tool.log");
+    let tool = std::path::PathBuf::from(env!("CARGO_BIN_EXE_ferrofetch-faketool"));
+    h.settings(|s| {
+        s.video.enabled = true;
+        s.video.tool_path = tool.display().to_string();
+        s.video.hosts = vec!["localhost".into()];
+    })
+    .await;
+    other.add_page("/watch", "<p>a video</p>");
+    let watch = format!("http://localhost:{}/watch?log={}", other.port(), log.display());
+    let site = Site { server: &h.server, host: "127.0.0.1" };
+    let start = site.page("/index.html", &[site.file("/a.zip"), watch]);
+    let id = page_link(&h, &start).await;
+    let (text, complete, _) = deep_scan(&h, id, 1, true).await;
+    assert_eq!(complete, Some(true), "{text}");
+    assert!(text.contains("1 page skipped"), "{text}");
+    assert_eq!(other.requests("/watch"), 0);
+    assert!(!log.exists(), "the tool was never run");
 }

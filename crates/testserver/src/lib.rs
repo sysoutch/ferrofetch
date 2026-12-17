@@ -88,6 +88,22 @@ impl TestServer {
         self.url(&path)
     }
 
+    /// Answers requests for `path` with `302 Found` to `location`; returns the full URL.
+    pub fn add_redirect(&self, path: &str, location: &str) -> String {
+        let path = normalise(path);
+        let entry = Entry {
+            content: Content::Redirect(location.to_string()),
+            hits: 0,
+            requests: 0,
+            in_flight: 0,
+            max_parallel: 0,
+            served: 0,
+            fail_remaining: 0,
+        };
+        self.shared.lock().unwrap().entries.insert(path.clone(), entry);
+        self.url(&path)
+    }
+
     /// Swaps the behaviour of an existing file and re-arms its `fail_first` counter.
     pub fn set_behaviour(&self, path: &str, b: Behaviour) {
         let mut inner = self.shared.lock().unwrap();
@@ -148,6 +164,18 @@ impl TestServer {
     /// Same as `max_parallel`, across every path.
     pub fn max_parallel_total(&self) -> u32 {
         self.shared.lock().unwrap().max_parallel_total
+    }
+
+    /// GET responses in flight right now, across every path.
+    pub fn in_flight_total(&self) -> u32 {
+        self.shared.lock().unwrap().in_flight_total
+    }
+
+    /// Starts `max_parallel_total` again from what is in flight now, so a test can
+    /// measure from a moment on.
+    pub fn reset_max_parallel_total(&self) {
+        let mut inner = self.shared.lock().unwrap();
+        inner.max_parallel_total = inner.in_flight_total;
     }
 }
 

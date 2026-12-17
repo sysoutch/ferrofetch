@@ -1,11 +1,17 @@
 //! The deep scan's walk, off the engine task: the given page is read, then the pages it
-//! links to, level by level as `walk_step` allows, each with the page scan's plugin,
-//! client and limits. Every page read is reported at once (its new file links and the
-//! progress), so a scan that is stopped keeps what it found; the end is reported once.
+//! links to, level by level as `walk_step` allows, each with the page scan's plugin and
+//! limits. Every page is fetched in the checks' places (the one checker all checks
+//! share), and its route is chosen when its place is free, as for a check: a proxy
+//! switched on meanwhile is used, and one that cannot be used ends the scan. Redirects
+//! are not followed blindly: each target is judged by the same rules as a link
+//! (`walk_redirect`) before it is fetched. Every page read is reported at once (its new
+//! file links and the progress), so a scan that is stopped keeps what it found; the end
+//! is reported once.
 
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 
-use ferrofetch_shared::links::{walk_step, WalkRules, WalkSeen};
+use ferrofetch_shared::links::{walk_redirect, walk_step, RedirectStep, WalkRules, WalkSeen};
 use ferrofetch_shared::{LinkId, ScanProgress};
 use futures::stream::{FuturesUnordered, StreamExt};
 use futures::FutureExt;
@@ -13,9 +19,15 @@ use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::actor::Actor;
-use super::checks::{context_for, send, Tools, CRAWL_NOT_STARTED, CRAWL_PANICKED};
+use super::checks::{logins_for, send, Tools, CRAWL_NOT_STARTED, CRAWL_PANICKED};
 use super::Internal;
-use crate::plugins::{PageLinks, ProxyRoute};
+use crate::plugins::{PageRead, PluginContext};
+
+/// Why the given page itself gives the scan nothing to read.
+const START_NOT_HTML: &str = "it is not a web page";
+const START_NOT_READ: &str = "it is not a page a deep scan reads (a video site's page, say)";
+const START_MOVED_AWAY: &str = "it redirects to another site or to a local address";
+const TOO_MANY_REDIRECTS: &str = "it redirects too often";
 
 /// One deep scan to run.
 pub(super) struct Walk {
@@ -27,26 +39,50 @@ pub(super) struct Walk {
 }
 
 /// Why a walk ended before it had read every page it could follow.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum WalkStop {
-    /// The page budget (this many pages) was used up.
-    PageBudget(usize),
     /// The user stopped it.
     Cancelled,
+    /// No page could go out the way the connection settings ask (a proxy switched on
+    /// that cannot be used); the reason.
+    NoRoute(String),
+    /// The file budget (this many file links) was used up.
+    FileBudget(usize),
 }
 
 /// How a walk went, for its notice.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WalkSummary {
     pub pages_read: u32,
-    /// Pages after the given one that could not be read (an error, a time limit).
+    /// Pages after the given one that could not be read (an error, a time limit, too
+    /// many redirects).
     pub failed_pages: u32,
+    /// Pages not read: on another site with the switch off, on a local address, or no
+    /// plugin reads them as pages.
+    pub skipped_pages: u32,
+    /// Pages with more links than are taken from one page.
+    pub pages_cut: u32,
     pub files_found: u32,
+    /// The page budget (this many pages) left pages unread.
+    pub page_budget: Option<usize>,
     pub stop: Option<WalkStop>,
 }
 
-/// One page read: where, at which level, and its links (`None`: not a page to read).
-type Read = (Url, u8, Result<Option<PageLinks>, String>);
+/// Why one page was not read.
+enum ReadError {
+    /// No way out (the proxy rule): ends the scan.
+    Route(String),
+    /// The page itself could not be read.
+    Page(String),
+}
+
+/// One address read: which, at which level, after how many redirects, and what it gave.
+struct Read {
+    page: Url,
+    level: u8,
+    hops: u8,
+    result: Result<PageRead, ReadError>,
+}
 
 impl Actor {
     pub(super) fn spawn_walk(&self, walk: Walk) {
@@ -57,20 +93,15 @@ impl Actor {
 
 async fn run_walk(tools: Tools, walk: Walk) {
     let Walk { link, gen, start, rules, stop } = walk;
-    // One way out for every page of the scan. With a proxy switched on and none usable
-    // the scan fails before anything is sent; it never goes out directly instead.
-    let route = match tools.clients.pick_route().await {
-        Ok(route) => route,
-        Err(reason) => {
-            return send(&tools.report, Internal::DeepScanned { link, gen, result: Err(reason.to_string()) });
-        }
-    };
+    let fail = |reason: String| Internal::DeepScanned { link, gen, result: Err(reason) };
+    let logins = HostLogins::default();
     let mut seen = WalkSeen::starting_at(&start);
     let mut summary = WalkSummary::default();
+    let mut not_read = 0u32;
     let mut reading = FuturesUnordered::new();
-    reading.push(read(&tools, &route, start, 0));
+    reading.push(read(&tools, &logins, start, 0, 0));
     loop {
-        let (page, level, result) = tokio::select! {
+        let Read { page, level, hops, result } = tokio::select! {
             // Checked first: a stop ends the walk even while pages keep arriving. The
             // reads still under way are dropped, which ends their requests.
             biased;
@@ -83,57 +114,96 @@ async fn run_walk(tools: Tools, walk: Walk) {
                 None => break,
             },
         };
-        let files = match result {
-            Ok(Some(links)) => {
+        let mut files = Vec::new();
+        match result {
+            Ok(PageRead::Links(links)) => {
                 summary.pages_read += 1;
+                summary.pages_cut += u32::from(links.cut);
                 let step = walk_step(&rules, &mut seen, level, &links.files, &links.pages);
                 if step.budget_hit {
-                    summary.stop = Some(WalkStop::PageBudget(rules.max_pages()));
+                    summary.page_budget = Some(rules.max_pages());
                 }
                 for next in step.pages {
-                    reading.push(read(&tools, &route, next, level + 1));
+                    reading.push(read(&tools, &logins, next, level + 1, 0));
                 }
                 summary.files_found += count(step.files.len());
-                step.files
+                if step.files_cut {
+                    summary.stop = Some(WalkStop::FileBudget(rules.max_files()));
+                }
+                files = step.files;
             }
-            // Not a web page (a file, or a link no plugin reads as a page): not followed.
-            Ok(None) => Vec::new(),
-            // The given page is the scan: unreadable, the scan fails as a page scan does.
-            Err(reason) if level == 0 => {
-                return send(&tools.report, Internal::DeepScanned { link, gen, result: Err(reason) });
-            }
-            Err(_) => {
-                summary.failed_pages += 1;
-                Vec::new()
-            }
-        };
+            Ok(PageRead::Redirect(target)) => match walk_redirect(&rules, &mut seen, &target, hops + 1) {
+                RedirectStep::Follow => reading.push(read(&tools, &logins, target, level, hops + 1)),
+                RedirectStep::Known => {}
+                // The given page itself is the scan: if it may not be read, nothing can.
+                RedirectStep::Skip if level == 0 => return send(&tools.report, fail(START_MOVED_AWAY.into())),
+                RedirectStep::Skip => {}
+                RedirectStep::TooFar if level == 0 => return send(&tools.report, fail(TOO_MANY_REDIRECTS.into())),
+                RedirectStep::TooFar => summary.failed_pages += 1,
+            },
+            // A file, not a page: not followed, and not news.
+            Ok(PageRead::NotHtml) if level == 0 => return send(&tools.report, fail(START_NOT_HTML.into())),
+            Ok(PageRead::NotHtml) => {}
+            Ok(PageRead::NotRead) if level == 0 => return send(&tools.report, fail(START_NOT_READ.into())),
+            Ok(PageRead::NotRead) => not_read += 1,
+            // Nothing read yet: the scan fails as a page scan would.
+            Err(ReadError::Route(reason)) if summary.pages_read == 0 => return send(&tools.report, fail(reason)),
+            Err(ReadError::Route(reason)) => summary.stop = Some(WalkStop::NoRoute(reason)),
+            Err(ReadError::Page(reason)) if level == 0 => return send(&tools.report, fail(reason)),
+            Err(ReadError::Page(_)) => summary.failed_pages += 1,
+        }
         let progress = ScanProgress {
             pages_read: summary.pages_read,
             pages_waiting: count(reading.len()),
             files_found: summary.files_found,
         };
         send(&tools.report, Internal::DeepPage { link, gen, page, files, progress });
+        if summary.stop.is_some() {
+            break;
+        }
     }
+    summary.skipped_pages = count(seen.skipped()) + not_read;
     send(&tools.report, Internal::DeepScanned { link, gen, result: Ok(summary) });
 }
 
-/// Reads `page` within the checks' limits (at once and per host), as a crawl does.
-async fn read(tools: &Tools, route: &(reqwest::Client, ProxyRoute), page: Url, level: u8) -> Read {
-    let result = async {
+/// Reads `page` in the checks' places (at once and per host), as a crawl does. The
+/// route and the login are taken once the place is free: what holds at that moment.
+async fn read(tools: &Tools, logins: &HostLogins, page: Url, level: u8, hops: u8) -> Read {
+    let work = async {
         // A link no plugin takes is not read; it is no page of this scan.
-        let Some(plugin) = tools.registry.find(&page) else { return Ok(None) };
-        let cx = context_for(tools, &page, route.clone()).await;
+        let Some(plugin) = tools.registry.find(&page) else { return Ok(PageRead::NotRead) };
+        let (client, proxy) = tools.clients.pick_page_route().await.map_err(|r| ReadError::Route(r.to_string()))?;
+        let basic_auth = logins.get(tools, &page).await;
+        let cx = PluginContext { client, basic_auth, download: None, proxy };
         // A plugin that panics must still end its page, or the walk would wait for good.
-        let reading = AssertUnwindSafe(plugin.read_page(&cx, &page)).catch_unwind();
-        match tools.checker.limited(&page, reading).await {
-            Some(Ok(Ok(found))) => Ok(found),
-            Some(Ok(Err(e))) => Err(e.to_string()),
-            Some(Err(_)) => Err(CRAWL_PANICKED.to_string()),
-            None => Err(CRAWL_NOT_STARTED.to_string()),
+        match AssertUnwindSafe(plugin.read_page(&cx, &page)).catch_unwind().await {
+            Ok(Ok(found)) => Ok(found),
+            Ok(Err(e)) => Err(ReadError::Page(e.to_string())),
+            Err(_) => Err(ReadError::Page(CRAWL_PANICKED.to_string())),
         }
+    };
+    let result = tools.checker.limited(&page, work).await.unwrap_or_else(|| Err(ReadError::Page(CRAWL_NOT_STARTED.into())));
+    Read { page, level, hops, result }
+}
+
+/// Stored logins, looked up once per host per scan: the credential store may block.
+#[derive(Default)]
+struct HostLogins {
+    known: tokio::sync::Mutex<HashMap<String, Option<(String, String)>>>,
+}
+
+impl HostLogins {
+    async fn get(&self, tools: &Tools, page: &Url) -> Option<(String, String)> {
+        let host = page.host_str().unwrap_or_default().to_string();
+        // Held while looking up, so two pages of a new host ask the store once.
+        let mut known = self.known.lock().await;
+        if let Some(login) = known.get(&host) {
+            return login.clone();
+        }
+        let login = logins_for(tools, HashSet::from([host.clone()])).await.remove(&host);
+        known.insert(host, login.clone());
+        login
     }
-    .await;
-    (page, level, result)
 }
 
 /// A count for progress; a scan reads far fewer than `u32::MAX` of anything.

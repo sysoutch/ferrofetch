@@ -49,6 +49,13 @@ pub async fn handle(State(shared): State<Shared>, req: Request) -> Response<Body
                     .body(if is_head { Body::empty() } else { Body::from(html) })
                     .unwrap();
             }
+            Content::Redirect(location) => {
+                return Response::builder()
+                    .status(StatusCode::FOUND)
+                    .header(header::LOCATION, location.as_str())
+                    .body(Body::empty())
+                    .unwrap();
+            }
             Content::File { bytes, behaviour } => {
                 let (bytes, behaviour) = (bytes.clone(), behaviour.clone());
                 if is_head && !behaviour.head_allowed {

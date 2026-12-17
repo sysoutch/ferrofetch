@@ -5,15 +5,16 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, RANGE};
+use reqwest::header::{ACCEPT_RANGES, CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE};
 use reqwest::{RequestBuilder, Response, StatusCode};
 use url::Url;
 
 use super::host_plugin::{
-    CheckResult, DownloadTarget, HostPlugin, HostRules, PageLinks, PluginContext, PluginError, Resolved,
+    CheckResult, DownloadTarget, HostPlugin, HostRules, PageLinks, PageRead, PluginContext, PluginError, Resolved,
 };
 use crate::links::{media_part, normalize_for_dedupe, strip_url_credentials};
 use crate::transfer::{checksum_from_headers, checksum_from_url, file_name_from_response};
+use ferrofetch_shared::links::DEEP_SCAN_MAX_PAGE_LINKS;
 use ferrofetch_shared::Availability;
 
 /// Most of a page `crawl` reads. Directory listings and download pages are far
@@ -81,19 +82,25 @@ impl HostPlugin for DirectHttp {
 
     async fn crawl(&self, cx: &PluginContext, url: &Url) -> Result<Vec<Url>, PluginError> {
         // The user asked for this page to be read: its answer is taken as a page
-        // whatever it says it is.
-        let response = fetch_page(cx, url).await?;
-        Ok(read_links(response).await?.files)
+        // whatever it says it is, and every link of it counts.
+        let response = send(cx, cx.client.get(url.clone())).await?;
+        Ok(read_links(successful(response)?, None).await?.files)
     }
 
-    async fn read_page(&self, cx: &PluginContext, url: &Url) -> Result<Option<PageLinks>, PluginError> {
-        let response = fetch_page(cx, url).await?;
+    async fn read_page(&self, cx: &PluginContext, url: &Url) -> Result<PageRead, PluginError> {
+        let response = send(cx, cx.client.get(url.clone())).await?;
+        if response.status().is_redirection() {
+            if let Some(target) = redirect_target(&response) {
+                return Ok(PageRead::Redirect(target));
+            }
+        }
+        let response = successful(response)?;
         // A link found on a page that answers with a file is neither read (its body is
         // never fetched) nor followed.
         if !is_page(&response) {
-            return Ok(None);
+            return Ok(PageRead::NotHtml);
         }
-        read_links(response).await.map(Some)
+        read_links(response, Some(DEEP_SCAN_MAX_PAGE_LINKS)).await.map(PageRead::Links)
     }
 
     async fn check(&self, cx: &PluginContext, url: &Url) -> Result<CheckResult, PluginError> {
@@ -194,17 +201,23 @@ fn is_page(response: &Response) -> bool {
     })
 }
 
-/// The page at `url`, answered with success; its body is not read yet.
-async fn fetch_page(cx: &PluginContext, url: &Url) -> Result<Response, PluginError> {
-    let response = send(cx, cx.client.get(url.clone())).await?;
+/// `response` if it answers with success; its body is not read yet.
+fn successful(response: Response) -> Result<Response, PluginError> {
     if !response.status().is_success() {
         return Err(PluginError::Http(response.status().as_u16()));
     }
     Ok(response)
 }
 
-/// Reads a bounded part of the page `response` within the time limit and finds its links.
-async fn read_links(response: Response) -> Result<PageLinks, PluginError> {
+/// Where a redirect answer points, made absolute against the address it came from.
+fn redirect_target(response: &Response) -> Option<Url> {
+    let location = response.headers().get(LOCATION)?.to_str().ok()?;
+    response.url().join(location.trim()).ok()
+}
+
+/// Reads a bounded part of the page `response` within the time limit and finds its
+/// links, at most `cap` of each kind (see `page_links`).
+async fn read_links(response: Response, cap: Option<usize>) -> Result<PageLinks, PluginError> {
     // Relative links are relative to where the page really is, after redirects.
     let page_url = response.url().clone();
     let deadline = std::time::Duration::from_secs(MAX_PAGE_SECS);
@@ -212,7 +225,7 @@ async fn read_links(response: Response) -> Result<PageLinks, PluginError> {
         .await
         .map_err(|_| PluginError::Network(format!("The page took longer than {MAX_PAGE_SECS} s to load")))??;
     // Parsing a large page takes long enough to stall other tasks on this thread.
-    tokio::task::spawn_blocking(move || page_links(&String::from_utf8_lossy(&body), &page_url))
+    tokio::task::spawn_blocking(move || page_links(&String::from_utf8_lossy(&body), &page_url, cap))
         .await
         .map_err(|e| PluginError::Failed(format!("Reading the page stopped unexpectedly: {e}")))
 }
@@ -239,8 +252,9 @@ async fn read_capped(mut response: Response, cap: usize) -> Result<Vec<u8>, Plug
 }
 
 /// Every `<a href>` of the page, absolute, `http(s)` only, each once, in page order:
-/// those that point at a file (by extension, or marked `download`) and the others.
-fn page_links(html: &str, page_url: &Url) -> PageLinks {
+/// those that point at a file (by extension, or marked `download`) and the others. With
+/// a `cap`, the links after the first `cap` of a kind are ignored, and `cut` says so.
+fn page_links(html: &str, page_url: &Url, cap: Option<usize>) -> PageLinks {
     let document = scraper::Html::parse_document(html);
     let base = document
         .select(&selector("base[href]"))
@@ -257,13 +271,20 @@ fn page_links(html: &str, page_url: &Url) -> PageLinks {
             continue;
         }
         let key = normalize_for_dedupe(&url);
-        if element.attr("download").is_some() || has_file_extension(&url) {
-            if file_keys.insert(key) {
-                found.files.push(url);
-            }
-        } else if page_keys.insert(key) {
-            found.pages.push(url);
+        let is_file = element.attr("download").is_some() || has_file_extension(&url);
+        let (keys, list) = match is_file {
+            true => (&mut file_keys, &mut found.files),
+            false => (&mut page_keys, &mut found.pages),
+        };
+        if keys.contains(&key) {
+            continue;
         }
+        if cap.is_some_and(|cap| list.len() >= cap) {
+            found.cut = true;
+            continue;
+        }
+        keys.insert(key);
+        list.push(url);
     }
     // A link the page also marks as a download elsewhere is a file, not a page.
     found.pages.retain(|p| !file_keys.contains(&normalize_for_dedupe(p)));
@@ -322,7 +343,7 @@ mod tests {
         let html = r#"<a href="a.zip">a</a> <a href="/next">next</a> <a href="get.php">get</a>
             <a href="get.php" download>get</a> <a href="mailto:x@h.test">mail</a>
             <a href="/next#top">again</a> <a href="http://other.test/b.ISO">b</a>"#;
-        let found = page_links(html, &page);
+        let found = page_links(html, &page, None);
         let text = |list: &[Url]| list.iter().map(Url::to_string).collect::<Vec<_>>();
         assert_eq!(
             text(&found.files),
@@ -330,6 +351,21 @@ mod tests {
         );
         // Marked as a download once, a link is a file only; a fragment is the same page.
         assert_eq!(text(&found.pages), ["http://h.test/next"]);
+        assert!(!found.cut);
+    }
+
+    #[test]
+    fn a_deep_scan_takes_the_first_links_of_each_kind_of_a_page() {
+        let page = Url::parse("http://h.test/").unwrap();
+        let html = r#"<a href="1.zip"></a><a href="/a"></a><a href="1.zip"></a><a href="2.zip"></a>
+            <a href="/b"></a><a href="3.zip"></a><a href="/c"></a>"#;
+        let found = page_links(html, &page, Some(2));
+        let names = |list: &[Url]| list.iter().map(|u| u.path().to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&found.files), ["/1.zip", "/2.zip"]);
+        assert_eq!(names(&found.pages), ["/a", "/b"]);
+        assert!(found.cut);
+        // A page scan takes all.
+        assert_eq!(page_links(html, &page, None).files.len(), 3);
     }
 
     #[test]
