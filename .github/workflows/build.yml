@@ -78,7 +78,10 @@ jobs:
 
   release:
     name: Attach installers to the release
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Runs for a version tag even when one platform did not build: GitHub's macOS
+    # machines are sometimes not available at all, and a release must not wait for them.
+    # Re-running the failed job later runs this job again and adds the missing files.
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') }}
     needs: build
     runs-on: ubuntu-latest
     permissions:
@@ -88,6 +91,13 @@ jobs:
         with:
           path: bundles
           merge-multiple: true
+      # Windows is the tested platform and Linux builds reliably: without both there is
+      # nothing worth publishing, so the release stops here.
+      - name: Check that the Windows and Linux installers are there
+        run: |
+          ls -R bundles
+          find bundles -name '*-setup.exe' | grep -q . || { echo 'No Windows installer'; exit 1; }
+          find bundles -name '*.deb' | grep -q . || { echo 'No Linux package'; exit 1; }
       - uses: softprops/action-gh-release@v2
         with:
           files: bundles/**/*
