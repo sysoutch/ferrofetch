@@ -46,6 +46,7 @@
 
 mod clipboard;
 mod countdown;
+mod deep_scan;
 mod fixtures;
 mod grabber;
 mod model;

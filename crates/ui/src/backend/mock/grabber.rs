@@ -14,7 +14,7 @@ use std::collections::HashSet;
 use ferrofetch_shared::links::{find_urls, has_media_part, normalize_for_dedupe};
 use ferrofetch_shared::view::confirm_outcome::movable;
 use ferrofetch_shared::{
-    AddLinksRequest, Availability, EngineEvent, LinkId, LinkState, ListKind, Notice, PackageId,
+    AddLinksRequest, Availability, EngineEvent, LinkId, LinkInfo, LinkState, ListKind, Notice, PackageId,
     PackageInfo, Priority, Selection,
 };
 
@@ -59,6 +59,8 @@ pub enum CheckKind {
     Scan,
     /// Expands a video page into the parts the video settings choose.
     Video,
+    /// Reads the next page of a deep scan (`deep_scan.rs`).
+    Deep,
 }
 
 /// A check or page scan under way.
@@ -67,6 +69,13 @@ pub struct PendingCheck {
     pub link: LinkId,
     pub ticks_left: u32,
     pub kind: CheckKind,
+}
+
+/// The address of a file the mock finds on the page of `page`, told apart by `tag`.
+pub(super) fn found_file(page: &LinkInfo, tag: &str) -> String {
+    let base = page.url.trim_end_matches('/');
+    let stem = package_name_for(&page.name).replace(' ', "-");
+    format!("{base}/{stem}-{tag}.zip")
 }
 
 /// What the mock's check finds for `url`.
@@ -199,7 +208,7 @@ impl Model {
     }
 
     /// Starts (or restarts) a check or scan of `link`.
-    fn begin_check(&mut self, link: LinkId, ticks: u32, kind: CheckKind) {
+    pub(super) fn begin_check(&mut self, link: LinkId, ticks: u32, kind: CheckKind) {
         self.checks.retain(|c| c.link != link);
         self.checks.push(PendingCheck {
             link,
@@ -505,6 +514,8 @@ impl Model {
             });
             if supported {
                 if let Some(l) = self.links.get_mut(id) {
+                    // A deep scan of it, if one ran, is replaced by the check.
+                    l.scan_progress = None;
                     if matches!(l.state, LinkState::Queued | LinkState::Checking) {
                         l.state = LinkState::Checking;
                     }
@@ -528,7 +539,7 @@ impl Model {
     }
 
     /// A Grabber link the check found to be a web page, if `id` is one.
-    fn grabber_page(&self, id: LinkId) -> bool {
+    pub(super) fn grabber_page(&self, id: LinkId) -> bool {
         self.in_grabber(id)
             && self
                 .links
@@ -544,6 +555,8 @@ impl Model {
         self.begin_check(id, SCAN_TICKS, CheckKind::Scan);
         if let Some(l) = self.links.get_mut(&id) {
             l.state = LinkState::Checking;
+            // A deep scan of it, if one ran, is replaced.
+            l.scan_progress = None;
         }
         done(vec![self.links_event(&[id])])
     }
@@ -556,6 +569,7 @@ impl Model {
         self.checks.retain(|c| c.link != id);
         if let Some(l) = self.links.get_mut(&id) {
             l.availability = Availability::Online;
+            l.scan_progress = None;
             if l.state == LinkState::Checking {
                 l.state = LinkState::Queued;
             }
@@ -593,6 +607,10 @@ impl Model {
                     let (expanded, found) = self.expand_video_page(check.link);
                     events.extend(expanded);
                     parts.extend(found);
+                    continue;
+                }
+                CheckKind::Deep => {
+                    events.extend(self.walk_page(check.link));
                     continue;
                 }
                 CheckKind::Check => {}
@@ -636,15 +654,23 @@ impl Model {
                 }),
             ];
         }
-        let base = link.url.trim_end_matches('/');
-        let stem = package_name_for(&link.name).replace(' ', "-");
         let text: Vec<String> = (1..=SCANNED_FILES)
-            .map(|n| format!("{base}/{stem}-file-{n}.zip"))
+            .map(|n| found_file(&link, &format!("file-{n}")))
             .collect();
+        let found = self.take_in_found(&link, &text);
+        let mut events = vec![self.links_event(&found)];
+        events.extend(self.drop_page(page));
+        events
+    }
+
+    /// File links found on a page of the Grabber link `page`, put into its package as
+    /// checking (those already in a list dropped), their checks started, as the engine
+    /// takes in a scan's results. Returns the new links.
+    pub(super) fn take_in_found(&mut self, page: &LinkInfo, urls: &[String]) -> Vec<LinkId> {
         let mut known = self.known_links();
         let now = now_secs();
         let mut found = Vec::new();
-        for url in find_urls(&text.join("\n")) {
+        for url in find_urls(&urls.join("\n")) {
             if !known.insert(normalize_for_dedupe(&url)) {
                 continue;
             }
@@ -653,7 +679,7 @@ impl Model {
             let name = name_from_url(url.as_str(), &host);
             let mut new = fixtures::link(
                 id,
-                link.package_id,
+                page.package_id,
                 &host,
                 &name,
                 None,
@@ -664,7 +690,7 @@ impl Model {
             new.url = url.to_string();
             new.resumable = None;
             self.links.insert(id, new);
-            if let Some(i) = self.package_index(link.package_id) {
+            if let Some(i) = self.package_index(page.package_id) {
                 self.packages[i].links.push(id);
             }
             let kind = self.check_kind(url.as_str());
@@ -675,13 +701,19 @@ impl Model {
             );
             found.push(id);
         }
-        // The page itself goes; its package stays (it holds the files now).
-        self.links.remove(&page);
+        found
+    }
+
+    /// The page link goes, replaced by the files found on it; its package stays (it
+    /// holds the files now).
+    pub(super) fn drop_page(&mut self, page: LinkId) -> Vec<EngineEvent> {
+        let Some(link) = self.links.remove(&page) else {
+            return Vec::new();
+        };
         if let Some(i) = self.package_index(link.package_id) {
             self.packages[i].links.retain(|l| *l != page);
         }
         vec![
-            self.links_event(&found),
             EngineEvent::Removed {
                 packages: Vec::new(),
                 links: vec![page],

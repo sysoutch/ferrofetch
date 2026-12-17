@@ -105,6 +105,12 @@ impl Model {
             "add_links" => self.add_links(arg(args, "req")?),
             "confirm" => self.confirm(arg(args, "sel")?),
             "scan_page" => self.scan_page(arg(args, "link")?),
+            "scan_deeper" => self.scan_deeper(
+                arg(args, "link")?,
+                arg(args, "depth")?,
+                arg(args, "other_sites")?,
+            ),
+            "cancel_scan" => self.cancel_scan(arg(args, "link")?),
             "download_anyway" => self.download_anyway(arg(args, "link")?),
             "recheck" => self.recheck(arg(args, "sel")?),
             "remove" => {

@@ -1,7 +1,7 @@
 //! The Link Grabber tab: the same tree table as Downloads on the Grabber list, with the
 //! quick filters beside it, the buttons that move links to Downloads above it, its own
-//! context menu, the properties panel, and the remove and password dialogs. An empty
-//! list says how to fill it.
+//! context menu, the properties panel, and the remove, password and deep scan dialogs.
+//! An empty list says how to fill it.
 //!
 //! The engine decides what moves (`confirm`: only links whose check found them or
 //! could not tell, never offline, web page, unsupported or still checking ones); the
@@ -26,6 +26,7 @@ use super::list_actions::{
 use crate::backend;
 use crate::components::context_menu::MenuItem;
 use crate::components::dialogs::confirm::{ConfirmDialog, ConfirmRequest};
+use crate::components::dialogs::scan_deeper::ScanDeeperDialog;
 use crate::components::dialogs::set_password::SetPasswordDialog;
 use crate::components::empty_state::EmptyState;
 use crate::components::icon::IconName;
@@ -151,9 +152,15 @@ pub fn GrabberView() -> impl IntoView {
     let table = TableState::new(LIST);
     let confirm = RwSignal::new(None::<ConfirmRequest>);
     let set_password = RwSignal::new(None::<Vec<PackageId>>);
+    let scan_deeper = RwSignal::new(None::<Vec<LinkId>>);
+    let dialogs = MenuDialogs {
+        confirm,
+        set_password,
+        scan_deeper,
+    };
 
     let actions = TableActions {
-        menu: Callback::new(move |_| menu_items(table, confirm, set_password)),
+        menu: Callback::new(move |_| menu_items(table, dialogs)),
         delete: Callback::new(move |_| {
             ask_remove(
                 table,
@@ -200,7 +207,16 @@ pub fn GrabberView() -> impl IntoView {
         </Show>
         <ConfirmDialog request=confirm/>
         <SetPasswordDialog request=set_password on_closed=Callback::new(move |_| table.focus_cursor())/>
+        <ScanDeeperDialog request=scan_deeper on_closed=Callback::new(move |_| table.focus_cursor())/>
     }
+}
+
+/// The dialogs the context menu opens.
+#[derive(Clone, Copy)]
+struct MenuDialogs {
+    confirm: RwSignal<Option<ConfirmRequest>>,
+    set_password: RwSignal<Option<Vec<PackageId>>>,
+    scan_deeper: RwSignal<Option<Vec<LinkId>>>,
 }
 
 /// How much of the Grabber the table shows, for the buttons above it.
@@ -374,12 +390,13 @@ fn GrabberBar(table: TableState, confirm: RwSignal<Option<ConfirmRequest>>) -> i
 
 /// The context menu for what is selected now. Every entry asks for the selection of
 /// its own `ListAction`, so `ListAction::scope` (in shared) decides what it acts on.
-fn menu_items(
-    table: TableState,
-    confirm: RwSignal<Option<ConfirmRequest>>,
-    set_password: RwSignal<Option<Vec<PackageId>>>,
-) -> Vec<MenuItem> {
+fn menu_items(table: TableState, dialogs: MenuDialogs) -> Vec<MenuItem> {
     use ListAction as A;
+    let MenuDialogs {
+        confirm,
+        set_password,
+        scan_deeper,
+    } = dialogs;
     let common = CommonEntries { table, confirm };
     let of = |action: ListAction| table.selection_for(action);
 
@@ -397,12 +414,19 @@ fn menu_items(
             .collect()
     };
     let scan = pages(A::ScanPage);
+    let deep = scan.clone();
+    // Deep scans under way among the selected links: only then can one be stopped.
+    let scanning: Vec<LinkId> = links_in(&of(A::ScanPage))
+        .into_iter()
+        .filter(|l| l.scan_progress.is_some())
+        .map(|l| l.id)
+        .collect();
     let anyway = pages(A::DownloadAnyway);
     let folder_packages = packages_of(&of(A::SetSaveFolder));
     let password_packages = packages_of(&of(A::SetPassword));
     let [top, up, down, bottom] = common.moves();
 
-    vec![
+    let mut items = vec![
         MenuItem::action(Key::MenuAddToDownloads, can_confirm, move || {
             confirm_links(to_confirm.clone(), false)
         }),
@@ -417,6 +441,18 @@ fn menu_items(
                 perform(backend::scan_page(*id));
             }
         }),
+        MenuItem::action(Key::MenuScanDeeper, !deep.is_empty(), move || {
+            scan_deeper.set(Some(deep.clone()))
+        }),
+    ];
+    if !scanning.is_empty() {
+        items.push(MenuItem::action(Key::MenuStopScanning, true, move || {
+            for id in &scanning {
+                perform(backend::cancel_scan(*id));
+            }
+        }));
+    }
+    items.extend([
         MenuItem::action(Key::MenuDownloadAnyway, !anyway.is_empty(), move || {
             for id in &anyway {
                 perform(backend::download_anyway(*id));
@@ -452,7 +488,8 @@ fn menu_items(
         common.remove_where(Key::MenuRemoveOffline, FilesChoice::None, |l| {
             l.availability == Availability::Offline
         }),
-    ]
+    ]);
+    items
 }
 
 /// "Set save folder…": the folder picker, then the folder for each package. The picker

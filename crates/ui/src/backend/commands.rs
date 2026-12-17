@@ -39,6 +39,18 @@ pub async fn scan_page(link: LinkId) -> Result<(), String> {
     invoke("scan_page", json!({ "link": link })).await
 }
 
+pub async fn scan_deeper(link: LinkId, depth: u8, other_sites: bool) -> Result<(), String> {
+    invoke(
+        "scan_deeper",
+        json!({ "link": link, "depth": depth, "other_sites": other_sites }),
+    )
+    .await
+}
+
+pub async fn cancel_scan(link: LinkId) -> Result<(), String> {
+    invoke("cancel_scan", json!({ "link": link })).await
+}
+
 pub async fn download_anyway(link: LinkId) -> Result<(), String> {
     invoke("download_anyway", json!({ "link": link })).await
 }

@@ -7,7 +7,7 @@ use std::rc::Rc;
 use ferrofetch_shared::view::format;
 use ferrofetch_shared::view::rows::{PackageStatus, RowRef};
 use ferrofetch_shared::view::sort::Column;
-use ferrofetch_shared::{Availability, Language, LinkInfo, LinkState, Priority};
+use ferrofetch_shared::{Availability, Language, LinkInfo, LinkState, Priority, ScanProgress};
 use leptos::html;
 use leptos::prelude::*;
 use wasm_bindgen::JsValue;
@@ -102,7 +102,14 @@ fn link_status(link: &LinkInfo, language: Language) -> Status {
     }
     match &link.state {
         LinkState::Queued => plain(Key::LinkQueued, Tone::Quiet),
-        LinkState::Checking => plain(Key::LinkChecking, Tone::Waiting),
+        LinkState::Checking => match link.scan_progress {
+            Some(progress) => Status {
+                text: scan_progress_text(progress),
+                tone: Tone::Waiting,
+                progress: None,
+            },
+            None => plain(Key::LinkChecking, Tone::Waiting),
+        },
         LinkState::Downloading => {
             let pct = format::percent(link.bytes_loaded, link.size);
             Status {
@@ -137,6 +144,20 @@ fn link_status(link: &LinkInfo, language: Language) -> Status {
         LinkState::Offline => plain(Key::LinkOffline, Tone::Problem),
         LinkState::Stopped => plain(Key::LinkStopped, Tone::Quiet),
     }
+}
+
+/// A deep scan under way: "Scanning: 3 pages read · 5 waiting · 12 files".
+fn scan_progress_text(p: ScanProgress) -> String {
+    format!(
+        "{}: {} {} · {} {} · {} {}",
+        t(Key::LinkScanning),
+        p.pages_read,
+        t(Key::ScanPagesRead),
+        p.pages_waiting,
+        t(Key::ScanPagesWaiting),
+        p.files_found,
+        t(Key::ScanFilesFound),
+    )
 }
 
 fn package_status(status: &PackageStatus, percent: Option<u8>, language: Language) -> Status {
@@ -354,7 +375,12 @@ fn AvailabilityCell(data: RowData) -> impl IntoView {
     let look = Memo::new(move |_| match data {
         RowData::Link { info } => info.try_with(|l| {
             let (key, icon, tone) = availability_of(l);
-            (t(key).to_string(), icon, tone)
+            // A deep scan under way says how far it is, in the column the Grabber shows.
+            let text = match l.scan_progress.filter(|_| l.state == LinkState::Checking) {
+                Some(progress) => scan_progress_text(progress),
+                None => t(key).to_string(),
+            };
+            (text, icon, tone)
         }),
         RowData::Package { info, .. } => {
             let links = stores().lists.links;
